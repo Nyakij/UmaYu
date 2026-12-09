@@ -159,7 +159,7 @@ pub fn extract_text_asset_from_bundle(bundle_bytes: &[u8]) -> Result<String, Str
     if cursor + 4 > bundle_bytes.len() {
         return Err("Unexpected EOF reading version".to_string());
     }
-    let _version = u32::from_be_bytes(bundle_bytes[cursor..cursor + 4].try_into().unwrap());
+    let version = u32::from_be_bytes(bundle_bytes[cursor..cursor + 4].try_into().unwrap());
     cursor += 4;
 
     let _unity_ver = read_null_terminated_string(bundle_bytes, &mut cursor)?;
@@ -180,7 +180,8 @@ pub fn extract_text_asset_from_bundle(bundle_bytes: &[u8]) -> Result<String, Str
     let flags = u32::from_be_bytes(bundle_bytes[cursor..cursor + 4].try_into().unwrap());
     cursor += 4;
 
-    if (flags & 0x100) != 0 {
+    // UnityFS v7+ or flag 0x100 aligns cursor to a 16-byte boundary after the header block.
+    if version >= 7 || (flags & 0x100) != 0 {
         cursor = (cursor + 15) & !15;
     }
 
@@ -190,11 +191,16 @@ pub fn extract_text_asset_from_bundle(bundle_bytes: &[u8]) -> Result<String, Str
         cursor
     };
 
-    let data_offset_start = if (flags & 0x80) != 0 {
+    let mut data_offset_start = if (flags & 0x80) != 0 {
         cursor
     } else {
         meta_offset + compressed_metadata_size
     };
+
+    // Flag 0x200 (BlockInfoNeedPaddingAtStart) aligns the start of data blocks to 16 bytes.
+    if (flags & 0x200) != 0 {
+        data_offset_start = (data_offset_start + 15) & !15;
+    }
 
     if meta_offset + compressed_metadata_size > bundle_bytes.len() {
         return Err("Metadata block exceeds file length".to_string());
@@ -203,7 +209,7 @@ pub fn extract_text_asset_from_bundle(bundle_bytes: &[u8]) -> Result<String, Str
     let comp_type = flags & 0x3F;
     let meta_bytes = match comp_type {
         0 => bundle_bytes[meta_offset..meta_offset + compressed_metadata_size].to_vec(),
-        2 | 3 => lz4_flex::decompress(
+        2 | 3 => lz4_flex::block::decompress(
             &bundle_bytes[meta_offset..meta_offset + compressed_metadata_size],
             uncompressed_metadata_size,
         )
@@ -276,7 +282,7 @@ pub fn extract_text_asset_from_bundle(bundle_bytes: &[u8]) -> Result<String, Str
                 uncompressed_data.extend_from_slice(block_slice);
             }
             2 | 3 => {
-                let decomp = lz4_flex::decompress(block_slice, uncomp_sz)
+                let decomp = lz4_flex::block::decompress(block_slice, uncomp_sz)
                     .map_err(|e| format!("LZ4 data block decompression error: {e}"))?;
                 uncompressed_data.extend_from_slice(&decomp);
             }
@@ -301,7 +307,69 @@ pub fn extract_text_asset_from_bundle(bundle_bytes: &[u8]) -> Result<String, Str
     extract_text_asset_heuristic(&uncompressed_data)
 }
 
-/// Parses a Unity SerializedFile and extracts the TextAsset object content.
+/// Extracts `m_Script` UTF-8 text from a serialized `TextAsset` object payload (`m_Name` + `m_Script`).
+fn parse_text_asset_payload(payload: &[u8]) -> Option<String> {
+    if payload.len() < 8 {
+        return None;
+    }
+    let name_len = u32::from_le_bytes(payload[0..4].try_into().ok()?) as usize;
+    if name_len == 0 || name_len >= 256 || 4 + name_len > payload.len() {
+        return None;
+    }
+    let aligned_name = (name_len + 3) & !3;
+    let script_offset = 4 + aligned_name;
+    if script_offset + 4 > payload.len() {
+        return None;
+    }
+    let script_len =
+        u32::from_le_bytes(payload[script_offset..script_offset + 4].try_into().ok()?) as usize;
+    let script_start = script_offset + 4;
+    if script_len == 0 || script_start + script_len > payload.len() {
+        return None;
+    }
+    let script_bytes = &payload[script_start..script_start + script_len];
+    let s = std::str::from_utf8(script_bytes).ok()?;
+    if s.contains(',') || s.contains('\n') {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+/// Reads an `i32` using the SerializedFile's endianness (`le == true` for little-endian).
+fn read_sf_i32(bytes: &[u8], cur: &mut usize, le: bool) -> Option<i32> {
+    let arr: [u8; 4] = bytes.get(*cur..*cur + 4)?.try_into().ok()?;
+    *cur += 4;
+    Some(if le {
+        i32::from_le_bytes(arr)
+    } else {
+        i32::from_be_bytes(arr)
+    })
+}
+
+/// Reads a `u32` using the SerializedFile's endianness (`le == true` for little-endian).
+fn read_sf_u32(bytes: &[u8], cur: &mut usize, le: bool) -> Option<u32> {
+    let arr: [u8; 4] = bytes.get(*cur..*cur + 4)?.try_into().ok()?;
+    *cur += 4;
+    Some(if le {
+        u32::from_le_bytes(arr)
+    } else {
+        u32::from_be_bytes(arr)
+    })
+}
+
+/// Reads an `i64` using the SerializedFile's endianness (`le == true` for little-endian).
+fn read_sf_i64(bytes: &[u8], cur: &mut usize, le: bool) -> Option<i64> {
+    let arr: [u8; 8] = bytes.get(*cur..*cur + 8)?.try_into().ok()?;
+    *cur += 8;
+    Some(if le {
+        i64::from_le_bytes(arr)
+    } else {
+        i64::from_be_bytes(arr)
+    })
+}
+
+/// Parses a Unity SerializedFile (v14–v22+) and extracts the `TextAsset` (class ID 49) script.
 fn extract_text_asset_from_serialized_file(file_bytes: &[u8]) -> Result<String, String> {
     if file_bytes.len() < 24 {
         return Err("Serialized file too short".to_string());
@@ -310,32 +378,24 @@ fn extract_text_asset_from_serialized_file(file_bytes: &[u8]) -> Result<String, 
     let _metadata_size = u32::from_be_bytes(file_bytes[0..4].try_into().unwrap());
     let _file_size = u32::from_be_bytes(file_bytes[4..8].try_into().unwrap());
     let version = u32::from_be_bytes(file_bytes[8..12].try_into().unwrap());
-    let data_offset = u32::from_be_bytes(file_bytes[12..16].try_into().unwrap()) as usize;
+    let mut data_offset = u32::from_be_bytes(file_bytes[12..16].try_into().unwrap()) as usize;
 
+    if version >= 22 && file_bytes.len() >= 48 {
+        data_offset = u64::from_be_bytes(file_bytes[32..40].try_into().unwrap()) as usize;
+    }
+
+    // Walk the SerializedFile object table when version >= 14 to locate class_id 49 (TextAsset),
+    // even when an AssetBundle object (class_id 142) precedes it at `data_offset`.
+    if version >= 14 {
+        if let Some(text) = extract_text_asset_via_object_table(file_bytes, version, data_offset) {
+            return Ok(text);
+        }
+    }
+
+    // Fallback: inspect payload directly at `data_offset`
     if data_offset > 0 && data_offset < file_bytes.len() {
-        let payload = &file_bytes[data_offset..];
-        if payload.len() >= 8 {
-            let name_len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
-            if name_len < 256 && 4 + name_len <= payload.len() {
-                let aligned_name = (name_len + 3) & !3;
-                let script_offset = 4 + aligned_name;
-                if script_offset + 4 <= payload.len() {
-                    let script_len = u32::from_le_bytes(
-                        payload[script_offset..script_offset + 4]
-                            .try_into()
-                            .unwrap(),
-                    ) as usize;
-                    let script_start = script_offset + 4;
-                    if script_len > 0 && script_start + script_len <= payload.len() {
-                        let script_bytes = &payload[script_start..script_start + script_len];
-                        if let Ok(s) = std::str::from_utf8(script_bytes) {
-                            if s.contains(',') || s.contains('\n') {
-                                return Ok(s.to_string());
-                            }
-                        }
-                    }
-                }
-            }
+        if let Some(text) = parse_text_asset_payload(&file_bytes[data_offset..]) {
+            return Ok(text);
         }
     }
 
@@ -344,17 +404,122 @@ fn extract_text_asset_from_serialized_file(file_bytes: &[u8]) -> Result<String, 
     ))
 }
 
+/// Walks the SerializedFile type and object tables to find and decode a `TextAsset` (class 49).
+fn extract_text_asset_via_object_table(
+    file_bytes: &[u8],
+    version: u32,
+    data_offset: usize,
+) -> Option<String> {
+    let le = file_bytes.get(16).copied()? == 0;
+    let mut cur = if version >= 22 { 48usize } else { 20usize };
+    if cur >= file_bytes.len() {
+        return None;
+    }
+
+    // Skip null-terminated unity_version string
+    while cur < file_bytes.len() && file_bytes[cur] != 0 {
+        cur += 1;
+    }
+    cur += 1;
+
+    let _target_platform = read_sf_i32(file_bytes, &mut cur, le)?;
+    let enable_type_tree = *file_bytes.get(cur)? != 0;
+    cur += 1;
+
+    let type_count = read_sf_i32(file_bytes, &mut cur, le)?;
+    if !(0..=100_000).contains(&type_count) {
+        return None;
+    }
+    let mut type_classes = Vec::with_capacity(type_count as usize);
+    for _ in 0..type_count {
+        let class_id = read_sf_i32(file_bytes, &mut cur, le)?;
+        type_classes.push(class_id);
+        if version >= 16 {
+            cur += 1;
+        }
+        if version >= 17 {
+            cur += 2;
+        }
+        if (version >= 16 && class_id == 114) || (version < 16 && class_id < 0) {
+            cur += 16;
+        }
+        cur += 16;
+        if cur > file_bytes.len() {
+            return None;
+        }
+        if enable_type_tree {
+            let num_nodes = read_sf_i32(file_bytes, &mut cur, le)?;
+            let string_buf_sz = read_sf_i32(file_bytes, &mut cur, le)?;
+            if num_nodes < 0 || string_buf_sz < 0 {
+                return None;
+            }
+            let node_sz = if version >= 19 { 32usize } else { 24usize };
+            let skip = (num_nodes as usize)
+                .checked_mul(node_sz)?
+                .checked_add(string_buf_sz as usize)?;
+            cur = cur.checked_add(skip)?;
+            if cur > file_bytes.len() {
+                return None;
+            }
+            if version >= 21 {
+                let dep_count = read_sf_i32(file_bytes, &mut cur, le)?;
+                if dep_count < 0 {
+                    return None;
+                }
+                cur = cur.checked_add((dep_count as usize).checked_mul(4)?)?;
+                if cur > file_bytes.len() {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let object_count = read_sf_i32(file_bytes, &mut cur, le)?;
+    if !(0..=100_000).contains(&object_count) {
+        return None;
+    }
+    for _ in 0..object_count {
+        cur = (cur + 3) & !3;
+        let _path_id = read_sf_i64(file_bytes, &mut cur, le)?;
+        let byte_start = if version >= 22 {
+            read_sf_i64(file_bytes, &mut cur, le)? as u64 as usize
+        } else {
+            read_sf_u32(file_bytes, &mut cur, le)? as usize
+        };
+        let byte_size = read_sf_u32(file_bytes, &mut cur, le)? as usize;
+        let type_id = read_sf_i32(file_bytes, &mut cur, le)?;
+        if version == 15 || version == 16 {
+            cur += 1;
+        }
+        let class_id = *type_classes.get(type_id as usize)?;
+        if class_id == 49 {
+            let abs_start = data_offset.checked_add(byte_start)?;
+            let abs_end = abs_start.checked_add(byte_size)?;
+            if abs_end <= file_bytes.len() {
+                if let Some(text) = parse_text_asset_payload(&file_bytes[abs_start..abs_end]) {
+                    return Some(text);
+                }
+            }
+        }
+    }
+
+    None
+}
+
 /// Scans decompressed data bytes for UTF-8 CSV content as a resilient fallback.
 fn extract_text_asset_heuristic(data: &[u8]) -> Result<String, String> {
     let mut i = 0;
     while i + 8 < data.len() {
         let candidate_len = u32::from_le_bytes(data[i..i + 4].try_into().unwrap()) as usize;
-        if candidate_len >= 16 && candidate_len <= 1_000_000 && i + 4 + candidate_len <= data.len()
-        {
+        if (10..=1_000_000).contains(&candidate_len) && i + 4 + candidate_len <= data.len() {
             let slice = &data[i + 4..i + 4 + candidate_len];
             if let Ok(text) = std::str::from_utf8(slice) {
-                if (text.starts_with("time,") || text.starts_with("0,") || text.contains(",\""))
-                    && text.contains('\n')
+                let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+                if (body.starts_with("time,")
+                    || body.starts_with("Time,")
+                    || body.starts_with("0,")
+                    || body.contains(",\""))
+                    && body.contains('\n')
                 {
                     return Ok(text.to_string());
                 }
@@ -373,9 +538,10 @@ pub fn parse_lyrics_csv(csv_text: &str) -> Vec<LyricsTrigger> {
     parse_lyrics_csv_counted(csv_text).0
 }
 
-/// Parses lyrics CSV text and also reports how many non-header data rows were
-/// attempted, so callers can distinguish "no lyric rows at all" from "rows
-/// existed but none parsed".
+/// Parses lyrics CSV text and also reports how many non-header lyric rows were
+/// attempted, so callers can distinguish "no lyric rows at all" (including
+/// instrumental scores containing only a `0,` clear marker) from "rows existed
+/// but none parsed".
 pub fn parse_lyrics_csv_counted(csv_text: &str) -> (Vec<LyricsTrigger>, usize) {
     let body = csv_text.strip_prefix('\u{feff}').unwrap_or(csv_text);
     let mut triggers = Vec::new();
@@ -412,22 +578,10 @@ pub fn parse_lyrics_csv_counted(csv_text: &str) -> (Vec<LyricsTrigger>, usize) {
             }
         };
 
-        let unquoted =
-            if raw_text.starts_with('"') && raw_text.ends_with('"') && raw_text.len() >= 2 {
-                &raw_text[1..raw_text.len() - 1]
-            } else {
-                raw_text
-            };
+        let clean_text = unescape_lyrics_cell(raw_text);
 
-        let clean_text = unquoted
-            .replace("\"\"", "\"")
-            .replace("[COMMA]", ",")
-            .replace("&&", "&")
-            .replace("\\n", "\n")
-            .replace('\r', "");
-
-        data_rows += 1;
         if !clean_text.is_empty() {
+            data_rows += 1;
             triggers.push(LyricsTrigger {
                 time_ms,
                 text: clean_text,
@@ -439,10 +593,101 @@ pub fn parse_lyrics_csv_counted(csv_text: &str) -> (Vec<LyricsTrigger>, usize) {
     (triggers, data_rows)
 }
 
+/// Unescapes one lyrics CSV text cell: strips the wrapping quotes and turns the game's inline
+/// markers (`[COMMA]`, `""`, `&&`, `\n`) into the characters the stage shows.
+pub(crate) fn unescape_lyrics_cell(raw_text: &str) -> String {
+    let raw_text = raw_text.trim();
+    let unquoted = if raw_text.starts_with('"') && raw_text.ends_with('"') && raw_text.len() >= 2 {
+        &raw_text[1..raw_text.len() - 1]
+    } else {
+        raw_text
+    };
+
+    unquoted
+        .replace("\"\"", "\"")
+        .replace("[COMMA]", ",")
+        .replace("&&", "&")
+        .replace("\\n", "\n")
+        .replace('\r', "")
+}
+
+/// Parses every `time_ms,text` row of a lyrics CSV, keeping the empty rows the game writes as clear
+/// markers: they close the previous line, which is what gives an exported subtitle its end time.
+/// Rows come back in time order, stable for equal timestamps.
+pub(crate) fn parse_lyrics_rows(csv_text: &str) -> Vec<(u32, String)> {
+    let body = csv_text.strip_prefix('\u{feff}').unwrap_or(csv_text);
+    let mut rows = Vec::new();
+
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        let mut parts = line.splitn(2, ',');
+        let time_str = match parts.next() {
+            Some(t) => t.trim().trim_matches('"'),
+            None => continue,
+        };
+        if time_str.eq_ignore_ascii_case("time") {
+            continue;
+        }
+        let Ok(time_ms) = time_str.parse::<u32>() else {
+            continue;
+        };
+        let text = match parts.next() {
+            Some(t) => unescape_lyrics_cell(t),
+            None => continue,
+        };
+        rows.push((time_ms, text));
+    }
+
+    rows.sort_by_key(|(time_ms, _)| *time_ms);
+    rows
+}
+
+/// Reads the song's lyrics bundle and turns it into subtitle cues whose end times respect the game's
+/// clear markers. The bundle is only ever read: nothing is written back to the game folder.
+pub fn extract_lyrics_cues_with_ends(
+    game_dir: &Path,
+    music_id: i32,
+    manifest: &[ManifestEntry],
+    duration_ms: Option<u32>,
+) -> Result<Vec<crate::gamelive::subtitles::SubtitleCue>, String> {
+    let lyrics_names = [
+        format!("live/musicscores/m{music_id}/m{music_id}_lyrics"),
+        format!("live/musicscores/m{:04}/m{:04}_lyrics", music_id, music_id),
+    ];
+    let entry = find_manifest_entry(manifest, &lyrics_names)
+        .ok_or_else(|| format!("Song #{music_id} has no lyrics asset"))?;
+    let csv_text = read_text_asset(game_dir, entry).map_err(lyrics_read_reason)?;
+    let rows = parse_lyrics_rows(&csv_text);
+    if rows.is_empty() {
+        return Err(format!("The lyrics asset of song #{music_id} has no rows"));
+    }
+    Ok(crate::gamelive::subtitles::cues_from_rows(
+        &rows,
+        duration_ms,
+    ))
+}
+
+/// Turns a failed score read into the reason an export can report.
+fn lyrics_read_reason(state: LyricsLoadState) -> String {
+    match state {
+        LyricsLoadState::NoScoreAsset => "The song has no lyrics asset".to_string(),
+        LyricsLoadState::NotDownloaded => "The lyrics asset is not downloaded".to_string(),
+        LyricsLoadState::Failed(error) => error,
+        LyricsLoadState::NotLoaded | LyricsLoadState::Loaded { .. } => {
+            "The lyrics asset is unavailable".to_string()
+        }
+    }
+}
+
 /// Parses vocal part trigger CSV text into sorted `PartTrigger` list.
 pub fn parse_part_csv(csv_text: &str, expected_members: usize) -> Vec<PartTrigger> {
     let mut triggers = Vec::new();
-    let lines: Vec<&str> = csv_text
+    let body = csv_text.strip_prefix('\u{feff}').unwrap_or(csv_text);
+    let lines: Vec<&str> = body
         .lines()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty())
@@ -552,8 +797,9 @@ fn find_manifest_entry<'a>(
         .find_map(|n| manifest.iter().find(|e| e.name.eq_ignore_ascii_case(n)))
 }
 
-/// Reads and extracts the TextAsset CSV from a manifest entry's bundle file,
-/// classifying a missing file as not-downloaded and other failures as errors.
+/// Reads, decrypts (when `entry.encryption_key != 0`), and extracts the TextAsset CSV
+/// from a manifest entry's bundle file, classifying a missing file as not-downloaded
+/// and other failures as errors.
 fn read_text_asset(game_dir: &Path, entry: &ManifestEntry) -> Result<String, LyricsLoadState> {
     let path = entry.file_path(game_dir);
     if !path.is_file() {
@@ -563,6 +809,7 @@ fn read_text_asset(game_dir: &Path, entry: &ManifestEntry) -> Result<String, Lyr
     File::open(&path)
         .and_then(|mut f| f.read_to_end(&mut bytes))
         .map_err(|e| LyricsLoadState::Failed(format!("read error: {e}")))?;
+    crate::gameaudio::meta::decrypt_bundle_in_place(&mut bytes, entry.encryption_key);
     extract_text_asset_from_bundle(&bytes).map_err(LyricsLoadState::Failed)
 }
 
@@ -639,6 +886,7 @@ mod tests {
             kind: 0,
             state: 1,
             priority: 0,
+            encryption_key: 0,
         }
     }
 
@@ -690,6 +938,30 @@ mod tests {
         let (triggers, rows) = parse_lyrics_csv_counted("time,text\nxx,bad row\nyy,worse row\n");
         assert!(triggers.is_empty());
         assert_eq!(rows, 2);
+    }
+
+    #[test]
+    fn parse_lyrics_rows_keeps_clear_markers_for_subtitles() {
+        let csv = "time,text\n1000,\"A\"\n2000,\n3000,B\n";
+        let rows = parse_lyrics_rows(csv);
+        assert_eq!(
+            rows,
+            vec![
+                (1000u32, "A".to_string()),
+                (2000, String::new()),
+                (3000, "B".to_string())
+            ]
+        );
+        // The karaoke parser still drops the marker, so existing behaviour is untouched.
+        assert_eq!(parse_lyrics_csv(csv).len(), 2);
+    }
+
+    #[test]
+    fn extract_lyrics_cues_needs_a_lyrics_asset() {
+        let dir = temp_dir("cues_missing");
+        let error = extract_lyrics_cues_with_ends(&dir, 1181, &[], None).unwrap_err();
+        assert!(error.contains("#1181"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

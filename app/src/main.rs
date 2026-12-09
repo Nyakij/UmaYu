@@ -8,6 +8,7 @@
 #[macro_use]
 mod lang;
 mod agent;
+mod ai_security;
 mod ask;
 mod ask_opencode;
 mod career;
@@ -16,26 +17,35 @@ mod collection_kit;
 mod course_notes;
 mod data;
 mod digest;
+mod event_banners;
 mod gameaudio;
+mod gamelive;
 mod home;
 mod knowledge;
 mod live;
 mod meta;
 mod notes;
+mod notifications;
 mod onboarding;
 mod onboarding_grid;
 mod paste;
 mod plan_sim;
 mod profile;
+mod race3d;
 mod recommend;
 mod settings;
 mod settings_page;
+#[macro_use]
+mod music_player_ui;
+mod shortcuts;
 mod sim;
+mod single_instance;
 mod skill_opt;
 mod skill_pick;
 mod tab_cards;
 mod tab_career;
 mod tab_collection;
+mod tab_live;
 mod tab_music;
 mod tab_overview;
 mod tab_planner;
@@ -44,11 +54,16 @@ mod tab_sim;
 mod tab_skills;
 mod tab_umas;
 mod theme;
+mod time_sync;
+mod tray;
 mod ui_util;
+mod win32;
+mod window_layout;
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use data::{Roster, Source, SupportCard, Uma};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, vec2};
@@ -56,22 +71,57 @@ use knowledge::{Knowledge, SkillSource};
 use ui_util::{semibold, tier_color};
 
 /// Window icon: Special Week's portrait, embedded so the exe has it anywhere.
-fn window_icon() -> Option<egui::IconData> {
-    let img = image::load_from_memory_with_format(
-        include_bytes!("../assets/umas/100101.webp"),
-        image::ImageFormat::WebP,
-    )
-    .ok()?;
-    let rgba = img.into_rgba8();
-    Some(egui::IconData {
-        width: rgba.width(),
-        height: rgba.height(),
-        rgba: rgba.into_raw(),
+/// The app icon, decoded once per process.
+///
+/// The `Arc` identity matters: `egui` compares icons with `Arc::ptr_eq` every frame, so a fresh
+/// decode would fire `ViewportCommand::Icon` (a Win32 `CreateIcon` + `WM_SETICON`) on every
+/// window every frame.
+pub(crate) fn window_icon() -> Option<std::sync::Arc<egui::IconData>> {
+    static ICON: std::sync::OnceLock<Option<std::sync::Arc<egui::IconData>>> =
+        std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        let img = image::load_from_memory_with_format(
+            include_bytes!("../assets/umas/100101.webp"),
+            image::ImageFormat::WebP,
+        )
+        .ok()?;
+        let rgba = img.into_rgba8();
+        Some(std::sync::Arc::new(egui::IconData {
+            width: rgba.width(),
+            height: rgba.height(),
+            rgba: rgba.into_raw(),
+        }))
     })
+    .clone()
+}
+
+/// Whether this launch asked to start hidden in the system tray (`--background` / `--tray`),
+/// which is what the Windows login entry passes.
+fn background_launch(args: &[std::ffi::OsString]) -> bool {
+    args.iter().any(|a| {
+        let arg = a.to_string_lossy();
+        arg == win32::BACKGROUND_ARG || arg == win32::BACKGROUND_ARG_ALIAS
+    })
+}
+
+/// Rewrites the Windows startup entry when the setting is on but the registered command no
+/// longer matches this executable (a portable copy that moved, a new install path).
+fn repair_startup_entry() {
+    if settings::get("autostart_background").and_then(|v| v.as_bool()) != Some(true) {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let expected = win32::startup_command(&exe);
+    if win32::startup_registry_read().as_deref() != Some(expected.as_str()) {
+        let _ = win32::startup_registry_set(&exe);
+    }
 }
 
 fn main() -> eframe::Result {
     settings::migrate_appdata();
+
     // `umayu --simulate plans/<plan>.md`: race the plan (1000 runs, same setup as the Planner's
     // Simulate button), write its ## Simulation section, and exit without opening a window.
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -149,24 +199,71 @@ fn main() -> eframe::Result {
         println!("{msg}");
         std::process::exit(code);
     }
-    let root = data::find_root(args.first().map(PathBuf::from));
-    // UMALORD_WINDOW=WxH overrides the start size (dev aid for full-page screenshots).
-    let size = std::env::var("UMALORD_WINDOW")
+    // Single-instance guard, GUI path only: the submodes above exited already, and the
+    // headless screenshot pipeline (UMALORD_SCREENSHOT) must run next to a live app. The
+    // first copy keeps the mutex for its lifetime and listens for activate requests; a
+    // second copy wakes the running one, tells the user and exits before any tray icon.
+    // A login launch is the exception: it leaves silently, so Windows never shows a dialog at
+    // sign-in and a running copy is not dragged to the front.
+    let background = background_launch(&args);
+    let activate_flag = if std::env::var_os("UMALORD_SCREENSHOT").is_some() {
+        None
+    } else if single_instance::acquire() {
+        Some(single_instance::spawn_activate_listener())
+    } else if background {
+        std::process::exit(0);
+    } else {
+        let signaled = single_instance::notify_existing();
+        single_instance::alert_already_running(signaled);
+        std::process::exit(0);
+    };
+    // A portable copy that moved keeps its login entry valid.
+    if std::env::var_os("UMALORD_SCREENSHOT").is_none() {
+        repair_startup_entry();
+    }
+    let first_arg_path = args.first().and_then(|a| {
+        let s = a.to_string_lossy();
+        if s.starts_with('?') || s.starts_with("umayu:") || s.starts_with("--") {
+            None
+        } else {
+            Some(PathBuf::from(a))
+        }
+    });
+    let root = data::find_root(first_arg_path);
+    // UMALORD_WINDOW=WxH overrides the start size (dev aid for full-page screenshots). Otherwise
+    // the window layout engine sizes and centres the window for the detected desktop, so a
+    // 1366×768 laptop, a 1080p screen at 150 % DPI and an ultrawide all get a fitting window.
+    let override_size = std::env::var("UMALORD_WINDOW")
         .ok()
         .and_then(|s| {
             s.split_once('x')
                 .and_then(|(w, h)| Some([w.trim().parse().ok()?, h.trim().parse().ok()?]))
-        })
+        });
+    let arranged = window_layout::WindowLayoutManager::initial_main_viewport();
+    let size = override_size
+        .or_else(|| arranged.map(|(size, _)| [size.x, size.y]))
         .unwrap_or([1400.0, 900.0]);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("UmaYu")
         .with_inner_size(size)
-        .with_min_inner_size([960.0, 600.0]);
+        .with_min_inner_size([
+            window_layout::MAIN_APP_MIN_LOGICAL.0,
+            window_layout::MAIN_APP_MIN_LOGICAL.1,
+        ]);
+    if let Some((_, pos)) = arranged {
+        viewport = viewport.with_position(pos);
+    }
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(icon);
     }
+    // A login launch has no window to show: it opens straight into the tray.
+    let start_hidden = background && std::env::var_os("UMALORD_SCREENSHOT").is_none();
+    if start_hidden {
+        viewport = viewport.with_visible(false);
+    }
     let options = eframe::NativeOptions {
         viewport,
+        renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
     eframe::run_native(
@@ -174,15 +271,31 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
-            let app = App::new(root);
+            let mut app = App::new(root);
+            app.single_instance_flag = activate_flag;
             // A profile shown with UMALORD_PROFILE isn't the account: keep the digest of the real one.
             if std::env::var_os("UMALORD_PROFILE").is_none() {
                 app.write_digest();
             }
             theme::install(&cc.egui_ctx, app.mode);
             theme::set_compact(&cc.egui_ctx, app.compact);
+            // Windows attributes UmaYu's toasts through this per-user AppUserModelId.
+            if app.screenshot_to.is_none() {
+                notifications::register_identity();
+            }
             if (app.ui_scale - 1.0).abs() > 0.001 {
                 cc.egui_ctx.set_zoom_factor(app.ui_scale);
+            }
+            // The tray icon, unless the headless screenshot pipeline runs (its Close must go
+            // through instead of being intercepted as a hide-to-tray). A login launch always
+            // gets one, even with the tray switched off, so the hidden app stays reachable.
+            if app.screenshot_to.is_none() && (app.tray_enabled || start_hidden) {
+                app.init_tray(&cc.egui_ctx);
+            }
+            // The window was created hidden: the app is already in the tray.
+            if start_hidden {
+                app.tray_window_hidden = true;
+                app.startup_hide_pending = true;
             }
             Ok(Box::new(app))
         }),
@@ -844,6 +957,8 @@ pub(crate) enum Tab {
     Notes,
     /// Game audio library: Files browser, Jukebox, and Live player.
     Music,
+    /// Winning Live concert viewer: Studio and Songs sub-tabs.
+    Live,
 }
 
 /// The Career tab's sub-tabs, in the order a career goes: plan it, race it, log it.
@@ -886,6 +1001,7 @@ impl Tab {
             Tab::Ask => "ask",
             Tab::Notes => "notes",
             Tab::Music => "music",
+            Tab::Live => "live",
         }
     }
 
@@ -897,6 +1013,7 @@ impl Tab {
             "career" => Some(Tab::Career),
             "ask" => Some(Tab::Ask),
             "music" => Some(Tab::Music),
+            "live" => Some(Tab::Live),
             _ => None,
         }
     }
@@ -933,6 +1050,11 @@ impl Tab {
                 "🎵",
                 "Music",
                 "Game audio library: browse sound files, jukebox songs, and live music.",
+            ),
+            Tab::Live => (
+                "🎬",
+                "Live",
+                "Winning Live concert viewer: customize stage lineup and costumes, and watch synchronized live performances.",
             ),
         }
     }
@@ -1055,22 +1177,15 @@ pub(crate) const GLOSSARY: &[(&str, &str)] = &[
         "Conditions",
         "The ground (Firm to Heavy), weather and season of a race. Some skills only work in some conditions.",
     ),
-];
-
-/// Keyboard shortcuts, as Help lists them (`App::shortcuts` handles them).
-pub(crate) const SHORTCUTS: &[(&str, &str)] = &[
     (
-        "Ctrl+1 … Ctrl+4",
-        "Switch tabs: Home, Collection, Career, Ask",
+        "Unity Live",
+        "External 3D concert renderer for Winning Live performances, featuring full dance choreography, camera timeline, lipsync, and stage effects.",
     ),
-    ("Ctrl+,", "Open Settings"),
-    ("Ctrl+F", "Jump to the page's search box"),
-    ("Ctrl+S", "Save the plan (on Career → Plan)"),
-    ("F5", "Reload your roster, game data and plans from disk"),
-    ("Esc", "Close Help, a dialog, or the details panel"),
-    ("?", "Open this Help"),
 ];
 
+/// Every keyboard shortcut the app and the Live player understand lives in
+/// [`shortcuts`], which Settings and Help both render.
+///
 /// The Collection tab's sub-tabs.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum CollectionTab {
@@ -1091,6 +1206,97 @@ pub(crate) enum Jump {
     Uma(u32),
     Card(u32),
     Skill(u32),
+}
+
+/// Window title of the companion's single stage window, shared by Live 3D and Race 3D.
+const STAGE_WINDOW_TITLE: &str = "UmaYu Live";
+/// How long a requested raise keeps waiting for Unity to reveal its preloaded window.
+///
+/// The reveal happens 5–15 s after the spawn, so the request is made on the launch/reveal
+/// transition rather than on a timer; this budget only bounds a request whose window never
+/// arrives (a failed launch), after which the raise is dropped instead of retried forever.
+const STAGE_RAISE_WAIT: std::time::Duration = std::time::Duration::from_millis(2_500);
+/// Delay of the single settle raise after the first one lands.
+///
+/// Unity re-applies its window mode one frame after reveal (`VerifyWindowModeNextFrame` →
+/// `Screen.SetResolution` + `SetWindowPos(SWP_NOZORDER)`), which can push the window back
+/// behind the foreground app; one follow-up raise covers it and then the Z-order is untouched.
+const STAGE_RAISE_SETTLE: std::time::Duration = std::time::Duration::from_millis(220);
+/// Minimum gap between stage-window scans while a raise is waiting for the reveal.
+const STAGE_RAISE_RESCAN: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// One-shot foreground raise of a Unity stage window.
+///
+/// Unity preloads its window invisible (`LWA_ALPHA = 0`, `WS_EX_TOOLWINDOW`) and then reveals it
+/// from a background process, which Windows' foreground lock refuses to activate — the window
+/// stays buried behind whatever the user switched to during the preload. The app therefore
+/// raises the revealed window itself, exactly once per request plus one settle follow-up, so
+/// Alt-Tab and manual window switching keep working afterwards.
+#[derive(Default)]
+struct StageRaise {
+    /// While set, the raise is waiting for the reveal until this instant.
+    pending_until: Option<std::time::Instant>,
+    /// The follow-up raise scheduled at this instant, once the first one landed.
+    settle_at: Option<std::time::Instant>,
+    /// When the stage window may be scanned again while the raise is in flight.
+    next_scan: Option<std::time::Instant>,
+    /// The stage window handle, kept for the settle follow-up.
+    hwnd: Option<win32::Hwnd>,
+}
+
+impl StageRaise {
+    /// Requests a raise: it fires on this frame when the window is already revealed, otherwise
+    /// as soon as the reveal is observed.
+    fn request(&mut self, now: std::time::Instant) {
+        self.pending_until = Some(now + STAGE_RAISE_WAIT);
+        self.settle_at = None;
+        self.next_scan = None;
+    }
+
+    /// Drops any pending raise; `UMALORD_SCREENSHOT` runs must never move the Z-order.
+    fn cancel(&mut self) {
+        self.pending_until = None;
+        self.settle_at = None;
+        self.next_scan = None;
+        self.hwnd = None;
+    }
+}
+
+/// Advances one stage window's raise for this frame: locates the window, raises it the moment it
+/// is genuinely revealed, then fires the single settle follow-up and goes idle.
+fn step_stage_raise(latch: &mut StageRaise, pid: Option<u32>, now: std::time::Instant) {
+    if latch.pending_until.is_none() && latch.settle_at.is_none() {
+        latch.hwnd = None;
+        return;
+    }
+    if latch.hwnd.is_some_and(|h| !win32::is_window(h)) {
+        latch.hwnd = None;
+    }
+    if latch.hwnd.is_none() && latch.next_scan.map_or(true, |at| now >= at) {
+        latch.hwnd = win32::find_window(pid, STAGE_WINDOW_TITLE);
+        latch.next_scan = Some(now + STAGE_RAISE_RESCAN);
+    }
+    let revealed = latch.hwnd.is_some_and(win32::is_window_revealed);
+    let raise = |hwnd: win32::Hwnd| {
+        if let Some(pid) = pid {
+            win32::allow_set_foreground(pid);
+        }
+        win32::bring_window_to_front(hwnd);
+    };
+    if let Some(hwnd) = latch.hwnd.filter(|_| revealed) {
+        raise(hwnd);
+        latch.pending_until = None;
+        latch.settle_at = Some(now + STAGE_RAISE_SETTLE);
+    } else if latch.pending_until.is_some_and(|until| now >= until) {
+        // The window never surfaced (failed launch): stop waiting instead of retrying forever.
+        latch.pending_until = None;
+    }
+    if latch.settle_at.is_some_and(|at| now >= at) {
+        latch.settle_at = None;
+        if let Some(hwnd) = latch.hwnd.filter(|_| revealed) {
+            raise(hwnd);
+        }
+    }
 }
 
 pub(crate) struct App {
@@ -1150,14 +1356,52 @@ pub(crate) struct App {
     pub look: theme::Look,
     /// The Settings window.
     pub settings: settings_page::SettingsState,
+    /// The in-app `UmaYuLive` setup pipeline; polled from `App::logic` so it survives closing
+    /// Settings or switching tabs.
+    pub setup: settings_page::UnitySetupState,
     /// The live Champions Meeting schedule (official news and Umalator), refreshed in the background.
     pub live: live::LiveState,
     /// Home's derived data and daily picks.
     pub home: home::HomeState,
+    /// Home's "Coming up" banner images: decoded once, kept in `%APPDATA%\UmaYu\cache\event_banners`.
+    pub event_banners: event_banners::EventBannerCache,
+    /// The synced UTC clock and the user's living timezone, shared by every clock in the app.
+    pub time_sync: time_sync::TimeSyncState,
+    /// The daily Windows 11 schedule notification: settings, digest preview and scheduler.
+    pub notifications: notifications::NotificationState,
     /// Game audio subsystem: local music player, live music, and jukebox.
     pub gameaudio: gameaudio::GameAudioState,
     /// Music tab state.
     pub music: tab_music::MusicTabState,
+    /// Winning Live concert viewer subsystem.
+    pub gamelive: gamelive::GameLiveState,
+    /// Race 3D session: the second UmaYuLive window that replays the Race sim's field.
+    pub race3d: race3d::Race3dSession,
+    /// Race 3D control strip: the transport and status surface for that session.
+    pub race_dock_plugin: gamelive::RaceDockPlugin,
+    /// Whether the previous frame was on Career → Race sim, to notice leaving it.
+    pub(crate) race_was_on_page: bool,
+    /// Whether the "the race is still running" confirmation is showing.
+    pub race_leave_prompt: bool,
+    /// Live tab state (`self.live` is already used by `live::LiveState` for CM schedules).
+    pub live_tab: tab_live::LiveTabState,
+    /// Dedicated floating popup window plug-in for Live 3D playback controls.
+    pub live_popup_plugin: gamelive::LiveControlPopupPlugin,
+    /// Dedicated floating toolbar window plug-in for Live 3D basic controls.
+    pub live_toolbar_plugin: gamelive::LiveToolbarPlugin,
+    /// Live 3D control dock plug-in: a hover-revealed bar hugging the Unity window's bottom
+    /// edge, active when the `gamelive_control_mode` setting is `dock` (the default).
+    pub live_dock_plugin: gamelive::LiveDockPlugin,
+    /// Which Live 3D control mode was active last frame, to apply mode switches.
+    last_control_mode: gamelive::LiveControlMode,
+    pub devtools_plugin: gamelive::LiveDevToolsPlugin,
+    /// One-shot foreground raise for the Live 3D stage window (`UmaYu Live`).
+    live_stage_raise: StageRaise,
+    /// One-shot foreground raise for the Race 3D stage window (same executable).
+    race_stage_raise: StageRaise,
+    /// Display topology, layout preferences and the placement of every window the adaptive
+    /// window layout engine arranges.
+    pub window_layout: window_layout::WindowLayoutManager,
     /// UMALORD_RAIL: start with the Collection filters folded, for screenshots.
     pub debug_rail: bool,
     /// UMALORD_EXTRA: after a Compare, also run "what each skill is worth" and "where training points matter".
@@ -1170,6 +1414,9 @@ pub(crate) struct App {
     screenshot_requested: bool,
     debug_question: Option<String>,
     pub debug_asked: bool,
+    /// `UMALORD_VERIFY_KEY=1`: run the `Verify key & TLS` check on launch, so the result can be
+    /// captured without a mouse.
+    debug_verify_key: bool,
     /// When an approval card first showed (UMALORD_APPROVE=ask).
     debug_approval_at: Option<f64>,
     debug_install: bool,
@@ -1177,6 +1424,60 @@ pub(crate) struct App {
     pub debug_scroll: Option<f32>,
     /// `UMALORD_RUN=1`: start the Race sim run (or the planner's skill simulation) on launch.
     debug_run: bool,
+    /// `UMALORD_SHOT_EVERY=<ms>` with `UMALORD_SCREENSHOT=<path>` and `UMALORD_SHOTS=<n>`:
+    /// save `path`, `path-2` … every <ms> instead of one shot at 2.5 s, so an animation can be
+    /// verified frame by frame in a single headless run.
+    debug_shot_every: Option<std::time::Duration>,
+    /// How many timed shots to take (`UMALORD_SHOTS`, default 4).
+    debug_shots_left: u32,
+    /// When the next timed shot is due.
+    debug_shot_next: std::time::Instant,
+    /// `UMALORD_JUKEBOX=<music_id>[:S|G][,<action>...]`: once the Jukebox catalog is loaded,
+    /// start that song as if its quick-play pill had been pressed, then apply the actions in
+    /// order (`next`, `prev`, `pause`, `play`, `shuffle`, `loop`, `loop`, `seek:<secs>`,
+    /// `stop`), 1.5 s apart, for headless end-to-end runs of the Music player.
+    debug_jukebox: Option<(i32, crate::gameaudio::JukeboxVersion, VecDeque<String>)>,
+    /// When the next `UMALORD_JUKEBOX` step may run.
+    debug_juke_next: std::time::Instant,
+    /// Whether the `UMALORD_JUKEBOX` first step (starting the song) has run.
+    debug_juke_started: bool,
+    /// `UMALORD_UNITY=1` (optionally `UMALORD_UNITY_SONG=<music_id>`): once the Live catalog
+    /// is ready, select that song and start Unity Live as if ▶ 3D Live had been pressed.
+    debug_unity: Option<i32>,
+    /// `UMALORD_RACE3D=1`: once the Race sim has data and two outfits, take the 3D branch of
+    /// the Run popup (18 umas, paddock, course camera) as if it had been picked.
+    debug_race3d: bool,
+    /// `UMALORD_UNITY_TRANSPORT="pause,seek:90,play,kill"`: once the Unity window is connected
+    /// and a song is loaded, drive the mini-player's remote transport steps 2 s apart
+    /// (`kill` simulates the user closing the Unity window), for headless end-to-end runs.
+    debug_unity_transport: Option<VecDeque<String>>,
+    /// When the next `UMALORD_UNITY_TRANSPORT` step may run.
+    debug_transport_next: std::time::Instant,
+    /// `UMALORD_UNITY_CAMERA="stage,free,auto"`: once the Unity window is connected and a song
+    /// is loaded, press the toolbar's camera-mode buttons in order, 2 s apart, for headless
+    /// end-to-end runs.
+    debug_unity_camera: Option<VecDeque<String>>,
+    /// When the next `UMALORD_UNITY_CAMERA` step may run.
+    debug_camera_next: std::time::Instant,
+    /// `UMALORD_UNITY_FACE="on,off,on"`: once the Unity window is connected and a song is
+    /// loaded, toggle the toolbar's facial-expression checkbox in order, 2 s apart, for
+    /// headless end-to-end runs.
+    debug_unity_face: Option<VecDeque<String>>,
+    /// When the next `UMALORD_UNITY_FACE` step may run.
+    debug_face_next: std::time::Instant,
+    /// `UMALORD_UNITY_FX="cyalume:off,monitor:off,laser:on"`: once the Unity window is
+    /// connected and a song is loaded, flip the toolbar's stage-FX checkboxes in order,
+    /// 2 s apart (steps are `layer:on|off` with layers stage/cyalume/monitor/laser), for
+    /// headless end-to-end runs.
+    debug_unity_fx: Option<VecDeque<(String, bool)>>,
+    /// When the next `UMALORD_UNITY_FX` step may run.
+    debug_fx_next: std::time::Instant,
+    /// `UMALORD_UNITY_SNAP="1,2"`: once the Unity window is connected and a song is loaded,
+    /// trigger Unity screenshot requests with the given supersampling scales, 2 s apart,
+    /// for headless end-to-end runs.
+    debug_unity_snap: Option<VecDeque<u32>>,
+    /// When the next `UMALORD_UNITY_SNAP` step may run.
+    debug_snap_next: std::time::Instant,
     /// `UMALORD_HOVER=<id>`: draw that setup tile as if the mouse were on it, for screenshots.
     pub debug_hover: Option<u32>,
     /// Volume requested above 200% awaiting user confirmation.
@@ -1191,6 +1492,25 @@ pub(crate) struct App {
     pub pinned_tab: Option<Tab>,
     /// Whether to open the pinned tab on startup instead of Home (persisted in settings.json).
     pub open_pinned_tab_on_start: bool,
+    /// The system tray icon and menu; created in main's creator closure (None without one).
+    pub tray: Option<tray::Tray>,
+    /// The tray icon is shown; `tray_enabled` in settings.json (default on).
+    pub tray_enabled: bool,
+    /// Closing the window hides it to the tray; `tray_close_to_tray` in settings.json (default on).
+    pub tray_close_to_tray: bool,
+    /// Windows opens UmaYu hidden in the tray at login; `autostart_background` in settings.json.
+    pub autostart_background: bool,
+    /// When the background tick last looked at how old the schedule is (`live_stale_poll`).
+    live_stale_check: std::time::Instant,
+    /// A real exit was asked for (tray menu Quit): the next close request goes through.
+    tray_allow_close: bool,
+    /// The window is hidden to the tray (we sent Visible(false)).
+    tray_window_hidden: bool,
+    /// A login launch still has to hide the window eframe shows after its first painted frame.
+    startup_hide_pending: bool,
+    /// Set by the single-instance activate listener (`single_instance.rs`): a second copy
+    /// asked this one to show its window. None in the screenshot pipeline and headless runs.
+    single_instance_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// The frame every page's central panel uses: see-through, with the same margins everywhere.
@@ -1235,6 +1555,28 @@ fn scan_art(root: Option<&Path>, sub: &str) -> HashSet<u32> {
         .flatten()
         .filter_map(|e| e.path().file_stem()?.to_str()?.parse().ok())
         .collect()
+}
+
+/// Parses `UMALORD_JUKEBOX`: `<music_id>[:S|G][,<action>...]` into the song, the version to
+/// ask for, and the actions to apply afterwards. Invalid specs yield `None`, so a typo never
+/// starts playback.
+fn parse_jukebox_spec(
+    spec: &str,
+) -> Option<(i32, crate::gameaudio::JukeboxVersion, VecDeque<String>)> {
+    let mut parts = spec.split(',');
+    let head = parts.next()?.trim();
+    let (id_text, version) = match head.split_once(':') {
+        Some((id, "G" | "g")) => (id, crate::gameaudio::JukeboxVersion::GameSize),
+        Some((id, "S" | "s")) => (id, crate::gameaudio::JukeboxVersion::Short),
+        Some((id, _)) => (id, crate::gameaudio::JukeboxVersion::Short),
+        None => (head, crate::gameaudio::JukeboxVersion::Short),
+    };
+    let music_id = id_text.trim().parse::<i32>().ok()?;
+    let actions = parts
+        .map(|part| part.trim().to_string())
+        .filter(|part| !part.is_empty())
+        .collect();
+    Some((music_id, version, actions))
 }
 
 impl App {
@@ -1329,10 +1671,28 @@ impl App {
             ),
             onboarding: Default::default(),
             settings: Default::default(),
+            setup: Default::default(),
             live: Default::default(),
             home: Default::default(),
+            event_banners: Default::default(),
+            time_sync: Default::default(),
+            notifications: Default::default(),
             gameaudio: gameaudio::GameAudioState::new(),
             music: Default::default(),
+            gamelive: gamelive::GameLiveState::new(),
+            race3d: race3d::Race3dSession::default(),
+            race_dock_plugin: gamelive::RaceDockPlugin::new(),
+            race_was_on_page: false,
+            race_leave_prompt: false,
+            live_tab: Default::default(),
+            live_popup_plugin: gamelive::LiveControlPopupPlugin::new(),
+            live_toolbar_plugin: gamelive::LiveToolbarPlugin::new(),
+            live_dock_plugin: gamelive::LiveDockPlugin::new(),
+            last_control_mode: gamelive::control_mode(),
+            devtools_plugin: gamelive::LiveDevToolsPlugin::new(),
+            live_stage_raise: StageRaise::default(),
+            race_stage_raise: StageRaise::default(),
+            window_layout: window_layout::WindowLayoutManager::new(),
             debug_rail: false,
             debug_extra: false,
             debug_replay: None,
@@ -1340,10 +1700,74 @@ impl App {
             screenshot_requested: false,
             debug_question: env("UMALORD_ASK").filter(|q| !q.trim().is_empty()),
             debug_asked: false,
+            debug_verify_key: env("UMALORD_VERIFY_KEY").is_some_and(|v| v == "1"),
             debug_approval_at: None,
             debug_install: env("UMALORD_INSTALL").is_some_and(|v| v == "1"),
             debug_scroll: env("UMALORD_SCROLL").and_then(|s| s.parse().ok()),
             debug_run: env("UMALORD_RUN").is_some_and(|v| v == "1"),
+            debug_shot_every: env("UMALORD_SHOT_EVERY")
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|ms| *ms > 0)
+                .map(std::time::Duration::from_millis),
+            debug_shots_left: env("UMALORD_SHOTS")
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(4),
+            debug_shot_next: std::time::Instant::now(),
+            debug_jukebox: env("UMALORD_JUKEBOX").and_then(|spec| parse_jukebox_spec(&spec)),
+            debug_juke_next: std::time::Instant::now(),
+            debug_juke_started: false,
+            debug_unity: env("UMALORD_UNITY").is_some_and(|v| v == "1").then(|| {
+                env("UMALORD_UNITY_SONG")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0)
+            }),
+            debug_race3d: env("UMALORD_RACE3D").is_some_and(|v| v == "1"),
+            debug_unity_transport: env("UMALORD_UNITY_TRANSPORT").map(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            }),
+            debug_transport_next: std::time::Instant::now(),
+            debug_unity_camera: env("UMALORD_UNITY_CAMERA").map(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            }),
+            debug_camera_next: std::time::Instant::now(),
+            debug_unity_face: env("UMALORD_UNITY_FACE").map(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            }),
+            debug_face_next: std::time::Instant::now(),
+            debug_unity_fx: env("UMALORD_UNITY_FX").map(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| match s.split_once(':') {
+                        Some((layer, "on")) => (layer.trim().to_owned(), true),
+                        Some((layer, "off")) => (layer.trim().to_owned(), false),
+                        // Unparseable steps keep their raw text so execution reports them.
+                        _ => (s.to_owned(), false),
+                    })
+                    .collect()
+            }),
+            debug_fx_next: std::time::Instant::now(),
+            debug_unity_snap: env("UMALORD_UNITY_SNAP").map(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .filter_map(|s| s.parse::<u32>().ok())
+                    .collect()
+            }),
+            debug_snap_next: std::time::Instant::now(),
             debug_hover: env("UMALORD_HOVER").and_then(|s| s.parse().ok()),
             pending_high_volume: None,
             show_high_volume_modal: false,
@@ -1354,7 +1778,12 @@ impl App {
                 .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
                 .map(|vec| {
                     vec.into_iter()
-                        .filter(|k| matches!(k.as_str(), "collection" | "career" | "ask" | "music"))
+                        .filter(|k| {
+                            matches!(
+                                k.as_str(),
+                                "collection" | "career" | "ask" | "music" | "live"
+                            )
+                        })
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -1363,8 +1792,49 @@ impl App {
             open_pinned_tab_on_start: settings::get("open_pinned_tab_on_start")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
+            tray: None,
+            tray_enabled: settings::get("tray_enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            tray_close_to_tray: settings::get("tray_close_to_tray")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            autostart_background: settings::get("autostart_background")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            live_stale_check: std::time::Instant::now(),
+            tray_allow_close: false,
+            tray_window_hidden: false,
+            startup_hide_pending: false,
+            single_instance_flag: None,
         };
-        app.music.live_vocal_volume = app.gameaudio.live_vocal_default_volume;
+        app.live_tab.lineup.vocal_volume = app.gameaudio.live_vocal_default_volume;
+        if env("UMALORD_LIVE_SUBTAB").is_some()
+            || matches!(
+                env("UMALORD_TAB").as_deref(),
+                Some("?tab=live" | "tab=live" | "gamelive" | "concert" | "winning_live")
+            )
+        {
+            app.gamelive.enabled = true;
+            if app.gamelive.status == gamelive::GameLiveStatus::Disabled {
+                app.gamelive.status = gamelive::GameLiveStatus::Idle;
+            }
+        }
+        if app.gamelive.enabled && !app.gameaudio.enabled {
+            let mut any_loaded = false;
+            if app.gameaudio.global.is_configured() {
+                app.gameaudio
+                    .start_load_region(gameaudio::GameRegion::Global);
+                any_loaded = true;
+            }
+            if app.gameaudio.jp.is_configured() {
+                app.gameaudio.start_load_region(gameaudio::GameRegion::Jp);
+                any_loaded = true;
+            }
+            if !any_loaded {
+                app.gameaudio.start_detection();
+            }
+        }
         // The live CM schedule: the cache now, a refresh on the first frame if it's stale. Tests
         // stay on the bundled data, so they don't depend on the network or this PC's cache.
         let live_mode = if cfg!(test) {
@@ -1381,6 +1851,9 @@ impl App {
                 Some(Tab::Music) if app.gameaudio.enabled && !app.is_tab_hidden(Tab::Music) => {
                     Tab::Music
                 }
+                Some(Tab::Live) if app.gamelive.enabled && !app.is_tab_hidden(Tab::Live) => {
+                    Tab::Live
+                }
                 Some(Tab::Home) => Tab::Home,
                 _ => Tab::Home,
             }
@@ -1392,17 +1865,39 @@ impl App {
             Some("planner" | "sim" | "results" | "career") => Tab::Career,
             Some("notes") => Tab::Notes,
             Some("ask") => Tab::Ask,
-            Some("music" | "audio" | "jukebox" | "live") if app.gameaudio.enabled => Tab::Music,
+            Some("?tab=live" | "tab=live" | "gamelive" | "concert" | "winning_live")
+                if app.gamelive.enabled =>
+            {
+                Tab::Live
+            }
+            Some("live") if app.gamelive.enabled => Tab::Live,
+            Some("music" | "audio" | "jukebox") if app.gameaudio.enabled => Tab::Music,
             _ => startup_tab,
         };
+        if let Some(tab_arg) = env("UMALORD_TAB") {
+            let _ = app.open_deep_link(&tab_arg);
+        }
+        if app.debug_unity.is_some() {
+            app.gamelive.enabled = true;
+            app.tab = Tab::Live;
+        }
+        if !cfg!(test) {
+            for arg in std::env::args().skip(1) {
+                if arg.contains("tab=") {
+                    let _ = app.open_deep_link(&arg);
+                }
+            }
+        }
         app.music.sub_tab = match env("UMALORD_TAB").as_deref() {
             Some("jukebox") => tab_music::MusicSubTab::Jukebox,
-            Some("live") => tab_music::MusicSubTab::Live,
             _ => match env("UMALORD_MUSIC_SUBTAB").as_deref() {
                 Some("jukebox" | "juke") => tab_music::MusicSubTab::Jukebox,
-                Some("live") => tab_music::MusicSubTab::Live,
                 _ => tab_music::MusicSubTab::Files,
             },
+        };
+        app.live_tab.sub_tab = match env("UMALORD_LIVE_SUBTAB").as_deref() {
+            Some("songs" | "catalog") => tab_live::LiveSubTab::Songs,
+            _ => tab_live::LiveSubTab::Studio,
         };
         app.collection_tab = match env("UMALORD_TAB").as_deref() {
             Some("cards") => CollectionTab::Cards,
@@ -1414,6 +1909,12 @@ impl App {
             Some("results") => CareerTab::Results,
             _ => CareerTab::Plan,
         };
+        // UMALORD_TIMELINE=vertical starts Home's "Coming up" in the stacked layout.
+        app.home.timeline_layout = if env("UMALORD_TIMELINE").as_deref() == Some("vertical") {
+            crate::home::TimelineLayout::Vertical
+        } else {
+            crate::home::TimelineLayout::Horizontal
+        };
         app.help_open = env("UMALORD_HELP").is_some_and(|v| v == "1");
         // UMALORD_SETTINGS=1 opens Settings; UMALORD_SETTINGS_PAGE=<section> picks the section.
         if env("UMALORD_SETTINGS").is_some_and(|v| v == "1") {
@@ -1423,6 +1924,11 @@ impl App {
             app.open_settings(page);
         }
         theme::use_look(app.look);
+        // UMALORD_LIVE_SETUP=prepare|build runs the UmaYuLive setup pipeline on launch, exactly as
+        // the automatic setup card's buttons do, for headless end-to-end runs.
+        if let Some(mode) = env("UMALORD_LIVE_SETUP") {
+            app.start_unity_setup(mode != "prepare");
+        }
         // A new install (or after Start over): setup opens by itself. UMALORD_SETUP=<step> forces a step.
         if app.roster.is_empty() && matches!(app.source, Source::Folder(_)) {
             app.open_setup(onboarding::Step::Welcome);
@@ -1515,19 +2021,10 @@ impl App {
                     app.skills.selected = Some(id)
                 }
                 (Tab::Music, _) => {
-                    if app.music.sub_tab == tab_music::MusicSubTab::Live {
-                        let member_count = app
-                            .gameaudio
-                            .master
-                            .live_songs
-                            .iter()
-                            .find(|s| s.music_id == id as i32)
-                            .map(|s| s.live_member_number as usize)
-                            .unwrap_or(3);
-                        app.select_live_song(id as i32, member_count);
-                    } else {
-                        app.music.juke_selected_id = Some(id as i32);
-                    }
+                    app.music.juke_selected_id = Some(id as i32);
+                }
+                (Tab::Live, _) => {
+                    app.live_tab.selected_music_id = Some(id as i32);
                 }
                 (Tab::Career, CareerTab::Plan) => {
                     app.planner.demo(&app.roster, &app.kb, id);
@@ -1627,7 +2124,12 @@ impl App {
             .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
             .map(|vec| {
                 vec.into_iter()
-                    .filter(|k| matches!(k.as_str(), "collection" | "career" | "ask" | "music"))
+                    .filter(|k| {
+                        matches!(
+                            k.as_str(),
+                            "collection" | "career" | "ask" | "music" | "live"
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -1642,7 +2144,7 @@ impl App {
             .unwrap_or(1.0f32)
             .clamp(0.0, 1.0);
         self.gameaudio.live_vocal_default_volume = default_vocal_vol;
-        self.music.live_vocal_volume = default_vocal_vol;
+        self.live_tab.lineup.vocal_volume = default_vocal_vol;
         self.write_digest();
     }
 
@@ -1781,13 +2283,14 @@ impl App {
             Tab::Career => self.hidden_tabs.contains("career"),
             Tab::Ask => self.hidden_tabs.contains("ask"),
             Tab::Music => self.hidden_tabs.contains("music"),
+            Tab::Live => self.hidden_tabs.contains("live"),
             Tab::Notes => true,
         }
     }
 
     /// Hide or show a tab on the top bar and save the choice to settings.json.
     pub(crate) fn set_tab_hidden(&mut self, key: &str, hidden: bool) {
-        if !matches!(key, "collection" | "career" | "ask" | "music") {
+        if !matches!(key, "collection" | "career" | "ask" | "music" | "live") {
             return;
         }
         if hidden {
@@ -1798,6 +2301,85 @@ impl App {
         let mut list: Vec<String> = self.hidden_tabs.iter().cloned().collect();
         list.sort();
         settings::set("hidden_tabs", serde_json::json!(list));
+    }
+
+    /// Enables or disables the Winning Live viewer plug-in, persists to settings.json,
+    /// and ensures shared game catalogs are loaded if configured.
+    pub(crate) fn set_gamelive_enabled(&mut self, enabled: bool) {
+        self.gamelive.set_enabled(enabled);
+        if enabled {
+            let mut any_loaded = false;
+            if self.gameaudio.global.is_configured() {
+                if !self.gameaudio.global.is_ready()
+                    && self.gameaudio.global.status != gameaudio::GameAudioStatus::Loading
+                {
+                    self.gameaudio
+                        .start_load_region(gameaudio::GameRegion::Global);
+                }
+                any_loaded = true;
+            }
+            if self.gameaudio.jp.is_configured() {
+                if !self.gameaudio.jp.is_ready()
+                    && self.gameaudio.jp.status != gameaudio::GameAudioStatus::Loading
+                {
+                    self.gameaudio.start_load_region(gameaudio::GameRegion::Jp);
+                }
+                any_loaded = true;
+            }
+            if !any_loaded && self.gameaudio.detected_installs.is_empty() {
+                self.gameaudio.start_detection();
+            }
+        } else if self.tab == Tab::Live {
+            self.tab = Tab::Home;
+        }
+    }
+
+    /// Navigates to a tab or sub-tab from a deep-link query string such as `?tab=live`.
+    pub(crate) fn open_deep_link(&mut self, link: &str) -> bool {
+        let query = link
+            .split_once('?')
+            .map(|(_, q)| q)
+            .unwrap_or_else(|| link.trim_start_matches('/'));
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k.trim().eq_ignore_ascii_case("tab")
+            {
+                match v.trim().to_lowercase().as_str() {
+                    "home" => {
+                        self.tab = Tab::Home;
+                        self.close_setup();
+                        return true;
+                    }
+                    "collection" => {
+                        self.tab = Tab::Collection;
+                        self.close_setup();
+                        return true;
+                    }
+                    "career" => {
+                        self.tab = Tab::Career;
+                        self.close_setup();
+                        return true;
+                    }
+                    "ask" => {
+                        self.tab = Tab::Ask;
+                        self.close_setup();
+                        return true;
+                    }
+                    "music" if self.gameaudio.enabled => {
+                        self.tab = Tab::Music;
+                        self.close_setup();
+                        return true;
+                    }
+                    "live" if self.gamelive.enabled => {
+                        self.tab = Tab::Live;
+                        self.close_setup();
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
     }
 
     /// Pin or unpin a tab, saving to settings.json.
@@ -1816,12 +2398,12 @@ impl App {
         settings::set("open_pinned_tab_on_start", serde_json::json!(open));
     }
 
-    /// Sets default vocal volume for Music Live and persists to settings.
+    /// Sets default vocal volume for Live and persists to settings.
     pub(crate) fn set_live_vocal_default_volume(&mut self, volume: f32) {
         self.gameaudio.set_live_vocal_default_volume(volume);
-        self.music.live_vocal_volume = self.gameaudio.live_vocal_default_volume;
-        if self.gameaudio.current_title().is_some() {
-            self.sync_live_mixer_controls();
+        self.live_tab.lineup.vocal_volume = self.gameaudio.live_vocal_default_volume;
+        if self.live_tab.selected_music_id.is_some() {
+            crate::gamelive::sync_live_mixer(&self.gameaudio, &self.live_tab.lineup);
         }
     }
 
@@ -1839,6 +2421,9 @@ impl App {
         }
         if self.gameaudio.enabled && !self.is_tab_hidden(Tab::Music) {
             tabs.push(Tab::Music);
+        }
+        if self.gamelive.enabled && !self.is_tab_hidden(Tab::Live) {
+            tabs.push(Tab::Live);
         }
         tabs
     }
@@ -1862,7 +2447,7 @@ impl App {
             for tab in self.visible_tabs() {
                 let (icon, label, what) = tab.info();
                 let is_pinned = self.pinned_tab == Some(tab);
-                let label_text = if tab == Tab::Music {
+                let label_text = if matches!(tab, Tab::Music | Tab::Live) {
                     if is_pinned {
                         format!("{icon} {} {} 📌", t!(label), t!("(Beta)"))
                     } else {
@@ -1916,8 +2501,31 @@ impl App {
                     self.reload();
                     self.toast(t!("Reloaded your roster, game data and plans."), ui_util::ToastKind::Success);
                 }
+                // Quick access to the window layout engine while a 3D session is on screen; the
+                // same action sits in Settings → Appearance and on Ctrl+Shift+L.
+                if self.gamelive.unity.is_active() || self.race3d.is_active() {
+                    let arrange = egui::Button::new(RichText::new("⊞").size(17.0).color(p.text))
+                        .min_size(vec2(32.0, 30.0));
+                    if ui
+                        .add(arrange)
+                        .on_hover_text(t!("Arrange UmaYu, 3D windows and control pop-ups (Ctrl+Shift+L)"))
+                        .clicked()
+                    {
+                        self.arrange_windows_now();
+                    }
+                }
             });
         });
+    }
+
+    /// Re-arranges every window on demand: the top-bar ⊞ button, `Ctrl+Shift+L` and the Settings
+    /// button all come through here.
+    pub(crate) fn arrange_windows_now(&mut self) {
+        self.window_layout.request_arrange_now();
+        self.toast(
+            t!("Arranged UmaYu, the 3D windows and the control windows."),
+            ui_util::ToastKind::Success,
+        );
     }
 
     /// Open the notes page; its Back button returns to the page you were on.
@@ -1935,6 +2543,13 @@ impl App {
         theme::set_mode(ctx, mode);
         self.dark = theme::is_dark(ctx);
         settings::set("theme", serde_json::json!(mode.key()));
+        self.sync_race3d_ui();
+    }
+
+    /// Pushes UmaYu's current language, Light/Dark mode, and Look accent to an active Race 3D session.
+    pub(crate) fn sync_race3d_ui(&mut self) {
+        self.race3d
+            .send_ui_prefs(lang::current(), self.dark, self.look);
     }
 
     /// Show a short message at the bottom of the window (from code without a `Context`).
@@ -2013,7 +2628,8 @@ impl App {
     }
 
     /// Keyboard shortcuts: Ctrl+1…4 tabs, Ctrl+F search, Ctrl+S save the plan, F5 reload,
-    /// Esc close, ? help. Listed in Help (`SHORTCUTS`).
+    /// Ctrl+Shift+L arrange the windows, Esc close, ? help. Listed in Help and Settings → About
+    /// from [`crate::shortcuts::APP_SHORTCUTS`].
     fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, KeyboardShortcut, Modifiers};
         let typing = ctx.egui_wants_keyboard_input();
@@ -2021,8 +2637,18 @@ impl App {
         if self.gameaudio.enabled {
             tabs.push(Tab::Music);
         }
+        if self.gamelive.enabled {
+            tabs.push(Tab::Live);
+        }
         for (i, tab) in tabs.iter().enumerate() {
-            let key = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5][i];
+            let key = [
+                Key::Num1,
+                Key::Num2,
+                Key::Num3,
+                Key::Num4,
+                Key::Num5,
+                Key::Num6,
+            ][i];
             if ctx.input_mut(|inp| {
                 inp.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, key))
             }) {
@@ -2059,6 +2685,18 @@ impl App {
                 ui_util::ToastKind::Success,
             );
         }
+        // Ctrl+Shift+L re-arranges every window on demand, the keyboard twin of the top-bar ⊞
+        // button and the Settings button.
+        if !typing
+            && ctx.input_mut(|i| {
+                i.consume_shortcut(&KeyboardShortcut::new(
+                    Modifiers::COMMAND | Modifiers::SHIFT,
+                    Key::L,
+                ))
+            })
+        {
+            self.arrange_windows_now();
+        }
         // `?` opens Help, unless a text box is taking the keys.
         if !typing
             && ctx.input(|i| {
@@ -2074,6 +2712,225 @@ impl App {
         if !typing && !egui::Popup::is_any_open(ctx) && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.close_topmost();
         }
+        // Live playback keys (Space, 0-9, Home, arrows, M, L, C, F11, F12) while the Live tab is
+        // open or a 3D session is running; the 3D window handles the same table natively.
+        self.live_shortcuts(ctx);
+        // Music playback keys (Space, arrows, S, L, M) on the Music tab only.
+        self.music_shortcuts(ctx);
+    }
+
+    /// The Music playback shortcut layer: only while the Music tab is open, never while a modal
+    /// or text field owns the keyboard, and never while Live 3D is claiming the same keys.
+    fn music_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.tab != Tab::Music || self.settings.open || self.onboarding.open
+            || self.onboarding.paste.open || self.show_high_volume_modal
+            || self.show_music_beta_modal
+        {
+            return;
+        }
+        if self.live_shortcut_target().armed {
+            return;
+        }
+        for key in crate::shortcuts::music_keys(ctx) {
+            self.apply_music_key(key);
+        }
+    }
+
+    /// Carries out one Music shortcut against the built-in mixer.
+    fn apply_music_key(&mut self, key: crate::shortcuts::MusicKey) {
+        use crate::shortcuts::MusicKey;
+        match key {
+            MusicKey::TogglePlay => {
+                if self.gameaudio.playback_state() == crate::gameaudio::PlaybackState::Playing {
+                    self.gameaudio.pause();
+                } else {
+                    self.gameaudio.play();
+                }
+            }
+            MusicKey::SeekRelative(delta) => {
+                let from = f64::from(self.gameaudio.position_secs());
+                let duration = f64::from(self.gameaudio.duration_secs());
+                let target = crate::shortcuts::seek_target(from, delta, Some(duration));
+                self.gameaudio.seek(target as f32);
+            }
+            MusicKey::Next => {
+                if let Some(msg) = self.music.skip_next(&mut self.gameaudio) {
+                    self.toast(msg, ui_util::ToastKind::Info);
+                }
+            }
+            MusicKey::Prev => {
+                if let Some(msg) = self.music.skip_prev(&mut self.gameaudio) {
+                    self.toast(msg, ui_util::ToastKind::Info);
+                }
+            }
+            MusicKey::ToggleShuffle => self.music.toggle_shuffle(),
+            MusicKey::CycleLoop => self.music.cycle_loop_mode(&mut self.gameaudio),
+            MusicKey::ToggleMute => self.gameaudio.toggle_muted(),
+        }
+    }
+
+    /// The Live playback shortcut layer in this window. A modal dialog owns the keyboard while
+    /// it is open, and typing is handled inside [`crate::shortcuts::live_keys`].
+    fn live_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.settings.open
+            || self.onboarding.open
+            || self.onboarding.paste.open
+            || self.show_high_volume_modal
+            || self.show_music_beta_modal
+        {
+            return;
+        }
+        let target = self.live_shortcut_target();
+        for key in crate::shortcuts::live_keys(ctx, target) {
+            self.apply_live_key(key);
+        }
+    }
+
+    /// What the Live playback keys can drive in this window right now: the 3D session while it
+    /// runs, otherwise the built-in Lite 2D mixer on the Live tab.
+    fn live_shortcut_target(&self) -> crate::shortcuts::LiveShortcutTarget {
+        let live_3d = self.gamelive.unity.is_active();
+        let lite_2d = self.lite_2d_loaded();
+        crate::shortcuts::LiveShortcutTarget {
+            armed: live_3d || (self.tab == Tab::Live && lite_2d),
+            free_camera: self.gamelive.unity.camera() == crate::gamelive::UnityCameraMode::Free,
+        }
+    }
+
+    /// Runs one step of `UMALORD_JUKEBOX` per call: start the requested song once the Jukebox
+    /// catalog is loaded, then apply the queued actions 1.5 s apart. Returns whether it did
+    /// anything, so the caller can keep repainting through the animation.
+    fn debug_jukebox_step(&mut self) -> bool {
+        let Some((music_id, version, _)) = self.debug_jukebox.as_mut() else {
+            return false;
+        };
+        let music_id = *music_id;
+        let version = *version;
+
+        if !self.debug_juke_started {
+            // Wait for the song table to publish its visible rows, so the queue this starts is
+            // the same one a click on the row would build (the table populates a frame later).
+            // On the Files sub-tab the Jukebox table never renders, so the queue falls back to
+            // the single requested song — enough to capture the docked player.
+            let jukebox_table_visible = self.music.sub_tab == tab_music::MusicSubTab::Jukebox;
+            if jukebox_table_visible && !self.music.juke_rows_ready() {
+                return true;
+            }
+            let Some(song) = self
+                .gameaudio
+                .master
+                .jukebox_songs
+                .iter()
+                .find(|s| s.music_id == music_id)
+                .cloned()
+            else {
+                return false;
+            };
+            self.debug_juke_started = true;
+            self.tab = Tab::Music;
+            self.music.juke_selected_id = Some(music_id);
+            self.music.start_juke_queue(music_id, version);
+            self.gameaudio.play_jukebox_song(&song, version);
+            self.gameaudio.set_loop(self.music.juke_loop_mode == tab_music::LoopMode::One);
+            self.debug_juke_next = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+            return true;
+        }
+
+        if std::time::Instant::now() < self.debug_juke_next {
+            return true;
+        }
+
+        let Some(action) = self.debug_jukebox.as_mut().and_then(|(_, _, a)| a.pop_front()) else {
+            self.debug_jukebox = None;
+            return false;
+        };
+        self.debug_juke_next = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        match action.as_str() {
+            "next" => {
+                self.music.skip_next(&mut self.gameaudio);
+            }
+            "prev" => {
+                self.music.skip_prev(&mut self.gameaudio);
+            }
+            "pause" => self.gameaudio.pause(),
+            "play" => self.gameaudio.play(),
+            "stop" => {
+                self.gameaudio.stop();
+                self.music.player_anim.reset_track();
+            }
+            "shuffle" => self.music.toggle_shuffle(),
+            "loop" => self.music.cycle_loop_mode(&mut self.gameaudio),
+            "zoom" => self.music.player_anim.toggle_zoom(),
+            other => {
+                if let Some(secs) = other.strip_prefix("seek:") {
+                    if let Ok(target) = secs.trim().parse::<f32>() {
+                        self.gameaudio.seek(target);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether a Lite 2D performance is loaded in the built-in mixer.
+    fn lite_2d_loaded(&self) -> bool {
+        !self.live_tab.unity_mode && self.gameaudio.current_live_score.is_some()
+    }
+
+    /// Carries out one Live playback shortcut: over IPC to the 3D window when it is running,
+    /// otherwise against the built-in Lite 2D mixer.
+    fn apply_live_key(&mut self, key: crate::shortcuts::LiveKey) {
+        use crate::shortcuts::LiveKey;
+        if self.gamelive.unity.is_active() {
+            crate::shortcuts::apply_live_3d_key(key, &mut self.gamelive.unity, &mut self.live_tab);
+            return;
+        }
+        if !self.lite_2d_loaded() {
+            return;
+        }
+        match key {
+            LiveKey::TogglePlay => {
+                if self.gameaudio.playback_state()
+                    == crate::gameaudio::PlaybackState::Playing
+                {
+                    self.gameaudio.pause();
+                } else {
+                    self.gameaudio.play();
+                }
+            }
+            LiveKey::SeekStart => self.lite_seek(0.0),
+            LiveKey::SeekMinute(minute) => {
+                let target = crate::shortcuts::minute_seek_target(
+                    minute,
+                    Some(f64::from(self.gameaudio.duration_secs())),
+                );
+                self.lite_seek(target as f32);
+            }
+            LiveKey::SeekRelative(delta) => {
+                let from = f64::from(self.gameaudio.position_secs());
+                let target = crate::shortcuts::seek_target(
+                    from,
+                    delta,
+                    Some(f64::from(self.gameaudio.duration_secs())),
+                );
+                self.lite_seek(target as f32);
+            }
+            LiveKey::ToggleMute => self.gameaudio.toggle_muted(),
+            LiveKey::ToggleLyrics => {
+                self.live_tab.lineup.show_lyrics = !self.live_tab.lineup.show_lyrics;
+            }
+            // Camera, window mode, capture and recording exist only in the 3D window.
+            LiveKey::CycleCamera
+            | LiveKey::ToggleWindowMode
+            | LiveKey::Screenshot
+            | LiveKey::ToggleRecording => {}
+        }
+    }
+
+    /// Seeks the built-in Lite 2D mixer, kept short of the end of the track.
+    fn lite_seek(&mut self, secs: f32) {
+        let max = (self.gameaudio.duration_secs() - 0.5).max(0.0);
+        self.gameaudio.seek(secs.clamp(0.0, max));
     }
 
     /// Esc: close Help, an open dialog, or the selection's detail panel, in that order.
@@ -2120,7 +2977,7 @@ impl App {
                 CareerTab::Race => 3,
                 CareerTab::Results => 4,
             },
-            Tab::Ask | Tab::Notes | Tab::Music => 5,
+            Tab::Ask | Tab::Notes | Tab::Music | Tab::Live => 5,
         }
     }
 
@@ -2356,6 +3213,7 @@ impl App {
             Collection(CollectionTab),
             Career(CareerTab),
             Music(tab_music::MusicSubTab),
+            Live(tab_live::LiveSubTab),
             Notes,
         }
         let mut go: Option<HelpJump> = None;
@@ -2444,11 +3302,16 @@ impl App {
                                 if self.gameaudio.enabled {
                                     tabs.push(Tab::Music);
                                 }
+                                if self.gamelive.enabled {
+                                    tabs.push(Tab::Live);
+                                }
                                 for tab in tabs {
                                     let (icon, label, what) = tab.info();
                                     let mut open_tab = |ui: &mut egui::Ui| {
                                         let btn_label = if tab == Tab::Music {
                                             semibold(format!("{icon} {}", t!("Music (Beta)")), 14.0)
+                                        } else if tab == Tab::Live {
+                                            semibold(format!("{icon} {}", t!("Live (Beta)")), 14.0)
                                         } else {
                                             semibold(format!("{icon} {}", t!(label)), 14.0)
                                         };
@@ -2492,7 +3355,6 @@ impl App {
                                             let sub_pages = [
                                                 (tab_music::MusicSubTab::Files, "Files", "Browse and inspect local CRIWARE audio archives (ACB/AWB), play wave cues, and export WAV."),
                                                 (tab_music::MusicSubTab::Jukebox, "Jukebox", "In-game jukebox catalog with short preview and full game-size playback."),
-                                                (tab_music::MusicSubTab::Live, "Live", "Multi-track live stage player with synchronized lyrics and performer lineup controls."),
                                             ];
                                             for (sub, name, desc) in sub_pages {
                                                 let mut open_sub = |ui: &mut egui::Ui| {
@@ -2503,6 +3365,36 @@ impl App {
                                                 };
                                                 row(ui, &mut open_sub, RichText::new(t!(desc)).size(12.5).color(p.weak));
                                             }
+                                        }
+                                        Tab::Live => {
+                                            let sub_pages = [
+                                                (tab_live::LiveSubTab::Studio, "Studio", "Stage preview, camera modes, and performer lineup controls."),
+                                                (tab_live::LiveSubTab::Songs, "Songs", "Winning Live song catalog with multi-track vocal parts and performer lineup."),
+                                            ];
+                                            for (sub, name, desc) in sub_pages {
+                                                let mut open_sub = |ui: &mut egui::Ui| {
+                                                    ui.add_space(16.0);
+                                                    if ui.link(format!("• {}", t!(name))).on_hover_text(t!("Go there")).clicked() {
+                                                        go = Some(HelpJump::Live(sub));
+                                                    }
+                                                };
+                                                row(ui, &mut open_sub, RichText::new(t!(desc)).size(12.5).color(p.weak));
+                                            }
+                                            let mut open_unity_help = |ui: &mut egui::Ui| {
+                                                ui.add_space(16.0);
+                                                if ui.link(format!("• {}", t!("Unity Live 3D"))).on_hover_text(t!("Go there")).clicked() {
+                                                    go = Some(HelpJump::Live(tab_live::LiveSubTab::Studio));
+                                                }
+                                            };
+                                            row(
+                                                ui,
+                                                &mut open_unity_help,
+                                                RichText::new(t!(
+                                                    "High-fidelity 3D concert playback via an external Unity window (fork of UmaViewer). Includes official dance motions, dynamic camera timelines, facial expressions, and stage lighting effects. Configure in Settings → Game audio."
+                                                ))
+                                                .size(12.5)
+                                                .color(p.weak),
+                                            );
                                         }
                                         _ => {}
                                     }
@@ -2560,36 +3452,13 @@ impl App {
                         ui_util::card_explained(
                             ui,
                             "Keyboard shortcuts",
-                            "Quick actions and navigation keys available anywhere in the app.",
+                            "Every shortcut the app and the Live 3D player understand.",
                             |ui| {
-                                let mut shortcuts: Vec<(&str, &str)> = Vec::new();
-                                if self.gameaudio.enabled {
-                                    shortcuts.push(("Ctrl+1 … Ctrl+5", "Switch tabs: Home, Collection, Career, Ask, Music"));
-                                } else {
-                                    shortcuts.push(("Ctrl+1 … Ctrl+4", "Switch tabs: Home, Collection, Career, Ask"));
-                                }
-                                shortcuts.extend_from_slice(&[
-                                    ("Ctrl+,", "Open Settings"),
-                                    ("Ctrl+F", "Jump to the page's search box"),
-                                    ("Ctrl+S", "Save the plan (on Career → Plan)"),
-                                    ("F5", "Reload your roster, game data and plans from disk"),
-                                    ("Esc", "Close Help, a dialog, or the details panel"),
-                                    ("?", "Open this Help"),
-                                ]);
-
-                                for (keys, what) in shortcuts {
-                                    let mut key_badge = |ui: &mut egui::Ui| {
-                                        egui::Frame::new()
-                                            .fill(p.raised)
-                                            .stroke(Stroke::new(1.0, p.border))
-                                            .corner_radius(CornerRadius::same(4))
-                                            .inner_margin(Margin::symmetric(6, 2))
-                                            .show(ui, |ui| {
-                                                ui.label(RichText::new(keys).monospace().size(12.0));
-                                            });
-                                    };
-                                    row(ui, &mut key_badge, RichText::new(t!(what)));
-                                }
+                                let groups = crate::shortcuts::shortcut_groups(
+                                    self.gameaudio.enabled,
+                                    self.gamelive.enabled,
+                                );
+                                crate::shortcuts::draw_reference(ui, &groups);
                             },
                         );
                     }
@@ -2683,6 +3552,11 @@ impl App {
                     self.music.sub_tab = sub;
                     self.close_setup();
                 }
+                HelpJump::Live(sub) => {
+                    self.tab = Tab::Live;
+                    self.live_tab.sub_tab = sub;
+                    self.close_setup();
+                }
                 HelpJump::Notes => {
                     self.open_notes();
                 }
@@ -2704,6 +3578,10 @@ impl App {
                 self.start_opencode_install(ctx);
             }
         }
+        // UMALORD_RACE3D=1: take the 3D branch of the Run popup once the Race page is ready.
+        if self.debug_race3d {
+            self.race3d_harness(ctx);
+        }
         if self.debug_run {
             self.debug_run = false;
             match (self.tab, self.career_tab) {
@@ -2711,6 +3589,160 @@ impl App {
                 // The planner: ✨ Auto-pick, as if pressed (the optimiser, held until it finishes).
                 (Tab::Career, CareerTab::Plan) => self.auto_pick(ctx),
                 _ => {}
+            }
+        }
+        // UMALORD_UNITY=1: once the Live catalog and default lineup exist, select the
+        // requested song (if any) and launch the UmaYuLive window from the Live tab,
+        // as if ▶ 3D Live had been pressed.
+        if let Some(song) = self.debug_unity
+            && self.tab == Tab::Live
+            && !self.gamelive.catalog.songs.is_empty()
+        {
+            if song > 0 {
+                self.select_winning_live_song(song);
+            }
+            if self.live_tab.selected_music_id.is_some() && !self.live_tab.lineup.slots.is_empty() {
+                self.start_unity_live();
+                self.debug_unity = None;
+            }
+        }
+        // UMALORD_UNITY_TRANSPORT: drive the mini-player's remote transport steps (see the
+        // `debug_unity_transport` doc) through the exact commands the mini-player sends.
+        if self.debug_unity_transport.is_some()
+            && self.gamelive.unity.is_connected()
+            && self.gamelive.unity.last_loaded.is_some()
+        {
+            let now = std::time::Instant::now();
+            if now >= self.debug_transport_next {
+                let step = self
+                    .debug_unity_transport
+                    .as_mut()
+                    .and_then(|queue| queue.pop_front());
+                self.debug_transport_next = now + std::time::Duration::from_secs(2);
+                match step {
+                    Some(step) => {
+                        let (cmd, arg) = step.split_once(':').unwrap_or((step.as_str(), ""));
+                        match cmd {
+                            "play" => self.unity_send_transport("play", 0.0),
+                            "pause" => self.unity_send_transport("pause", 0.0),
+                            "stop" => self.unity_send_transport("stop", 0.0),
+                            "seek" => self.unity_send_transport("seek", arg.parse().unwrap_or(0.0)),
+                            "kill" => self.gamelive.unity.kill_window(),
+                            _ => {}
+                        }
+                    }
+                    None => self.debug_unity_transport = None,
+                }
+            }
+        }
+        // UMALORD_UNITY_CAMERA: press the toolbar's camera-mode buttons in order (see the
+        // `debug_unity_camera` doc) through the exact code path those buttons use.
+        if self.debug_unity_camera.is_some()
+            && self.gamelive.unity.is_connected()
+            && self.gamelive.unity.last_loaded.is_some()
+        {
+            let now = std::time::Instant::now();
+            if now >= self.debug_camera_next {
+                self.debug_camera_next = now + std::time::Duration::from_secs(2);
+                let step = self
+                    .debug_unity_camera
+                    .as_mut()
+                    .and_then(|queue| queue.pop_front());
+                match step.map(|s| (crate::gamelive::UnityCameraMode::from_wire(&s), s)) {
+                    Some((Some(mode), _)) => {
+                        self.gamelive.unity.send_camera(mode);
+                    }
+                    Some((None, bad)) => eprintln!("unknown UMALORD_UNITY_CAMERA step: {bad}"),
+                    None => self.debug_unity_camera = None,
+                }
+            }
+        }
+        // UMALORD_UNITY_FACE: toggle the toolbar's facial-expression checkbox in order (see
+        // the `debug_unity_face` doc) through the exact code path that checkbox uses.
+        if self.debug_unity_face.is_some()
+            && self.gamelive.unity.is_connected()
+            && self.gamelive.unity.last_loaded.is_some()
+        {
+            let now = std::time::Instant::now();
+            if now >= self.debug_face_next {
+                self.debug_face_next = now + std::time::Duration::from_secs(2);
+                let step = self
+                    .debug_unity_face
+                    .as_mut()
+                    .and_then(|queue| queue.pop_front());
+                match step.as_deref() {
+                    Some("on") => {
+                        self.gamelive.unity.send_fx_face(true);
+                    }
+                    Some("off") => {
+                        self.gamelive.unity.send_fx_face(false);
+                    }
+                    Some(bad) => eprintln!("unknown UMALORD_UNITY_FACE step: {bad}"),
+                    None => self.debug_unity_face = None,
+                }
+            }
+        }
+        // UMALORD_UNITY_FX: flip the toolbar's stage-FX checkboxes in order (see the
+        // `debug_unity_fx` doc) through the exact code path those checkboxes use.
+        if self.debug_unity_fx.is_some()
+            && self.gamelive.unity.is_connected()
+            && self.gamelive.unity.last_loaded.is_some()
+        {
+            let now = std::time::Instant::now();
+            if now >= self.debug_fx_next {
+                self.debug_fx_next = now + std::time::Duration::from_secs(2);
+                let step = self
+                    .debug_unity_fx
+                    .as_mut()
+                    .and_then(|queue| queue.pop_front());
+                match step {
+                    Some((layer, on)) => {
+                        let mut fx = self.gamelive.unity.fx();
+                        let known = match layer.as_str() {
+                            "stage" => {
+                                fx.stage = on;
+                                true
+                            }
+                            "cyalume" => {
+                                fx.cyalume = on;
+                                true
+                            }
+                            "monitor" => {
+                                fx.monitor = on;
+                                true
+                            }
+                            "laser" => {
+                                fx.laser = on;
+                                true
+                            }
+                            _ => false,
+                        };
+                        if known {
+                            self.gamelive.unity.send_fx(fx);
+                        } else {
+                            eprintln!("unknown UMALORD_UNITY_FX step: {layer}");
+                        }
+                    }
+                    None => self.debug_unity_fx = None,
+                }
+            }
+        }
+        // UMALORD_UNITY_SNAP: trigger screenshot requests at each specified supersampling scale
+        // through the exact code path used by the toolbar screenshot button.
+        if self.debug_unity_snap.is_some()
+            && self.gamelive.unity.is_connected()
+            && self.gamelive.unity.last_loaded.is_some()
+        {
+            let now = std::time::Instant::now();
+            if now >= self.debug_snap_next {
+                self.debug_snap_next = now + std::time::Duration::from_secs(2);
+                let scale = self.debug_unity_snap.as_mut().and_then(|q| q.pop_front());
+                match scale {
+                    Some(s) => {
+                        self.unity_take_screenshot(Some(s));
+                    }
+                    None => self.debug_unity_snap = None,
+                }
             }
         }
         if self.sim.job.is_none()
@@ -2738,11 +3770,19 @@ impl App {
             || self.sim.extra.is_some()
             || self.debug_extra;
         let installing = self.ask.oc.install_rx.is_some() || simulating;
+        if self.debug_verify_key {
+            self.debug_verify_key = false;
+            ask::start_key_verification(ctx, &mut self.ask);
+        }
         // UMALORD_ASK=<question>: ask it on start, and hold the screenshot until it's answered.
         if !installing && let Some(q) = self.debug_question.take() {
             self.tab = Tab::Ask;
             self.debug_asked = true;
             self.submit_question(ctx, q);
+        }
+        if self.debug_jukebox_step() {
+            // Playback is animating; keep frames coming so the captures show it moving.
+            ctx.request_repaint();
         }
         let Some(path) = self.screenshot_to.clone() else {
             return;
@@ -2761,8 +3801,61 @@ impl App {
             .debug_approval_at
             .is_some_and(|t| ctx.input(|i| i.time) - t > 1.0);
         let asking = self.debug_asked && self.ask_busy() && !card_shown;
-        let waiting = (installing || asking) && ctx.input(|i| i.time) < 300.0;
-        if !self.screenshot_requested && !waiting && ctx.input(|i| i.time) >= 2.5 {
+        let waiting = (installing
+            || asking
+            || self.debug_unity_transport.is_some()
+            || self.debug_unity_camera.is_some()
+            || self.debug_unity_face.is_some()
+            || self.debug_unity_fx.is_some()
+            || self.debug_unity_snap.is_some())
+            && ctx.input(|i| i.time) < 300.0;
+        // Timed multi-shot mode (`UMALORD_SHOT_EVERY`): one capture per interval, numbered, so a
+        // moving player can be compared frame by frame from a single run.
+        if let Some(every) = self.debug_shot_every
+            && !waiting
+            && ctx.input(|i| i.time) >= 2.5
+            && std::time::Instant::now() >= self.debug_shot_next
+            && self.debug_shots_left > 0
+        {
+            self.debug_shots_left -= 1;
+            self.debug_shot_next = std::time::Instant::now() + every;
+            let take = self.debug_shots_left;
+            let shot_path = if take + 1 == 1 {
+                path.clone()
+            } else {
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("shot");
+                let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("png");
+                path.with_file_name(format!("{stem}_{take:02}.{ext}"))
+            };
+            ctx.request_screenshot(move |img| {
+                let [w, h] = img.size;
+                let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+                if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, bytes) {
+                    let _ = buf.save(&shot_path);
+                }
+            });
+            // Keep the frame loop alive until the next capture is due: a screenshot request
+            // only guarantees the one repaint it needs.
+            ctx.request_repaint_after(every);
+            if take > 0 {
+                return;
+            }
+        }
+
+        // The timed run quits once its last capture is queued, so a scripted run ends by itself.
+        if self.debug_shot_every.is_some() && !waiting && self.debug_shots_left == 0 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.request_repaint();
+            return;
+        }
+
+        // The single-shot path must stand aside in timed multi-shot mode, or it would take an
+        // extra capture and close the window before the sequence finishes.
+        if self.debug_shot_every.is_none()
+            && !self.screenshot_requested
+            && !waiting
+            && ctx.input(|i| i.time) >= 2.5
+        {
             self.screenshot_requested = true;
             let ctx2 = ctx.clone();
             ctx.request_screenshot(move |img| {
@@ -2782,26 +3875,81 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Tray duty and the background tick, on every eframe tick (even hidden): the schedule
+    /// refreshes, the clock keeps resolving and the daily notification fires while the window
+    /// sits in the tray after a Windows login.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // eframe shows the window once, right after its first painted frame; a login launch
+        // hides it again in that same frame, before Windows composites anything.
+        if std::mem::take(&mut self.startup_hide_pending) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        self.activate_poll(ctx);
+        self.tray_logic(ctx);
+        self.live_poll(ctx);
+        self.live_stale_poll(ctx);
+        self.time_sync.poll(ctx);
+        self.notifications_poll(ctx);
+        // The UmaYuLive setup pipeline keeps running (and reporting) here, not in the Settings
+        // window, so closing Settings or changing tabs never interrupts a download or a build.
+        self.unity_setup_poll(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame(ui);
     }
 
     /// Closing the window mid-answer stops OpenCode (and the tools server it started) and the
     /// Claude request, rather than leaving them running.
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         self.stop_ask_processes();
+        // A setup download or Unity batch build still running here would outlive the window.
+        self.setup.cancel();
+        self.gamelive.unity.shutdown();
+        self.race3d.shutdown();
+        self.live_popup_plugin.reset();
+        self.live_toolbar_plugin.reset();
+        self.live_dock_plugin.reset();
+        self.devtools_plugin.reset();
     }
 }
 
 impl App {
+    /// The single-instance activate flag (`single_instance.rs`): a second copy asked this
+    /// one to come back — show the window, focus it, clear the hidden-to-tray state, tell
+    /// the user with a toast. The window may idle without ticks when nothing animates, so
+    /// keep a slow repaint going while the flag channel exists.
+    fn activate_poll(&mut self, ctx: &egui::Context) {
+        let Some(flag) = self.single_instance_flag.as_ref() else {
+            return;
+        };
+        if flag.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.tray_window_hidden = false;
+            self.toast(
+                t!("UmaYu was already running — this window was brought back to the front."),
+                ui_util::ToastKind::Info,
+            );
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+
     /// One frame of the whole window; separate from eframe so tests can time it headless.
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // The close button may mean "hide to the tray" (the tray itself also checks this in
+        // `App::logic`, which covers the hidden window's close requests).
+        self.tray_intercept_close(&ctx);
         // System mode follows Windows, so what "dark" means can change while the app runs.
-        self.dark = theme::is_dark(&ctx);
+        let dark_now = theme::is_dark(&ctx);
+        if dark_now != self.dark {
+            self.dark = dark_now;
+            self.sync_race3d_ui();
+        }
         ui_util::set_pose(self.pose());
         self.shortcuts(&ctx);
-        self.live_poll(&ctx);
+        self.event_banners.poll(&ctx);
         let p = theme::palette(self.dark);
         egui::Panel::top("top_bar")
             .frame(
@@ -2823,6 +3971,19 @@ impl App {
         if !self.gameaudio.enabled && self.tab == Tab::Music {
             self.tab = Tab::Home;
         }
+        if !self.gamelive.enabled && self.tab == Tab::Live {
+            self.tab = Tab::Home;
+        }
+        // The Unity Live window belongs to the Live tab; leaving the tab closes it, unless
+        // a control surface is actively keeping the concert alive (the floating pop-up in
+        // pop-up mode, or the bottom dock — armed the whole session — in dock mode).
+        let control_mode = gamelive::control_mode();
+        if self.tab != Tab::Live
+            && !self.live_popup_plugin.is_open
+            && !(control_mode == gamelive::LiveControlMode::Dock && self.live_dock_plugin.is_open)
+        {
+            self.gamelive.unity.shutdown();
+        }
         if self.onboarding.open {
             self.onboarding_page(ui);
         } else {
@@ -2837,11 +3998,13 @@ impl App {
                 Tab::Notes => self.notes_tab(ui),
                 Tab::Ask => self.ask_tab(ui),
                 Tab::Music => self.music_tab(ui),
+                Tab::Live => self.live_tab(ui),
             }
         }
         if self.help_open {
             self.help_window(&ctx);
         }
+        self.poll_folder_picker(&ctx);
         self.settings_window(&ctx);
         self.start_over_dialog(&ctx);
         self.high_volume_warning_modal(&ctx);
@@ -2855,8 +4018,213 @@ impl App {
         self.pick_poll(&ctx);
         self.ask_poll(&ctx);
         self.gameaudio.poll();
+        self.poll_live_preview();
+        if let Some(msg) = self.music.check_jukebox_advance(&mut self.gameaudio) {
+            self.toast(msg, ui_util::ToastKind::Info);
+        }
+        if self.gamelive.poll() {
+            let cat = self.gameaudio.active_catalog().clone();
+            self.live_tab.lineup.refresh_voice_readiness(&cat);
+        }
+        self.race3d.poll();
+        if let Some(msg) = self.gamelive.toast_msg.take() {
+            self.toast(msg, ui_util::ToastKind::Info);
+        }
+        if let Some(notice) = self.gamelive.unity.take_notice() {
+            let (msg, kind) = notice.toast();
+            self.toast(msg, kind);
+        }
+        // Live 3D control surfaces follow the `gamelive_control_mode` setting: in dock mode
+        // only the bottom-edge dock runs; in pop-up mode the legacy pop-up + toolbar do.
+        // Stopping the other mode's update closes its viewport (egui drops viewports that
+        // aren't rendered in a pass), and its reset keeps state fresh for switching back.
+        if control_mode != self.last_control_mode {
+            self.last_control_mode = control_mode;
+            if control_mode == gamelive::LiveControlMode::Dock {
+                self.live_popup_plugin.reset();
+                self.live_toolbar_plugin.reset();
+            } else {
+                self.live_dock_plugin.reset();
+            }
+        }
+        // Adaptive window layout: re-solve only on a lifecycle trigger (a stage appearing or
+        // leaving, a control-mode or resolution switch, DevTools, a display change, a settings
+        // change), then hand every window its planned rect. Between triggers nothing is sent to
+        // the OS, so a manual drag or resize is never snapped back.
+        let scene = window_layout::SceneState {
+            live: self.gamelive.unity.is_active().then(|| {
+                window_layout::StageWindowSpec::from_preset(
+                    self.gamelive.unity.window_mode(),
+                    self.gamelive.unity.resolution(),
+                )
+            }),
+            live_pid: self.gamelive.unity.child_pid(),
+            race: self.race3d.is_active().then(|| {
+                window_layout::StageWindowSpec::from_preset(
+                    self.race3d.bridge.window_mode(),
+                    self.race3d.bridge.resolution(),
+                )
+            }),
+            race_pid: self.race3d.bridge.child_pid(),
+            control_mode,
+            devtools_open: self.devtools_plugin.is_open,
+        };
+        self.window_layout.sync(scene);
+        let live_popup_rect = self.window_layout.placement(window_layout::WindowRole::LivePopup);
+        let live_toolbar_rect = self.window_layout.placement(window_layout::WindowRole::LiveToolbar);
+        let live_devtools_rect = self.window_layout.placement(window_layout::WindowRole::LiveDevTools);
+        let race_popup_rect = self.window_layout.placement(window_layout::WindowRole::RacePopup);
+        // Custom subtitles: discover the loaded song's files once, then push the source and the
+        // style the moment they change. Keeping this here (not inside a surface) means the Dock,
+        // the Pop-up and the Toolbar can never disagree about what Unity should draw.
+        self.live_tab.subtitles.poll(&mut self.gamelive.unity);
+        if let Some((msg, kind)) = self.live_tab.subtitles.take_toast() {
+            self.toast(msg, kind);
+        }
+        // 🛠 requests are drained every frame whatever the gate says, so a stale click can
+        // never open the DevTools window later; only an enabled plug-in acts on them.
+        let devtools_enabled = gamelive::devtools_enabled();
+        if control_mode == gamelive::LiveControlMode::Dock {
+            self.live_dock_plugin.update(
+                &ctx,
+                &mut self.live_tab,
+                &mut self.gamelive.unity,
+                &self.gamelive.catalog,
+                &self.gameaudio,
+            );
+            if self.live_dock_plugin.take_devtools_open_request() && devtools_enabled {
+                self.devtools_plugin.open();
+            }
+            self.devtools_plugin.update(
+                &ctx,
+                &mut self.gamelive.unity,
+                &self.gamelive.catalog,
+                live_devtools_rect.clone(),
+            );
+        } else {
+            self.live_popup_plugin.update(
+                &ctx,
+                &mut self.live_tab,
+                &mut self.gamelive.unity,
+                &self.gamelive.catalog,
+                &self.gameaudio,
+                live_popup_rect.clone(),
+            );
+            if self.live_popup_plugin.take_devtools_open_request() && devtools_enabled {
+                self.devtools_plugin.open();
+            }
+            self.devtools_plugin.update(
+                &ctx,
+                &mut self.gamelive.unity,
+                &self.gamelive.catalog,
+                live_devtools_rect.clone(),
+            );
+            self.live_toolbar_plugin.update(
+                &ctx,
+                &mut self.live_tab,
+                &mut self.gamelive.unity,
+                &self.gamelive.catalog,
+                &mut self.live_popup_plugin,
+                &mut self.devtools_plugin,
+                live_toolbar_rect.clone(),
+            );
+        }
+        // F9 pressed inside the Unity window arrives as an `evt:shortcut`; the app owns the
+        // parameters and the FFmpeg probe, so it is the one that starts or stops the capture.
+        if self.gamelive.unity.take_record_toggle_request() {
+            let music_id = self
+                .gamelive
+                .unity
+                .last_loaded
+                .map_or(0, |l| l.music_id);
+            crate::gamelive::recording_ui::toggle_recording(
+                &mut self.gamelive.unity,
+                &mut self.live_tab.recording,
+                music_id,
+            );
+        }
+        if let Some(msg) = self.live_tab.recording.take_toast() {
+            self.toast(msg, ui_util::ToastKind::Warn);
+        }
+        // Race 3D control strip: it follows the same `gamelive_control_mode` setting as the
+        // Live surfaces, but drives the race session's own window.
+        let on_race_page = self.tab == Tab::Career && self.career_tab == CareerTab::Race;
+        if self.race_was_on_page && !on_race_page && self.race3d.is_racing() {
+            self.race_leave_prompt = true;
+        }
+        self.race_was_on_page = on_race_page;
+        self.race_dock_plugin
+            .update(&ctx, &mut self.race3d, race_popup_rect.clone());
+        self.race_leave_modal(&ctx);
+        // Foreground reveal: hand the keyboard to a Unity stage window the moment it is genuinely
+        // on screen. Unity reveals from its background preload process, which Windows' foreground
+        // lock refuses to activate, so without this the window stays buried behind UmaYu or the
+        // app the user switched to while waiting. `UMALORD_SCREENSHOT` runs never move Z-order.
+        let now = std::time::Instant::now();
+        if self.screenshot_to.is_some() {
+            self.live_stage_raise.cancel();
+            self.race_stage_raise.cancel();
+        } else {
+            step_stage_raise(&mut self.live_stage_raise, self.gamelive.unity.child_pid(), now);
+            step_stage_raise(&mut self.race_stage_raise, self.race3d.bridge.child_pid(), now);
+        }
+        if self.gamelive.unity.is_active()
+            || self.live_popup_plugin.is_open
+            || self.live_toolbar_plugin.is_open
+            || self.live_dock_plugin.is_open
+            || self.devtools_plugin.is_open
+            || self.race3d.is_active()
+            || self.race_dock_plugin.is_open
+            || self.sim.field_job.is_some()
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         self.show_toasts(&ctx);
         self.debug_screenshot(&ctx);
+    }
+
+    /// Asks once whether to stop the race after leaving Career → Race sim. The 3D race runs in
+    /// its own window, so it is not stopped behind the user's back.
+    pub(crate) fn race_leave_modal(&mut self, ctx: &egui::Context) {
+        if !self.race_leave_prompt || !self.race3d.is_racing() {
+            self.race_leave_prompt = false;
+            return;
+        }
+        let mut keep = false;
+        let mut stop = false;
+        let modal = egui::Modal::new(egui::Id::unique("race_leave_modal")).show(ctx, |ui| {
+            let p = theme::pal(ui);
+            ui.set_width(420.0);
+            ui.label(semibold(t!("The 3D race is still running"), theme::size::MD));
+            ui.add_space(theme::space(theme::gap::XS));
+            ui.label(
+                RichText::new(t!("It plays on in its own UmaYuLive window and you can steer it from the Race 3D controls. Stop it now?"))
+                    .size(theme::size::SM)
+                    .color(p.weak),
+            );
+            ui.add_space(theme::space(theme::gap::MD));
+            ui.horizontal(|ui| {
+                if ui
+                    .add(egui::Button::new(RichText::new(t!("Keep racing")).color(p.on_accent)).fill(p.accent))
+                    .clicked()
+                {
+                    keep = true;
+                }
+                if ui
+                    .add(egui::Button::new(RichText::new(t!("Stop the race")).color(Color32::WHITE)).fill(p.warn))
+                    .clicked()
+                {
+                    stop = true;
+                }
+            });
+        });
+        if stop {
+            self.race3d.shutdown();
+            self.race_dock_plugin.reset();
+            self.race_leave_prompt = false;
+        } else if keep || modal.should_close() {
+            self.race_leave_prompt = false;
+        }
     }
 
     /// Requests setting game audio volume. If volume exceeds 200% (2.0) and the user has not yet

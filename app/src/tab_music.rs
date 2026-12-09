@@ -5,26 +5,129 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
-use eframe::egui::{
-    self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Vec2, vec2,
-};
+use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, vec2};
 use egui_extras::{Column, TableBuilder};
 
 use crate::App;
 use crate::collection_kit as kit;
-use crate::gameaudio::mixer::{CueInfo, PlaybackState, SingingMode};
-use crate::gameaudio::{
-    JukeboxVersion, LyricsLoadState, ManifestEntry, PerformerControlUpdate, PerformerSlotConfig,
-};
-use crate::theme::pal;
+use crate::gameaudio::mixer::{CueInfo, PlaybackState};
+use crate::gameaudio::{GameAudioState, JukeboxVersion, ManifestEntry};
+use crate::theme::{Palette, pal};
 use crate::ui_util::{card, empty_state, primary_button, segmented, semibold};
+
+/// Pressing "previous" this far into a song rewinds it instead of moving a track back.
+const REWIND_INSTEAD_OF_PREV_SECS: f32 = 3.0;
+
+/// Width of the Jukebox filter sidebar, in points.
+const SIDEBAR_WIDTH: f32 = 225.0;
+/// Width of the Jukebox now-playing deck, in points.
+const DECK_WIDTH: f32 = 350.0;
+/// Below this available width the sidebar and the deck both shrink (down to 960 × 600 windows).
+const COMPACT_LAYOUT_WIDTH: f32 = 1150.0;
+/// Inner padding of each Jukebox panel frame, in points.
+const PANEL_PADDING: f32 = 10.0;
+/// The song table never shrinks below this width; the deck yields first.
+const MIN_TABLE_WIDTH: f32 = 400.0;
+/// The deck never shrinks below this width.
+const MIN_DECK_WIDTH: f32 = 240.0;
+/// Height of the deck column below which the player switches to its compact stack (matched to
+/// the 960 × 600 minimum window, where a full-size stack would push the controls off screen).
+const TIGHT_DECK_HEIGHT: f32 = 400.0;
+
+/// Paints the rounded card a Music panel sits on (fill, border, corner radius).
+fn paint_panel(ui: &egui::Ui, rect: egui::Rect, fill: Color32, border: Color32) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(10), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// Paints the small active-accent "now playing" indicator over a track cover, so the row that
+/// the mixer is really on is unmistakable in the list.
+fn paint_now_playing_badge(ui: &egui::Ui, cover: egui::Rect, playing: bool) {
+    let p = pal(ui);
+    let size = vec2(13.0, 13.0);
+    let badge = egui::Rect::from_min_size(
+        cover.right_bottom() - vec2(size.x + 1.0, size.y + 1.0),
+        size,
+    );
+    ui.painter()
+        .rect_filled(badge, CornerRadius::same(3), p.accent);
+    ui.painter().text(
+        badge.center(),
+        egui::Align2::CENTER_CENTER,
+        if playing { "▶" } else { "⏸" },
+        egui::FontId::proportional(9.0),
+        p.on_accent,
+    );
+}
+
+/// One `▶ S` / `▶ G` quick-play pill: dimmed while the version is missing on disk, accent-filled
+/// while that is the version the mixer actually decoded for this song.
+fn version_quick_button(
+    label: &str,
+    ready: bool,
+    active: bool,
+    p: Palette,
+) -> egui::Button<'static> {
+    let text = RichText::new(label.to_string())
+        .size(11.0)
+        .color(if active { p.on_accent } else { p.text });
+    let fill = if active {
+        p.accent
+    } else if ready {
+        p.raised
+    } else {
+        p.input.gamma_multiply(0.3)
+    };
+    egui::Button::new(text)
+        .fill(fill)
+        .corner_radius(CornerRadius::same(4))
+        .min_size(vec2(28.0, 20.0))
+}
 
 /// The sub-tabs under the Music tab.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum MusicSubTab {
     Files,
     Jukebox,
-    Live,
+}
+
+/// Repeat behaviour of the Jukebox queue.
+///
+/// `One` hands the repeat to the mixer (the HCA/mixer loop is seamless), while `All` wraps the
+/// queue when playback reaches its end.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum LoopMode {
+    /// Stop when the queue runs out.
+    #[default]
+    Off,
+    /// Wrap to the first song after the last one.
+    All,
+    /// Keep repeating the current song.
+    One,
+}
+
+impl LoopMode {
+    /// The next mode in the `Off → All → One → Off` cycle.
+    fn next(self) -> Self {
+        match self {
+            LoopMode::Off => LoopMode::All,
+            LoopMode::All => LoopMode::One,
+            LoopMode::One => LoopMode::Off,
+        }
+    }
+}
+
+/// Which way playback moved, so the player can burst-spin and slide its labels.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TrackDirection {
+    Next,
+    Prev,
 }
 
 /// Request sent to the background filtering thread.
@@ -60,18 +163,29 @@ pub(crate) struct MusicTabState {
     pub juke_hide_hidden: bool,
     pub juke_selected_id: Option<i32>,
     pub juke_version: JukeboxVersion,
-    pub live_search: String,
-    pub live_only_downloaded: bool,
-    pub live_sidebar_open: bool,
-    pub live_selected_id: Option<i32>,
-    pub live_sfx: u8,
-    pub live_mute_oke: bool,
-    pub live_mute_vocals: bool,
-    pub live_vocal_volume: f32,
-    pub live_show_lyrics: bool,
-    pub live_lyrics_anchor: Option<(i32, Option<usize>)>,
-    pub live_lineup: Vec<PerformerSlotConfig>,
+    /// Jukebox auto-advance queue: `(music_id, version)` pairs in the order
+    /// the songs were shown when playback started.
+    pub juke_queue: Vec<(i32, JukeboxVersion)>,
+    /// Index into `juke_queue` of the song that is currently playing.
+    pub juke_queue_pos: usize,
+    /// One-shot request to scroll the playing row into view after playback moved on its own
+    /// (auto-advance, tray skip). Cleared as soon as the list honours it.
+    pub juke_scroll_to_playing: bool,
+    /// Whether the queue order is shuffled.
+    pub juke_shuffled: bool,
+    /// Repeat mode of the queue.
+    pub juke_loop_mode: LoopMode,
+    /// The unshuffled queue, kept so turning shuffle off restores the original order.
+    pub juke_natural_order: Vec<(i32, JukeboxVersion)>,
+    /// Which way playback last moved (drives the player's burst spin and label slide).
+    pub juke_last_direction: Option<TrackDirection>,
+    /// Smooth animation state of the Jukebox hero player.
+    pub player_anim: crate::music_player_ui::MusicPlayerAnimState,
+    /// Music ids in the order the Jukebox table currently shows them; the
+    /// snapshot source for rebuilding the auto-advance queue.
+    juke_visible_ids: Vec<i32>,
     pub textures: crate::gameaudio::TextureManager,
+    pub last_readiness_version: u64,
     last_filter_key: (String, String, bool, usize),
     tx_filter: Sender<FilterRequest>,
     rx_filter: Receiver<Vec<ManifestEntry>>,
@@ -182,18 +296,17 @@ impl Default for MusicTabState {
             juke_hide_hidden: true,
             juke_selected_id: None,
             juke_version: JukeboxVersion::Short,
-            live_search: String::new(),
-            live_only_downloaded: false,
-            live_sidebar_open: true,
-            live_selected_id: None,
-            live_sfx: 1,
-            live_mute_oke: false,
-            live_mute_vocals: false,
-            live_vocal_volume: 1.0,
-            live_show_lyrics: true,
-            live_lyrics_anchor: None,
-            live_lineup: Vec::new(),
+            juke_queue: Vec::new(),
+            juke_queue_pos: 0,
+            juke_scroll_to_playing: false,
+            juke_shuffled: false,
+            juke_loop_mode: LoopMode::default(),
+            juke_natural_order: Vec::new(),
+            juke_last_direction: None,
+            player_anim: crate::music_player_ui::MusicPlayerAnimState::new(),
+            juke_visible_ids: Vec::new(),
             textures: crate::gameaudio::TextureManager::default(),
+            last_readiness_version: 0,
             last_filter_key: (String::new(), String::new(), false, 0),
             tx_filter,
             rx_filter,
@@ -271,6 +384,253 @@ impl MusicTabState {
             game_dir: PathBuf::from(game_path),
         });
     }
+
+    /// Whether the Jukebox table has published its visible rows yet, so a queue can be built.
+    pub fn juke_rows_ready(&self) -> bool {
+        !self.juke_visible_ids.is_empty()
+    }
+
+    /// Rebuilds the jukebox auto-advance queue from the songs the Jukebox
+    /// table currently shows, starting at `music_id`, so that when the song
+    /// finishes with Loop off the next visible song plays automatically.
+    ///
+    /// With shuffle on the played song is pinned first and the rest is shuffled, so the
+    /// behaviour matches turning shuffle on from the player.
+    pub fn start_juke_queue(&mut self, music_id: i32, version: JukeboxVersion) {
+        let ordered: Vec<(i32, JukeboxVersion)> =
+            match self.juke_visible_ids.iter().position(|&id| id == music_id) {
+                Some(pos) => self.juke_visible_ids[pos..]
+                    .iter()
+                    .chain(self.juke_visible_ids[..pos].iter())
+                    .map(|&id| (id, version))
+                    .collect(),
+                None => vec![(music_id, version)],
+            };
+
+        self.juke_natural_order = ordered;
+        self.juke_queue = if self.juke_shuffled {
+            Self::shuffled_with_pinned_first(&self.juke_natural_order, music_id)
+        } else {
+            self.juke_natural_order.clone()
+        };
+        self.juke_queue_pos = 0;
+        self.juke_last_direction = None;
+    }
+
+    /// `pinned` first, then every other entry in a Fisher-Yates shuffled order.
+    ///
+    /// The seed comes from the system clock: stdlib only, no extra crate, and a fresh order on
+    /// every toggle is what makes repeated shuffles feel random.
+    fn shuffled_with_pinned_first(
+        natural: &[(i32, JukeboxVersion)],
+        pinned: i32,
+    ) -> Vec<(i32, JukeboxVersion)> {
+        let mut first = None;
+        let mut rest: Vec<(i32, JukeboxVersion)> = Vec::with_capacity(natural.len());
+        for entry in natural {
+            if first.is_none() && entry.0 == pinned {
+                first = Some(*entry);
+            } else {
+                rest.push(*entry);
+            }
+        }
+
+        let mut seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15)
+            | 1;
+        for i in (1..rest.len()).rev() {
+            // xorshift64*: tiny, deterministic given the seed, and good enough to shuffle.
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            let j = (seed.wrapping_mul(0x2545_F491_4F6C_DD1D) % (i as u64 + 1)) as usize;
+            rest.swap(i, j);
+        }
+
+        match first {
+            Some(pin) => std::iter::once(pin).chain(rest).collect(),
+            None => rest,
+        }
+    }
+
+    /// Turns shuffle on (pinning the song that is playing first) or off (restoring the order
+    /// the list showed, with the playing song selected again).
+    pub fn toggle_shuffle(&mut self) {
+        self.juke_shuffled = !self.juke_shuffled;
+        if self.juke_queue.is_empty() {
+            return;
+        }
+
+        let current = self.current_queue_entry();
+        if self.juke_shuffled {
+            let pinned = current.map(|(id, _)| id).unwrap_or(self.juke_queue[0].0);
+            let natural = if self.juke_natural_order.len() == self.juke_queue.len() {
+                self.juke_natural_order.clone()
+            } else {
+                self.juke_queue.clone()
+            };
+            self.juke_natural_order = natural;
+            self.juke_queue = Self::shuffled_with_pinned_first(&self.juke_natural_order, pinned);
+            self.juke_queue_pos = 0;
+        } else {
+            if !self.juke_natural_order.is_empty() {
+                self.juke_queue = self.juke_natural_order.clone();
+            }
+            self.juke_queue_pos = current
+                .and_then(|(id, _)| self.juke_queue.iter().position(|e| e.0 == id))
+                .unwrap_or(0);
+        }
+    }
+
+    /// The queue entry playback is on, if any.
+    fn current_queue_entry(&self) -> Option<(i32, JukeboxVersion)> {
+        self.juke_queue.get(self.juke_queue_pos).copied()
+    }
+
+    /// Cycles `Off → All → One → Off` and hands the single-song repeat to the mixer, whose loop
+    /// is sample-accurate.
+    pub fn cycle_loop_mode(&mut self, gameaudio: &mut GameAudioState) {
+        self.juke_loop_mode = self.juke_loop_mode.next();
+        gameaudio.set_loop(self.juke_loop_mode == LoopMode::One);
+    }
+
+    /// Plays the first playable song at or after `start_idx` of the active queue.
+    ///
+    /// Walks forward past songs that were removed from the master data or have neither the
+    /// Short nor the Game-size audio on disk, so one missing track never stalls the queue.
+    /// On success it synchronizes `juke_queue_pos`, `juke_selected_id` (the table highlight and
+    /// the right-hand inspector) and requests a one-shot scroll to the playing row. When the
+    /// queue runs out it drops the queue and returns `None`; the caller decides whether the
+    /// current playback source is still valid (a finished track is not, a manual skip is).
+    pub fn play_juke_queue_at(
+        &mut self,
+        start_idx: usize,
+        gameaudio: &mut GameAudioState,
+    ) -> Option<String> {
+        self.play_juke_queue_from(start_idx, TrackDirection::Next, gameaudio)
+    }
+
+    /// Same walk as [`Self::play_juke_queue_at`], also recording which way playback moved and
+    /// ringing the transition chime on a successful switch.
+    fn play_juke_queue_from(
+        &mut self,
+        start_idx: usize,
+        direction: TrackDirection,
+        gameaudio: &mut GameAudioState,
+    ) -> Option<String> {
+        let mut idx = start_idx;
+        while let Some(&(music_id, version)) = self.juke_queue.get(idx) {
+            let Some(song) = gameaudio
+                .master
+                .jukebox_songs
+                .iter()
+                .find(|s| s.music_id == music_id)
+                .cloned()
+            else {
+                idx += 1;
+                continue;
+            };
+            if let Some(actual) = gameaudio.play_jukebox_song(&song, version) {
+                self.adopt_juke_position(idx, music_id, actual);
+                self.juke_last_direction = Some(direction);
+                gameaudio.trigger_transition_chime();
+                return Some(tf!("Now playing: {}", song.title));
+            }
+            idx += 1;
+        }
+
+        self.juke_queue.clear();
+        self.juke_queue_pos = 0;
+        None
+    }
+
+    /// Makes `idx` of the queue the current position and pulls the rest of the Music tab with it:
+    /// the table highlight, the right-hand inspector and a one-shot scroll request. Both the
+    /// auto-advance path and the tray's "Next track" go through here, so they cannot drift apart.
+    fn adopt_juke_position(&mut self, idx: usize, music_id: i32, actual: JukeboxVersion) {
+        if let Some(entry) = self.juke_queue.get_mut(idx) {
+            entry.1 = actual;
+        }
+        self.juke_queue_pos = idx;
+        self.juke_selected_id = Some(music_id);
+        self.juke_scroll_to_playing = true;
+    }
+
+    /// Advances the jukebox queue when the playing track finished (Loop off).
+    /// Returns a "Now playing" toast message when the next song starts; does
+    /// nothing while a queue is active but the current song keeps looping.
+    pub fn check_jukebox_advance(&mut self, gameaudio: &mut GameAudioState) -> Option<String> {
+        if self.last_readiness_version != gameaudio.readiness_version {
+            self.last_readiness_version = gameaudio.readiness_version;
+            self.textures.clear_failed();
+        }
+
+        if self.juke_queue.is_empty() || !gameaudio.take_track_ended() {
+            return None;
+        }
+
+        // `LoopMode::One` loops inside the mixer, so a finished track here means the queue
+        // should move on: wrap with `All`, stop otherwise.
+        if self.juke_loop_mode == LoopMode::All && self.juke_queue_pos + 1 >= self.juke_queue.len()
+        {
+            if let Some(msg) = self.play_juke_queue_from(0, TrackDirection::Next, gameaudio) {
+                return Some(msg);
+            }
+        }
+
+        let msg = self.play_juke_queue_at(self.juke_queue_pos + 1, gameaudio);
+        if msg.is_none() {
+            // The finished track left nothing to play, so no row may stay marked as playing.
+            gameaudio.stop();
+            self.player_anim.reset_track();
+        }
+        msg
+    }
+
+    /// The tray's "Next track" command: play the next song of the active jukebox queue
+    /// (None, so nothing happens, without a queue). Shares the auto-advance path, so the
+    /// table highlight, the detail panel and the scroll position always follow playback.
+    pub fn skip_next(&mut self, gameaudio: &mut GameAudioState) -> Option<String> {
+        if self.juke_queue.is_empty() {
+            return None;
+        }
+        if self.juke_loop_mode == LoopMode::All && self.juke_queue_pos + 1 >= self.juke_queue.len()
+        {
+            return self.play_juke_queue_from(0, TrackDirection::Next, gameaudio);
+        }
+        self.play_juke_queue_at(self.juke_queue_pos + 1, gameaudio)
+    }
+
+    /// Rewinds the current song when it is past three seconds (the reference player's rule),
+    /// otherwise moves to the previous track, wrapping to the last one under `LoopMode::All`.
+    pub fn skip_prev(&mut self, gameaudio: &mut GameAudioState) -> Option<String> {
+        if gameaudio.position_secs() > REWIND_INSTEAD_OF_PREV_SECS {
+            gameaudio.seek(0.0);
+            return None;
+        }
+
+        if self.juke_queue.is_empty() {
+            gameaudio.seek(0.0);
+            return None;
+        }
+
+        if self.juke_queue_pos == 0 {
+            return if self.juke_loop_mode == LoopMode::All {
+                self.play_juke_queue_from(
+                    self.juke_queue.len() - 1,
+                    TrackDirection::Prev,
+                    gameaudio,
+                )
+            } else {
+                gameaudio.seek(0.0);
+                None
+            };
+        }
+
+        self.play_juke_queue_from(self.juke_queue_pos - 1, TrackDirection::Prev, gameaudio)
+    }
 }
 
 impl App {
@@ -293,11 +653,13 @@ impl App {
             }))
             .show(ui, |ui| self.music_bar(ui));
 
-        // Reserve bottom panel for mini-player so CentralPanel takes the exact remaining height
+        // The Jukebox carries its own hero player in the right-hand column, so the bottom dock
+        // bar only exists for the Files browser (and any other sub-tab that has no deck).
         let has_active_audio = self.gameaudio.current_title().is_some()
             || self.gameaudio.playback_state() != PlaybackState::Stopped;
+        let wants_dock = has_active_audio && self.music.sub_tab == MusicSubTab::Files;
 
-        if has_active_audio {
+        if wants_dock {
             egui::Panel::bottom("music_mini_player")
                 .frame(egui::Frame::new().inner_margin(Margin {
                     left: 14,
@@ -306,7 +668,7 @@ impl App {
                     bottom: 8,
                 }))
                 .show(ui, |ui| {
-                    self.music_mini_player(ui);
+                    self.music_dock_player(ui);
                 });
         }
 
@@ -376,7 +738,6 @@ impl App {
                     match self.music.sub_tab {
                         MusicSubTab::Files => self.music_files_tab(ui),
                         MusicSubTab::Jukebox => self.music_jukebox_tab(ui),
-                        MusicSubTab::Live => self.music_live_tab(ui),
                     }
                 }
             });
@@ -395,9 +756,10 @@ impl App {
         self.music.filtered_entries.clear();
         self.music.last_filter_key = (String::new(), String::new(), false, 0);
         self.music.juke_selected_id = None;
-        self.music.live_selected_id = None;
-        self.music.live_lineup.clear();
+        self.music.juke_queue.clear();
         self.music.textures.clear();
+        self.live_tab.selected_music_id = None;
+        self.live_tab.textures.clear();
         self.music.trigger_filter(
             Arc::clone(&self.gameaudio.manifest_entries),
             &self.gameaudio.game_path,
@@ -437,11 +799,6 @@ impl App {
                     tf!("📻 Jukebox  {}", self.gameaudio.master.jukebox_songs.len()),
                     t!("Game jukebox songs collection"),
                 ),
-                (
-                    MusicSubTab::Live,
-                    tf!("🎤 Live  {}", self.gameaudio.master.live_songs.len()),
-                    t!("Multi-track live stage player with synchronized karaoke lyrics and customizable character lineup."),
-                ),
             ];
             segmented(ui, &mut self.music.sub_tab, &options);
 
@@ -468,10 +825,18 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 crate::ui_util::header_chibi(ui);
                 if self.gameaudio.is_exporting {
-                    ui.label(RichText::new(t!("⏳ Exporting WAV...")).color(p.accent).size(13.0));
+                    ui.label(
+                        RichText::new(t!("⏳ Exporting WAV..."))
+                            .color(p.accent)
+                            .size(13.0),
+                    );
                 }
                 if self.gameaudio.readiness.is_scanning {
-                    ui.label(RichText::new(t!("↻ Scanning disk...")).color(p.weak).size(12.0));
+                    ui.label(
+                        RichText::new(t!("↻ Scanning disk..."))
+                            .color(p.weak)
+                            .size(12.0),
+                    );
                 } else if self.gameaudio.status == crate::gameaudio::GameAudioStatus::Ready {
                     if ui
                         .small_button(t!("↻ Rescan"))
@@ -483,7 +848,9 @@ impl App {
                 }
                 if ui
                     .small_button(t!("📂 Export folder"))
-                    .on_hover_text(t!("Open the WAV audio export directory in Windows Explorer"))
+                    .on_hover_text(t!(
+                        "Open the WAV audio export directory in Windows Explorer"
+                    ))
                     .clicked()
                 {
                     if let Err(e) = self.gameaudio.open_export_dir() {
@@ -499,9 +866,6 @@ impl App {
             ),
             MusicSubTab::Jukebox => t!(
                 "Jukebox music collection: short and game-size versions with cuesheet linkage and instant playback."
-            ),
-            MusicSubTab::Live => t!(
-                "Live performance stage player: multi-track mixer with karaoke lyrics and member line-up."
             ),
         };
         ui.label(RichText::new(explain).size(13.0).color(p.weak));
@@ -536,7 +900,7 @@ impl App {
         ui.horizontal(|ui| {
             // 1. Sidebar filters
             egui::Frame::new()
-                .inner_margin(Margin::same(10))
+                .inner_margin(Margin::same(PANEL_PADDING as i8))
                 .fill(pal(ui).input.gamma_multiply(0.4))
                 .corner_radius(CornerRadius::same(10))
                 .stroke(Stroke::new(1.0, pal(ui).border))
@@ -707,6 +1071,19 @@ impl App {
 
         let selected_id = self.music.selected_entry.as_ref().map(|e| e.id);
 
+        // The exact file + cue the mixer is on, so the right row and cue card can highlight it.
+        let active_audio = matches!(
+            self.gameaudio.playback_state(),
+            PlaybackState::Playing | PlaybackState::Paused
+        );
+        let playing_file: Option<(i64, usize)> = match self.gameaudio.current_source() {
+            crate::gameaudio::PlaybackSource::File {
+                entry_id,
+                cue_index,
+            } if active_audio => Some((entry_id, cue_index)),
+            _ => None,
+        };
+
         let table = TableBuilder::new(ui)
             .striped(true)
             .resizable(false)
@@ -739,6 +1116,12 @@ impl App {
                     let idx = row.index();
                     let entry = self.music.filtered_entries[idx].clone();
                     let is_selected = selected_id == Some(entry.id);
+                    let playing_cue = playing_file
+                        .filter(|(entry_id, _)| *entry_id == entry.id)
+                        .map(|(_, cue)| cue);
+                    let is_playing_row = playing_cue.is_some();
+                    let is_playing_live =
+                        is_playing_row && self.gameaudio.playback_state() == PlaybackState::Playing;
 
                     // Category tag code
                     let cat_tag = if entry.name.starts_with("sound/b/") {
@@ -793,13 +1176,18 @@ impl App {
 
                     // Row column 2: Asset Name
                     row.col(|ui| {
-                        let text = RichText::new(file_stem).size(13.0).color(if is_selected {
-                            p.accent
+                        let text = if is_playing_row {
+                            semibold(file_stem, 13.0)
+                                .color(crate::theme::on_selection(p, ui.visuals().dark_mode))
                         } else {
-                            p.text
-                        });
+                            RichText::new(file_stem).size(13.0).color(if is_selected {
+                                p.accent
+                            } else {
+                                p.text
+                            })
+                        };
                         if ui
-                            .selectable_label(is_selected, text)
+                            .selectable_label(is_selected || is_playing_row, text)
                             .on_hover_text(&entry.name)
                             .clicked()
                         {
@@ -820,6 +1208,15 @@ impl App {
                     // Row column 4: Download Status Badge & Quick play
                     row.col(|ui| {
                         ui.horizontal(|ui| {
+                            if is_playing_row {
+                                let (icon, color) = if is_playing_live {
+                                    ("▶", p.accent)
+                                } else {
+                                    ("⏸", p.accent)
+                                };
+                                ui.label(RichText::new(icon).size(12.0).color(color))
+                                    .on_hover_text(t!("Now playing"));
+                            }
                             if is_dl {
                                 ui.label(RichText::new(t!("✓ Ready")).size(11.5).color(p.good));
                                 if ui
@@ -827,6 +1224,7 @@ impl App {
                                     .on_hover_text(t!("Play cue #0"))
                                     .clicked()
                                 {
+                                    self.music.juke_queue.clear();
                                     self.gameaudio.play_manifest_cue(&entry, 0);
                                 }
                             } else {
@@ -916,6 +1314,7 @@ impl App {
         ui.horizontal(|ui| {
             let play_btn = primary_button(ui, t!("▶ Play cue #0"), 13.0);
             if ui.add(play_btn).clicked() {
+                self.music.juke_queue.clear();
                 self.gameaudio.play_manifest_cue(&entry, 0);
             }
 
@@ -967,12 +1366,27 @@ impl App {
             if cues.is_empty() {
                 ui.label(t!("No audio waves inside this container."));
             } else {
+                // The exact cue playing right now, so its card can show the active marker.
+                let active_audio = matches!(
+                    self.gameaudio.playback_state(),
+                    PlaybackState::Playing | PlaybackState::Paused
+                );
+                let playing_cue = match self.gameaudio.current_source() {
+                    crate::gameaudio::PlaybackSource::File {
+                        entry_id,
+                        cue_index,
+                    } if active_audio && entry_id == entry.id => Some(cue_index),
+                    _ => None,
+                };
+                let playing_live = self.gameaudio.playback_state() == PlaybackState::Playing;
+
                 egui::ScrollArea::vertical()
                     .max_height(280.0)
                     .show(ui, |ui| {
                         for cue in cues {
                             let cue_idx = cue.index;
                             let cue_name = cue.name.clone();
+                            let is_playing_cue = playing_cue == Some(cue_idx);
 
                             card(ui, |ui| {
                                 ui.horizontal(|ui| {
@@ -982,7 +1396,17 @@ impl App {
                                             .color(p.accent),
                                     );
                                     ui.add_space(4.0);
-                                    ui.label(RichText::new(&cue_name).size(13.0).color(p.text));
+                                    if is_playing_cue {
+                                        ui.label(
+                                            RichText::new(if playing_live { "▶" } else { "⏸" })
+                                                .size(12.0)
+                                                .color(p.accent),
+                                        )
+                                        .on_hover_text(t!("Now playing"));
+                                        ui.label(semibold(&cue_name, 13.0).color(p.accent_strong));
+                                    } else {
+                                        ui.label(RichText::new(&cue_name).size(13.0).color(p.text));
+                                    }
 
                                     let kb = cue.size_bytes as f64 / 1024.0;
                                     ui.label(
@@ -1026,6 +1450,7 @@ impl App {
                                             .on_hover_text(t!("Play this cue"))
                                             .clicked()
                                         {
+                                            self.music.juke_queue.clear();
                                             self.gameaudio.play_manifest_cue(&entry, cue_idx);
                                         }
                                     });
@@ -1040,72 +1465,281 @@ impl App {
 
     /// Sub-tab Jukebox: left sidebar filters, middle song list, right detail & export panel.
     fn music_jukebox_tab(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            // 1. Sidebar filters
-            egui::Frame::new()
-                .inner_margin(Margin::same(10))
-                .fill(pal(ui).input.gamma_multiply(0.4))
-                .corner_radius(CornerRadius::same(10))
-                .stroke(Stroke::new(1.0, pal(ui).border))
-                .show(ui, |ui| {
-                    ui.allocate_ui_with_layout(
-                        vec2(250.0, ui.available_height()),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            self.music_jukebox_sidebar(ui);
-                        },
-                    );
-                });
+        // Balanced three-column studio layout: slim filters, the song table, and the hero deck
+        // with the track inspector. The three panels are laid out from explicit rectangles
+        // instead of a flowing horizontal row, so a wide table can never push the deck past the
+        // window edge (the plain row overflowed the frame when the table's columns were wider
+        // than their budget).
+        let row = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+        let available = row.width();
+        let compact = available < COMPACT_LAYOUT_WIDTH;
+        let sidebar_w = if compact { 200.0 } else { SIDEBAR_WIDTH };
+        let gap = 8.0;
+        let frame_pad = 2.0 * PANEL_PADDING;
+        // The deck never drops below MIN_DECK_WIDTH and the table never below MIN_TABLE_WIDTH;
+        // the deck is squeezed first because the song list needs its columns.
+        let deck_w = if compact { 300.0 } else { DECK_WIDTH }.min(
+            (available - sidebar_w - frame_pad * 2.0 - gap * 2.0 - MIN_TABLE_WIDTH)
+                .max(MIN_DECK_WIDTH),
+        );
+        let table_w =
+            (available - sidebar_w - deck_w - frame_pad * 2.0 - gap * 2.0).max(MIN_TABLE_WIDTH);
+        let body_h = row.height();
 
-            ui.add_space(8.0);
+        let sidebar_rect = egui::Rect::from_min_size(row.min, vec2(sidebar_w + frame_pad, body_h));
+        let table_rect = egui::Rect::from_min_size(
+            egui::Pos2::new(sidebar_rect.right() + gap, row.top()),
+            vec2(table_w, body_h),
+        );
+        let deck_rect = egui::Rect::from_min_size(
+            egui::Pos2::new(table_rect.right() + gap, row.top()),
+            vec2(deck_w + frame_pad, body_h),
+        );
 
-            // 2. Middle song list & Right detail panel
-            let total_w = ui.available_width();
-            let selected_song = self
-                .music
-                .juke_selected_id
-                .and_then(|id| {
-                    self.gameaudio
-                        .master
-                        .jukebox_songs
-                        .iter()
-                        .find(|s| s.music_id == id)
-                })
-                .cloned();
+        let p = pal(ui);
 
-            let has_selection = selected_song.is_some();
-            let list_w = if has_selection {
-                (total_w * 0.54).max(380.0)
-            } else {
-                total_w
-            };
+        // Filters sidebar.
+        paint_panel(ui, sidebar_rect, p.input.gamma_multiply(0.4), p.border);
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(sidebar_rect.shrink(PANEL_PADDING))
+                .layout(Layout::top_down(Align::Min)),
+            |ui| self.music_jukebox_sidebar(ui),
+        );
 
-            ui.allocate_ui_with_layout(
-                vec2(list_w, ui.available_height()),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    self.music_jukebox_list(ui);
-                },
-            );
+        // Song table.
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(table_rect)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_width(table_rect.width());
+                self.music_jukebox_list(ui);
+            },
+        );
 
-            if let Some(song) = selected_song {
-                ui.add_space(8.0);
-                egui::Frame::new()
-                    .inner_margin(Margin::same(12))
-                    .fill(pal(ui).surface)
-                    .corner_radius(CornerRadius::same(10))
-                    .stroke(Stroke::new(1.0, pal(ui).border))
+        // Hero deck: the player plus the selected song's inspector, scrolling if the column is
+        // too short to show everything at once.
+        paint_panel(ui, deck_rect, p.surface, p.border);
+        let deck_inner_rect = deck_rect.shrink(PANEL_PADDING);
+        let deck_height = deck_inner_rect.height();
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(deck_inner_rect)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_width(deck_inner_rect.width());
+                egui::ScrollArea::vertical()
+                    .id_salt("music_jukebox_deck_scroll")
+                    .auto_shrink([false, false])
+                    .max_height(deck_height)
                     .show(ui, |ui| {
-                        ui.allocate_ui_with_layout(
-                            vec2(ui.available_width(), ui.available_height()),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                self.music_jukebox_detail(ui, &song);
-                            },
-                        );
+                        ui.set_width(deck_inner_rect.width());
+                        self.music_jukebox_deck(ui, deck_height);
                     });
-            }
+            },
+        );
+
+        // Consume the row so later content starts below the panels.
+        ui.allocate_rect(row, egui::Sense::hover());
+    }
+
+    /// The hero now-playing deck plus the inspector of the selected song.
+    ///
+    /// `column_height` is the height of the deck column: on a short window the disc shrinks so
+    /// the transport row and the volume bar stay on screen without scrolling.
+    fn music_jukebox_deck(&mut self, ui: &mut egui::Ui, column_height: f32) {
+        let selected_song = self.music.juke_selected_id.and_then(|id| {
+            self.gameaudio
+                .master
+                .jukebox_songs
+                .iter()
+                .find(|s| s.music_id == id)
+                .cloned()
         });
+        let playing_id = match self.gameaudio.current_source() {
+            crate::gameaudio::PlaybackSource::Jukebox { music_id, .. } => Some(music_id),
+            _ => None,
+        };
+
+        // The deck follows playback first, then whatever the user selected in the table.
+        let deck_id = playing_id.or(self.music.juke_selected_id);
+
+        let (music_id, title, subtitle) = match deck_id {
+            Some(id) => {
+                let song = self
+                    .gameaudio
+                    .master
+                    .jukebox_songs
+                    .iter()
+                    .find(|s| s.music_id == id);
+                let title = song.map(|s| s.title.clone()).unwrap_or_default();
+                let version = match self.gameaudio.current_source() {
+                    crate::gameaudio::PlaybackSource::Jukebox {
+                        music_id: src_id,
+                        version,
+                    } if src_id == id => Some(version),
+                    _ => None,
+                };
+                let subtitle = match version {
+                    Some(JukeboxVersion::Short) => t!("(Short)").to_string(),
+                    Some(JukeboxVersion::GameSize) => t!("(Game-size)").to_string(),
+                    None => self
+                        .gameaudio
+                        .current_title()
+                        .filter(|_| playing_id == Some(id))
+                        .unwrap_or_default(),
+                };
+                (id, title, subtitle)
+            }
+            None => (0, String::new(), String::new()),
+        };
+
+        let cover = self.music.textures.get_or_request_jacket_slot(
+            &self.gameaudio.game_path,
+            music_id,
+            &self.gameaudio.manifest_entries,
+        );
+        let cover_tex = cover.ready();
+
+        // The player sizes itself: the disc takes whatever height the fixed stack under it
+        // (title, scrubber, transport, volume) leaves, so the controls are always on screen —
+        // on the 960 × 600 window it switches to the compact stack.
+        let tight = column_height < TIGHT_DECK_HEIGHT;
+        let max_disc =
+            crate::music_player_ui::disc_size(column_height, ui.available_width(), tight);
+        let input = crate::music_player_ui::PlayerInput {
+            music_id,
+            title: &title,
+            subtitle: &subtitle,
+            cover: cover_tex,
+            is_playing: self.gameaudio.playback_state() == PlaybackState::Playing,
+            position_secs: self.gameaudio.position_secs(),
+            duration_secs: self.gameaudio.duration_secs(),
+            shuffled: self.music.juke_shuffled,
+            loop_mode: self.music.juke_loop_mode,
+            volume: self.gameaudio.volume(),
+            muted: self.gameaudio.muted(),
+            direction: self.music.juke_last_direction,
+            max_disc,
+            tight,
+        };
+
+        let mut anim = std::mem::take(&mut self.music.player_anim);
+        let actions = crate::music_player_ui::hero_player(ui, &mut anim, &input);
+        self.music.player_anim = anim;
+        self.apply_player_actions(actions);
+
+        if let Some(song) = selected_song {
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            self.music_jukebox_detail(ui, &song);
+        }
+    }
+
+    /// Applies what the player widget reported, keeping Phase 2's queue/selection sync intact.
+    fn apply_player_actions(&mut self, actions: Vec<crate::music_player_ui::PlayerAction>) {
+        use crate::music_player_ui::PlayerAction;
+        for action in actions {
+            match action {
+                PlayerAction::TogglePlay => {
+                    if self.gameaudio.playback_state() == PlaybackState::Playing {
+                        self.gameaudio.pause();
+                    } else {
+                        self.gameaudio.play();
+                    }
+                }
+                PlayerAction::Next => {
+                    if let Some(msg) = self.music.skip_next(&mut self.gameaudio) {
+                        self.toast(msg, crate::ui_util::ToastKind::Info);
+                    }
+                }
+                PlayerAction::Prev => {
+                    if let Some(msg) = self.music.skip_prev(&mut self.gameaudio) {
+                        self.toast(msg, crate::ui_util::ToastKind::Info);
+                    }
+                }
+                PlayerAction::ToggleShuffle => self.music.toggle_shuffle(),
+                PlayerAction::CycleLoop => self.music.cycle_loop_mode(&mut self.gameaudio),
+                PlayerAction::Seek(position) => self.gameaudio.seek(position),
+                PlayerAction::SetVolume(volume) => self.request_set_volume(volume),
+                PlayerAction::ToggleMute => self.gameaudio.toggle_muted(),
+                PlayerAction::Stop => {
+                    self.gameaudio.stop();
+                    self.music.player_anim.reset_track();
+                }
+            }
+        }
+    }
+
+    /// Compact docked player for the Files browser: the same controls, one thin row, so the
+    /// file table keeps its height.
+    fn music_dock_player(&mut self, ui: &mut egui::Ui) {
+        let source = self.gameaudio.current_source();
+        let (music_id, title, subtitle) = match source {
+            crate::gameaudio::PlaybackSource::Jukebox { music_id, version } => {
+                let song = self
+                    .gameaudio
+                    .master
+                    .jukebox_songs
+                    .iter()
+                    .find(|s| s.music_id == music_id);
+                let suffix = match version {
+                    JukeboxVersion::Short => t!("(Short)").to_string(),
+                    JukeboxVersion::GameSize => t!("(Game-size)").to_string(),
+                };
+                (
+                    music_id,
+                    song.map(|s| s.title.clone())
+                        .or_else(|| self.gameaudio.current_title())
+                        .unwrap_or_default(),
+                    suffix,
+                )
+            }
+            _ => (
+                0,
+                self.gameaudio
+                    .current_title()
+                    .unwrap_or_else(|| t!("Track").to_string()),
+                String::new(),
+            ),
+        };
+
+        let cover = if music_id != 0 {
+            self.music
+                .textures
+                .get_or_request_jacket_slot(
+                    &self.gameaudio.game_path,
+                    music_id,
+                    &self.gameaudio.manifest_entries,
+                )
+                .ready()
+        } else {
+            None
+        };
+
+        let input = crate::music_player_ui::PlayerInput {
+            music_id,
+            title: &title,
+            subtitle: &subtitle,
+            cover,
+            is_playing: self.gameaudio.playback_state() == PlaybackState::Playing,
+            position_secs: self.gameaudio.position_secs(),
+            duration_secs: self.gameaudio.duration_secs(),
+            shuffled: self.music.juke_shuffled,
+            loop_mode: self.music.juke_loop_mode,
+            volume: self.gameaudio.volume(),
+            muted: self.gameaudio.muted(),
+            direction: self.music.juke_last_direction,
+            max_disc: 32.0,
+            tight: false,
+        };
+
+        let mut anim = std::mem::take(&mut self.music.player_anim);
+        let actions = crate::music_player_ui::docked_player(ui, &mut anim, &input);
+        self.music.player_anim = anim;
+        self.apply_player_actions(actions);
     }
 
     /// Sidebar controls for Jukebox search, version preference, and download filters.
@@ -1287,6 +1921,8 @@ impl App {
             .cloned()
             .collect();
 
+        self.music.juke_visible_ids = filtered_songs.iter().map(|s| s.music_id).collect();
+
         if filtered_songs.is_empty() {
             empty_state(
                 ui,
@@ -1309,17 +1945,53 @@ impl App {
         let mut action_select = None;
         let mut action_play = None;
 
-        let table = TableBuilder::new(ui)
+        // What the mixer is playing, so the table can highlight the real playing row even when
+        // playback advanced without the user touching the list.
+        let active_audio = matches!(
+            self.gameaudio.playback_state(),
+            PlaybackState::Playing | PlaybackState::Paused
+        );
+        let playing_juke: Option<(i32, JukeboxVersion)> = match self.gameaudio.current_source() {
+            crate::gameaudio::PlaybackSource::Jukebox { music_id, version } if active_audio => {
+                Some((music_id, version))
+            }
+            _ => None,
+        };
+        let playing_row_idx = playing_juke
+            .and_then(|(music_id, _)| filtered_songs.iter().position(|s| s.music_id == music_id));
+
+        // Columns shrink with the table so a narrow window keeps every column on screen instead
+        // of forcing the table (and the deck beside it) past the right edge.
+        let table_w = ui.available_width();
+        let (cover_w, sort_w, len_w, status_w) = if table_w < 470.0 {
+            (28.0, 34.0, 46.0, 62.0)
+        } else if table_w < 620.0 {
+            (30.0, 40.0, 52.0, 72.0)
+        } else {
+            (34.0, 45.0, 60.0, 85.0)
+        };
+        let title_w =
+            (table_w - cover_w - sort_w - len_w - status_w * 2.0 - 96.0).clamp(96.0, 360.0);
+
+        let mut table = TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
             .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::exact(34.0)) // Cover
-            .column(Column::exact(45.0)) // Sort
-            .column(Column::initial(180.0).range(120.0..=360.0)) // Title
-            .column(Column::exact(60.0)) // Short Length
-            .column(Column::exact(85.0)) // Short status
-            .column(Column::exact(85.0)) // Game status
+            .column(Column::exact(cover_w)) // Cover
+            .column(Column::exact(sort_w)) // Sort
+            .column(Column::initial(title_w).range(96.0..=360.0)) // Title
+            .column(Column::exact(len_w)) // Short Length
+            .column(Column::exact(status_w)) // Short status
+            .column(Column::exact(status_w)) // Game status
             .column(Column::remainder()); // Quick play buttons
+
+        // One-shot: bring the newly started song into view, then never fight manual scrolling.
+        if self.music.juke_scroll_to_playing {
+            if let Some(idx) = playing_row_idx {
+                table = table.scroll_to_row(idx, Some(Align::Center));
+            }
+            self.music.juke_scroll_to_playing = false;
+        }
 
         table
             .header(26.0, |mut header| {
@@ -1339,7 +2011,12 @@ impl App {
                     ui.label(semibold(t!("Short"), 12.0));
                 });
                 header.col(|ui| {
-                    ui.label(semibold(t!("Game-size"), 12.0));
+                    let label = if table_w < 620.0 {
+                        t!("Game")
+                    } else {
+                        t!("Game-size")
+                    };
+                    ui.label(semibold(label, 12.0));
                 });
                 header.col(|ui| {
                     ui.label(semibold(t!("Play"), 12.0));
@@ -1350,6 +2027,12 @@ impl App {
                 body.rows(32.0, count, |mut row| {
                     let song = &filtered_songs[row.index()];
                     let is_selected = self.music.juke_selected_id == Some(song.music_id);
+                    let playing_ver = playing_juke
+                        .filter(|(id, _)| *id == song.music_id)
+                        .map(|(_, ver)| ver);
+                    let is_playing_row = playing_ver.is_some();
+                    let is_playing_live =
+                        is_playing_row && self.gameaudio.playback_state() == PlaybackState::Playing;
                     let (short_ready, game_ready) = self.gameaudio.is_jukebox_ready(song.music_id);
 
                     let tooltip_text = format!(
@@ -1361,37 +2044,62 @@ impl App {
                         if song.is_hidden != 0 { "Yes" } else { "No" },
                     );
 
-                    row.set_selected(is_selected);
+                    // The playing row is always highlighted, whatever the selection is.
+                    row.set_selected(is_selected || is_playing_row);
 
                     // 0. Cover
                     row.col(|ui| {
                         let (icon_rect, resp) =
                             ui.allocate_exact_size(vec2(24.0, 24.0), egui::Sense::click());
-                        if resp.on_hover_text(&tooltip_text).clicked() {
+                        if resp.clicked() {
                             action_select = Some(song.music_id);
                         }
-                        let jacket = self.music.textures.get_or_request_jacket(
+                        let jacket = self.music.textures.get_or_request_jacket_slot(
                             &self.gameaudio.game_path,
                             song.music_id,
                             &self.gameaudio.manifest_entries,
                         );
-                        if let Some(tex) = jacket {
-                            egui::Image::from_texture(tex)
-                                .corner_radius(CornerRadius::same(4))
-                                .paint_at(ui, icon_rect);
-                        } else {
-                            ui.painter().rect_filled(
-                                icon_rect,
-                                CornerRadius::same(4),
-                                p.input.gamma_multiply(0.4),
-                            );
-                            ui.painter().text(
-                                icon_rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                "♫",
-                                egui::FontId::proportional(11.0),
-                                p.weak,
-                            );
+                        match jacket {
+                            crate::gameaudio::JacketSlot::Ready(tex) => {
+                                resp.on_hover_text(&tooltip_text);
+                                egui::Image::from_texture(tex)
+                                    .corner_radius(CornerRadius::same(4))
+                                    .paint_at(ui, icon_rect);
+                            }
+                            slot => {
+                                let reason_msg: std::borrow::Cow<'_, str> = match slot {
+                                    crate::gameaudio::JacketSlot::NotDownloaded => {
+                                        t!("Cover image not downloaded in game").into()
+                                    }
+                                    crate::gameaudio::JacketSlot::NotAvailable => {
+                                        t!("No cover image available for this song").into()
+                                    }
+                                    crate::gameaudio::JacketSlot::Failed(ref err) => {
+                                        format!("{}: {err}", t!("Cover image decode error")).into()
+                                    }
+                                    crate::gameaudio::JacketSlot::Loading => {
+                                        t!("Loading cover image...").into()
+                                    }
+                                    crate::gameaudio::JacketSlot::Ready(_) => unreachable!(),
+                                };
+                                resp.on_hover_text(format!("{tooltip_text}\n({reason_msg})"));
+                                ui.painter().rect_filled(
+                                    icon_rect,
+                                    CornerRadius::same(4),
+                                    p.input.gamma_multiply(0.4),
+                                );
+                                ui.painter().text(
+                                    icon_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "♫",
+                                    egui::FontId::proportional(11.0),
+                                    p.weak,
+                                );
+                            }
+                        }
+                        // Active accent pill on the cover marks which song the mixer is on.
+                        if is_playing_row {
+                            paint_now_playing_badge(ui, icon_rect, is_playing_live);
                         }
                     });
 
@@ -1409,13 +2117,22 @@ impl App {
 
                     // 2. Title
                     row.col(|ui| {
-                        let text = RichText::new(&song.title).size(13.0).color(if is_selected {
-                            p.accent
+                        let mut text = RichText::new(&song.title).size(13.0);
+                        text = if is_playing_row {
+                            semibold(&song.title, 13.0)
+                                .color(crate::theme::on_selection(p, ui.visuals().dark_mode))
+                        } else if is_selected {
+                            text.color(p.accent)
                         } else {
-                            p.text
-                        });
+                            text.color(p.text)
+                        };
                         let resp = ui.add(egui::Label::new(text).truncate());
-                        if resp.on_hover_text(&tooltip_text).clicked() {
+                        let hover = if is_playing_row {
+                            format!("{tooltip_text}\n{}", t!("Now playing"))
+                        } else {
+                            tooltip_text.clone()
+                        };
+                        if resp.on_hover_text(&hover).clicked() {
                             action_select = Some(song.music_id);
                         }
                     });
@@ -1462,14 +2179,11 @@ impl App {
                     // 6. Action buttons
                     row.col(|ui| {
                         ui.horizontal(|ui| {
-                            let btn_s = egui::Button::new(RichText::new("▶ S").size(11.0))
-                                .fill(if short_ready {
-                                    p.raised
-                                } else {
-                                    p.input.gamma_multiply(0.3)
-                                })
-                                .corner_radius(CornerRadius::same(4))
-                                .min_size(vec2(28.0, 20.0));
+                            let short_active = playing_ver == Some(JukeboxVersion::Short);
+                            let game_active = playing_ver == Some(JukeboxVersion::GameSize);
+
+                            let btn_s =
+                                version_quick_button(t!("▶ S"), short_ready, short_active, p);
                             if ui
                                 .add(btn_s)
                                 .on_hover_text(t!(
@@ -1481,14 +2195,7 @@ impl App {
                                 action_play = Some((song.clone(), JukeboxVersion::Short));
                             }
 
-                            let btn_g = egui::Button::new(RichText::new("▶ G").size(11.0))
-                                .fill(if game_ready {
-                                    p.raised
-                                } else {
-                                    p.input.gamma_multiply(0.3)
-                                })
-                                .corner_radius(CornerRadius::same(4))
-                                .min_size(vec2(28.0, 20.0));
+                            let btn_g = version_quick_button(t!("▶ G"), game_ready, game_active, p);
                             if ui
                                 .add(btn_g)
                                 .on_hover_text(t!(
@@ -1508,7 +2215,12 @@ impl App {
             self.music.juke_selected_id = Some(id);
         }
         if let Some((song, ver)) = action_play {
+            self.music.start_juke_queue(song.music_id, ver);
             self.gameaudio.play_jukebox_song(&song, ver);
+            self.music.juke_selected_id = Some(song.music_id);
+            self.music.juke_last_direction = None;
+            self.gameaudio
+                .set_loop(self.music.juke_loop_mode == LoopMode::One);
         }
     }
 
@@ -1538,7 +2250,7 @@ impl App {
         let mut play_action = None;
         let mut export_action = None;
 
-        let jacket_tex = self.music.textures.get_or_request_jacket(
+        let jacket = self.music.textures.get_or_request_jacket_slot(
             &self.gameaudio.game_path,
             song.music_id,
             &self.gameaudio.manifest_entries,
@@ -1546,42 +2258,70 @@ impl App {
 
         ui.horizontal(|ui| {
             let art_size = vec2(88.0, 88.0);
-            let (art_rect, _) = ui.allocate_exact_size(art_size, egui::Sense::hover());
-            if let Some(tex) = jacket_tex {
-                egui::Image::from_texture(tex)
-                    .corner_radius(CornerRadius::same(8))
-                    .paint_at(ui, art_rect);
-                ui.painter().rect_stroke(
-                    art_rect,
-                    CornerRadius::same(8),
-                    Stroke::new(1.0, p.border),
-                    egui::StrokeKind::Inside,
-                );
-            } else {
-                ui.painter().rect_filled(
-                    art_rect,
-                    CornerRadius::same(8),
-                    p.input.gamma_multiply(0.4),
-                );
-                ui.painter().rect_stroke(
-                    art_rect,
-                    CornerRadius::same(8),
-                    Stroke::new(1.0, p.border),
-                    egui::StrokeKind::Inside,
-                );
-                ui.painter().text(
-                    art_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "♫",
-                    egui::FontId::proportional(30.0),
-                    p.weak,
-                );
+            let (art_rect, resp) = ui.allocate_exact_size(art_size, egui::Sense::hover());
+            match jacket {
+                crate::gameaudio::JacketSlot::Ready(tex) => {
+                    egui::Image::from_texture(tex)
+                        .corner_radius(CornerRadius::same(8))
+                        .paint_at(ui, art_rect);
+                    ui.painter().rect_stroke(
+                        art_rect,
+                        CornerRadius::same(8),
+                        Stroke::new(1.0, p.border),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                slot => {
+                    let reason_msg: std::borrow::Cow<'_, str> = match slot {
+                        crate::gameaudio::JacketSlot::NotDownloaded => {
+                            t!("Cover image not downloaded in game").into()
+                        }
+                        crate::gameaudio::JacketSlot::NotAvailable => {
+                            t!("No cover image available for this song").into()
+                        }
+                        crate::gameaudio::JacketSlot::Failed(ref err) => {
+                            format!("{}: {err}", t!("Cover image decode error")).into()
+                        }
+                        crate::gameaudio::JacketSlot::Loading => {
+                            t!("Loading cover image...").into()
+                        }
+                        crate::gameaudio::JacketSlot::Ready(_) => unreachable!(),
+                    };
+                    resp.on_hover_text(reason_msg.as_ref());
+                    ui.painter().rect_filled(
+                        art_rect,
+                        CornerRadius::same(8),
+                        p.input.gamma_multiply(0.4),
+                    );
+                    ui.painter().rect_stroke(
+                        art_rect,
+                        CornerRadius::same(8),
+                        Stroke::new(1.0, p.border),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        art_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "♫",
+                        egui::FontId::proportional(30.0),
+                        p.weak,
+                    );
+                }
             }
 
             ui.add_space(8.0);
             ui.vertical(|ui| {
+                // The title takes whatever width the ✕ leaves, elided with an ellipsis rather
+                // than wrapping into the deselect button on a compact deck.
                 ui.horizontal(|ui| {
-                    ui.label(semibold(&song.title, 18.0));
+                    // The title takes the width the ✕ leaves and elides with an ellipsis instead
+                    // of wrapping into the deselect button on a compact deck.
+                    let title_w = (ui.available_width() - 30.0).max(60.0);
+                    ui.add_sized(
+                        vec2(title_w, 26.0),
+                        egui::Label::new(semibold(&song.title, 18.0)).truncate(),
+                    )
+                    .on_hover_text(song.title.as_str());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .button(RichText::new("✕").size(13.0).color(p.weak))
@@ -1791,1735 +2531,59 @@ impl App {
             self.music.juke_selected_id = None;
         }
         if let Some(ver) = play_action {
+            self.music.juke_selected_id = Some(song.music_id);
+            self.music.start_juke_queue(song.music_id, ver);
             self.gameaudio.play_jukebox_song(song, ver);
+            self.music.juke_last_direction = None;
+            self.gameaudio
+                .set_loop(self.music.juke_loop_mode == LoopMode::One);
         }
         if let Some(ver) = export_action {
             self.gameaudio.export_jukebox_song_wav(song, ver);
         }
     }
+}
 
-    /// Sidebar filter content for Live sub-tab.
-    fn music_live_sidebar_content(&mut self, ui: &mut egui::Ui) {
-        let p = pal(ui);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        // Search bar & collapse button
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(t!("SEARCH LIVE")).size(11.0).color(p.weak));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .small_button("◀")
-                    .on_hover_text(t!("Fold the filters away, for more room"))
-                    .clicked()
-                {
-                    self.music.live_sidebar_open = false;
-                }
-            });
-        });
-        ui.add_space(2.0);
-        let search_resp = ui.add(
-            egui::TextEdit::singleline(&mut self.music.live_search)
-                .hint_text(t!("Search live song or ID (Ctrl+F)"))
-                .desired_width(f32::INFINITY),
-        );
-        if self.focus_search.get() {
-            search_resp.request_focus();
-            self.focus_search.set(false);
-        }
+    /// Advancing the queue must move the position, the selection and the scroll request together.
+    /// `adopt_juke_position` is the single place that does it, and both the auto-advance path and
+    /// the tray's "Next track" call it, so this pins the invariant they share.
+    #[test]
+    fn adopting_a_queue_position_syncs_selection_and_scroll() {
+        let mut state = MusicTabState::default();
+        state.juke_queue = vec![
+            (1001, JukeboxVersion::Short),
+            (1002, JukeboxVersion::Short),
+            (1003, JukeboxVersion::GameSize),
+        ];
+        state.juke_queue_pos = 0;
+        state.juke_selected_id = Some(1001);
+        state.juke_scroll_to_playing = false;
 
-        ui.add_space(14.0);
-        ui.separator();
-        ui.add_space(8.0);
+        state.adopt_juke_position(2, 1003, JukeboxVersion::Short);
 
-        // Availability filter
-        ui.label(RichText::new(t!("AVAILABILITY")).size(11.0).color(p.weak));
-        ui.add_space(4.0);
-        ui.checkbox(&mut self.music.live_only_downloaded, t!("Downloaded only"));
-
-        ui.add_space(14.0);
-        ui.separator();
-        ui.add_space(8.0);
-
-        // Statistics
-        ui.label(RichText::new(t!("STATISTICS")).size(11.0).color(p.weak));
-        ui.add_space(4.0);
-        let total_count = self.gameaudio.master.live_songs.len();
-        ui.label(
-            RichText::new(tf!("Total performances: {}", total_count))
-                .size(12.0)
-                .color(p.text),
-        );
-
-        let ready_count = self
-            .gameaudio
-            .master
-            .live_songs
-            .iter()
-            .filter(|s| self.gameaudio.is_live_ready(s.music_id))
-            .count();
-        ui.label(
-            RichText::new(tf!("Ready on disk: {}", ready_count))
-                .size(12.0)
-                .color(p.accent),
-        );
-
-        ui.add_space(10.0);
-        if ui
-            .button(t!("↺ Reset filters"))
-            .on_hover_text(t!("Reset all search queries and filters to default"))
-            .clicked()
-        {
-            self.music.live_search.clear();
-            self.music.live_only_downloaded = false;
-        }
+        assert_eq!(state.juke_queue_pos, 2);
+        assert_eq!(state.juke_selected_id, Some(1003));
+        assert!(state.juke_scroll_to_playing);
+        // The queue keeps the version the mixer really decoded, not the one requested.
+        assert_eq!(state.juke_queue[2], (1003, JukeboxVersion::Short));
+        // Untouched neighbours stay as they were.
+        assert_eq!(state.juke_queue[0], (1001, JukeboxVersion::Short));
     }
 
-    /// Compact inline filter bar when the sidebar is folded away or on narrow screens.
-    fn music_live_compact_filter_bar(&mut self, ui: &mut egui::Ui, has_selection: bool) {
-        ui.horizontal(|ui| {
-            if ui
-                .button(RichText::new("🔍").size(12.0))
-                .on_hover_text(t!("Show the filters"))
-                .clicked()
-            {
-                self.music.live_sidebar_open = true;
-            }
-            let search_w = if has_selection { 140.0 } else { 200.0 };
-            let search_resp = ui.add(
-                egui::TextEdit::singleline(&mut self.music.live_search)
-                    .hint_text(t!("Search live song or ID (Ctrl+F)"))
-                    .desired_width(search_w),
-            );
-            if self.focus_search.get() {
-                search_resp.request_focus();
-                self.focus_search.set(false);
-            }
-            ui.checkbox(&mut self.music.live_only_downloaded, t!("Downloaded only"));
-            if !self.music.live_search.is_empty() || self.music.live_only_downloaded {
-                if ui
-                    .small_button("↺")
-                    .on_hover_text(t!("Reset all search queries and filters to default"))
-                    .clicked()
-                {
-                    self.music.live_search.clear();
-                    self.music.live_only_downloaded = false;
-                }
-            }
-        });
-    }
-
-    /// Song list table for Live performances.
-    fn music_live_song_table(
-        &mut self,
-        ui: &mut egui::Ui,
-        filtered_songs: &[crate::gameaudio::master::LiveData],
-    ) {
-        let p = pal(ui);
-        ui.label(
-            RichText::new(tf!("Showing {} performances", filtered_songs.len()))
-                .size(12.0)
-                .color(p.weak),
-        );
-        ui.add_space(4.0);
-
-        if filtered_songs.is_empty() {
-            empty_state(
-                ui,
-                "🎤",
-                t!("No live performances found"),
-                t!("Try adjusting your search terms or unchecking 'Downloaded only' filter."),
-            );
-            return;
-        }
-
-        let mut action_select = None;
-
-        let table = TableBuilder::new(ui)
-            .striped(true)
-            .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::exact(38.0)) // ID
-            .column(Column::remainder().clip(true)) // Title
-            .column(Column::exact(48.0)) // Performers count
-            .column(Column::exact(72.0)) // Status
-            .column(Column::exact(34.0)); // Action
-
-        table
-            .header(24.0, |mut header| {
-                header.col(|ui| {
-                    ui.label(RichText::new("#").size(12.0).color(p.weak));
-                });
-                header.col(|ui| {
-                    ui.label(RichText::new(t!("Song Title")).size(12.0).color(p.weak));
-                });
-                header.col(|ui| {
-                    ui.label(RichText::new("👥").size(12.0).color(p.weak))
-                        .on_hover_text(t!("Performers"));
-                });
-                header.col(|ui| {
-                    ui.label(RichText::new(t!("Status")).size(12.0).color(p.weak));
-                });
-                header.col(|ui| {
-                    ui.label(RichText::new("⚙").size(12.0).color(p.weak))
-                        .on_hover_text(t!("Lineup & Setup"));
-                });
-            })
-            .body(|body| {
-                let count = filtered_songs.len();
-                body.rows(28.0, count, |mut row| {
-                    let song = &filtered_songs[row.index()];
-                    let is_selected = self.music.live_selected_id == Some(song.music_id);
-                    let is_ready = self.gameaudio.is_live_ready(song.music_id);
-
-                    row.set_selected(is_selected);
-
-                    // Col 0: ID
-                    row.col(|ui| {
-                        let resp = ui.label(
-                            RichText::new(song.music_id.to_string())
-                                .size(11.5)
-                                .color(p.weak),
-                        );
-                        if resp.clicked() {
-                            action_select = Some((song.music_id, song.live_member_number as usize));
-                        }
-                    });
-
-                    // Col 1: Title (clickable row selection)
-                    row.col(|ui| {
-                        let text_color = if is_selected { p.accent } else { p.text };
-                        let label = ui.selectable_label(
-                            is_selected,
-                            RichText::new(&song.title).color(text_color).size(13.0),
-                        );
-                        if label.clicked() {
-                            action_select = Some((song.music_id, song.live_member_number as usize));
-                        }
-                    });
-
-                    // Col 2: Performers count
-                    row.col(|ui| {
-                        let text = format!("{}", song.live_member_number);
-                        let resp = ui.label(RichText::new(text).size(12.0).color(p.weak));
-                        if resp.clicked() {
-                            action_select = Some((song.music_id, song.live_member_number as usize));
-                        }
-                    });
-
-                    // Col 3: Status
-                    row.col(|ui| {
-                        let badge = if is_ready {
-                            ui.label(RichText::new(t!("✓ Ready")).size(11.5).color(p.accent))
-                        } else {
-                            ui.label(RichText::new(t!("⏳ Missing")).size(11.5).color(p.weak))
-                        };
-                        if badge.clicked() {
-                            action_select = Some((song.music_id, song.live_member_number as usize));
-                        }
-                    });
-
-                    // Col 4: Select / Setup (no auto-playback)
-                    row.col(|ui| {
-                        let btn = ui.small_button("⚙");
-                        if btn
-                            .on_hover_text(t!("Select and configure lineup"))
-                            .clicked()
-                        {
-                            action_select = Some((song.music_id, song.live_member_number as usize));
-                        }
-                    });
-                });
-            });
-
-        if let Some((mid, members)) = action_select {
-            self.select_live_song(mid, members);
-        }
-    }
-
-    /// Sub-tab Live: Adaptive filter sidebar, middle live performance list, right stage lineup & player.
-    fn music_live_tab(&mut self, ui: &mut egui::Ui) {
-        let avail_w = ui.available_width();
-        let avail_h = ui.available_height();
-        let has_selection = self.music.live_selected_id.is_some();
-
-        let search_term = self.music.live_search.trim().to_lowercase();
-        let only_dl = self.music.live_only_downloaded;
-
-        let filtered_songs: Vec<_> = self
-            .gameaudio
-            .master
-            .live_songs
-            .iter()
-            .filter(|s| {
-                if only_dl && !self.gameaudio.is_live_ready(s.music_id) {
-                    return false;
-                }
-                if !search_term.is_empty() {
-                    let id_str = s.music_id.to_string();
-                    let title_lower = s.title.to_lowercase();
-                    if !id_str.contains(&search_term) && !title_lower.contains(&search_term) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .cloned()
-            .collect();
-
-        // Very narrow layout (< 760px) with selection: stack table on top, detail panel below
-        if avail_w < 760.0 && has_selection {
-            let table_h = (avail_h * 0.40).clamp(160.0, 240.0);
-            ui.allocate_ui_with_layout(
-                vec2(avail_w, table_h),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    self.music_live_compact_filter_bar(ui, true);
-                    ui.add_space(4.0);
-                    self.music_live_song_table(ui, &filtered_songs);
-                },
-            );
-            ui.add_space(8.0);
-            ui.allocate_ui_with_layout(
-                vec2(avail_w, ui.available_height()),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    self.music_live_detail_panel(ui);
-                },
-            );
-            return;
-        }
-
-        // Side-by-side layout:
-        ui.horizontal(|ui| {
-            // 1. Sidebar filter (if open)
-            if self.music.live_sidebar_open {
-                egui::Frame::new()
-                    .inner_margin(Margin::same(10))
-                    .fill(pal(ui).input.gamma_multiply(0.4))
-                    .corner_radius(CornerRadius::same(10))
-                    .stroke(Stroke::new(1.0, pal(ui).border))
-                    .show(ui, |ui| {
-                        ui.allocate_ui_with_layout(
-                            vec2(210.0, ui.available_height()),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                self.music_live_sidebar_content(ui);
-                            },
-                        );
-                    });
-                ui.add_space(8.0);
-            }
-
-            // 2. Live songs list table (dynamic width)
-            let rem_w = ui.available_width();
-            let table_width = if has_selection {
-                (rem_w * 0.38).clamp(280.0, 400.0)
-            } else {
-                rem_w
-            };
-
-            ui.allocate_ui_with_layout(
-                vec2(table_width, ui.available_height()),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    if !self.music.live_sidebar_open {
-                        self.music_live_compact_filter_bar(ui, has_selection);
-                        ui.add_space(4.0);
-                    }
-                    self.music_live_song_table(ui, &filtered_songs);
-                },
-            );
-
-            // 3. Right detail & stage lineup panel
-            if has_selection {
-                ui.add_space(8.0);
-                ui.allocate_ui_with_layout(
-                    vec2(ui.available_width(), ui.available_height()),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        self.music_live_detail_panel(ui);
-                    },
-                );
-            }
-        });
-    }
-
-    /// Right detail and stage lineup control panel for selected Live performance.
-    fn music_live_detail_panel(&mut self, ui: &mut egui::Ui) {
-        let selected_id = match self.music.live_selected_id {
-            Some(id) => id,
-            None => return,
-        };
-
-        let song = match self
-            .gameaudio
-            .master
-            .live_songs
-            .iter()
-            .find(|s| s.music_id == selected_id)
-            .cloned()
-        {
-            Some(s) => s,
-            None => return,
-        };
-
-        let p = pal(ui);
-        let state = self.gameaudio.playback_state();
-        let is_current_song = self.gameaudio.current_title().as_deref() == Some(&song.title);
-        let is_current_playing = state == PlaybackState::Playing && is_current_song;
-        let is_current_paused = state == PlaybackState::Paused && is_current_song;
-        let is_current_loading = self.gameaudio.loading_live_id == Some(song.music_id);
-
-        let mut deselect = false;
-        let mut play_action = false;
-        let mut export_action = false;
-        let mut randomize_action = false;
-        let mut reset_action = false;
-
-        card(ui, |ui| {
-            // Header
-            ui.horizontal_wrapped(|ui| {
-                ui.label(semibold(&song.title, 17.0));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .button(RichText::new("✕").size(14.0).color(p.weak))
-                        .on_hover_text(t!("Deselect live performance"))
-                        .clicked()
-                    {
-                        deselect = true;
-                    }
-                    let badge = tf!("#{0} • {1} members", song.music_id, song.live_member_number);
-                    ui.label(RichText::new(badge).size(12.0).color(p.weak));
-                });
-            });
-
-            if let Some(credits) = &song.credits {
-                ui.label(RichText::new(credits).size(11.5).color(p.weak));
-            }
-
-            ui.add_space(6.0);
-
-            // Action toolbar: Play/Pause/Stop, Export WAV, Randomize Lineup, Reset Lineup
-            // Wrapped so buttons never overflow horizontally in narrow widths
-            ui.horizontal_wrapped(|ui| {
-                let (play_icon, play_text, hover_hint) = if is_current_loading {
-                    ("⏳", t!("Loading..."), t!("Decoding live tracks..."))
-                } else if is_current_playing {
-                    ("⏸", t!("Pause"), t!("Pause live playback"))
-                } else if is_current_paused {
-                    ("▶", t!("Resume Live"), t!("Resume paused live playback"))
-                } else {
-                    (
-                        "▶",
-                        t!("Play Live"),
-                        t!("Start multi-track live performance"),
-                    )
-                };
-
-                let play_btn = egui::Button::new(
-                    RichText::new(format!("{play_icon} {play_text}"))
-                        .size(13.0)
-                        .color(if is_current_loading { p.weak } else { p.accent }),
-                );
-                if ui
-                    .add_enabled(!is_current_loading, play_btn)
-                    .on_hover_text(hover_hint)
-                    .clicked()
-                {
-                    if is_current_playing {
-                        self.gameaudio.pause();
-                    } else if is_current_paused {
-                        self.gameaudio.play();
-                    } else {
-                        play_action = true;
-                    }
-                }
-
-                if ui
-                    .button(RichText::new(format!("⏹ {}", t!("Stop"))).size(13.0))
-                    .on_hover_text(t!("Stop"))
-                    .clicked()
-                {
-                    self.gameaudio.stop();
-                }
-
-                ui.add_space(4.0);
-                if ui
-                    .button(RichText::new(t!("💾 Export Live WAV")).size(13.0))
-                    .on_hover_text(t!(
-                        "Export full multi-track live mix to exports/audio/live/"
-                    ))
-                    .clicked()
-                {
-                    export_action = true;
-                }
-
-                ui.add_space(4.0);
-                if ui
-                    .button(t!("🎲 Randomize Lineup"))
-                    .on_hover_text(t!(
-                        "Randomly shuffle permitted characters for this performance"
-                    ))
-                    .clicked()
-                {
-                    randomize_action = true;
-                }
-
-                if ui
-                    .button(t!("🔄 Reset Lineup"))
-                    .on_hover_text(t!("Reset lineup to default stage configuration"))
-                    .clicked()
-                {
-                    reset_action = true;
-                }
-            });
-
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(4.0);
-
-            let mut lineup_changed = false;
-            let mut controls_changed = false;
-            let mut set_solo_slot: Option<usize> = None;
-            let mut set_all_auto = false;
-            let mut set_all_mute = false;
-            let mut select_solo_chara: Option<i32> = None;
-
-            // Scrollable lower section for FX, lyrics, and stage slots
-            egui::ScrollArea::vertical()
-                .id_salt("live_detail_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    // Audio FX (SFX 1 vs SFX 2) & Mute Controls
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(t!("AUDIO FX")).size(11.0).color(p.weak));
-                        let sfx_opts = [
-                            (1u8, t!("🔊 SFX 01 (Cheer)").to_string(), t!("Cheering & sound effects track")),
-                            (2u8, t!("🎵 SFX 02 (Clean)").to_string(), t!("Clean instrumental track without audience cheer")),
-                        ];
-                        let prev_sfx = self.music.live_sfx;
-                        segmented(ui, &mut self.music.live_sfx, &sfx_opts);
-                        if self.music.live_sfx != prev_sfx {
-                            if is_current_playing {
-                                play_action = true;
-                            }
-                        }
-
-                        ui.add_space(14.0);
-
-                        // Master mutes
-                        let mut mute_oke = self.music.live_mute_oke;
-                        if ui.checkbox(&mut mute_oke, t!("🔇 Mute Oke (Vocals only)")).changed() {
-                            self.music.live_mute_oke = mute_oke;
-                            if is_current_song {
-                                self.sync_live_mixer_controls();
-                            }
-                        }
-
-                        let mut mute_vocals = self.music.live_mute_vocals;
-                        if ui.checkbox(&mut mute_vocals, t!("🔇 Mute Vocals (Instrumental only)")).changed() {
-                            self.music.live_mute_vocals = mute_vocals;
-                            if is_current_song {
-                                self.sync_live_mixer_controls();
-                            }
-                        }
-
-                        ui.add_space(14.0);
-                        ui.label(RichText::new(t!("Vocal volume:")).size(11.5).color(p.text));
-                        let mut vocal_pct = (self.music.live_vocal_volume * 100.0).round() as u32;
-                        let vocal_slider = egui::Slider::new(&mut vocal_pct, 0..=100)
-                            .suffix("%")
-                            .trailing_fill(true);
-                        let resp = ui.add_sized(Vec2::new(90.0, 16.0), vocal_slider);
-                        if resp.dragged() || resp.changed() {
-                            self.music.live_vocal_volume = (vocal_pct as f32 / 100.0).clamp(0.0, 1.0);
-                            if is_current_song {
-                                self.sync_live_mixer_controls();
-                            }
-                        }
-                        resp.on_hover_text(t!("Overall volume for all live performers; scales per-slot volumes"));
-
-                        ui.add_space(14.0);
-                        ui.checkbox(&mut self.music.live_show_lyrics, t!("Show lyrics"))
-                            .on_hover_text(t!("Toggle synchronized karaoke lyrics display"));
-                    });
-
-                    ui.add_space(8.0);
-
-                    // Synchronized Karaoke Lyrics: full list tracking the mixer clock
-                    if self.music.live_show_lyrics {
-                        self.music_live_lyrics_panel(ui);
-                        ui.add_space(10.0);
-                    } else {
-                        self.music.live_lyrics_anchor = None;
-                    }
-
-                    // Performer Lineup Stage (Slots)
-                    let candidates = self
-                        .gameaudio
-                        .active_catalog()
-                        .live_chara_candidates(song.music_id);
-                    let member_count = song.live_member_number as usize;
-                    let center_idx = (member_count.saturating_sub(1)) / 2;
-
-                    let total_slots = self.music.live_lineup.len();
-                    let num_mute = self
-                        .music
-                        .live_lineup
-                        .iter()
-                        .filter(|s| s.mode == SingingMode::Mute)
-                        .count();
-                    let num_auto = self
-                        .music
-                        .live_lineup
-                        .iter()
-                        .filter(|s| s.mode == SingingMode::Auto)
-                        .count();
-                    let main_slot = self
-                        .music
-                        .live_lineup
-                        .iter()
-                        .position(|s| s.mode == SingingMode::ForceMain);
-                    let has_single_main = main_slot.is_some()
-                        && (total_slots > 0 && num_mute == total_slots.saturating_sub(1));
-                    let is_all_auto = total_slots > 0 && num_auto == total_slots;
-                    let is_all_mute = total_slots > 0 && num_mute == total_slots;
-                    let is_custom = !has_single_main && !is_all_auto && !is_all_mute;
-
-                    // Vocal Mode Toolbar & Guidance Box
-                    egui::Frame::new()
-                        .fill(p.surface.gamma_multiply(0.85))
-                        .corner_radius(CornerRadius::same(8))
-                        .stroke(Stroke::new(1.0, p.border))
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(t!("Vocal mode:"))
-                                            .size(12.0)
-                                            .color(p.text)
-                                            .strong(),
-                                    );
-                                    ui.add_space(4.0);
-
-                                    // Solo Vocal button
-                                    let solo_btn = if has_single_main {
-                                        egui::Button::new(
-                                            RichText::new(t!("🎤 Solo Vocal"))
-                                                .size(12.0)
-                                                .color(p.accent)
-                                                .strong(),
-                                        )
-                                        .fill(p.accent.gamma_multiply(0.18))
-                                        .stroke(Stroke::new(1.4, p.accent))
-                                    } else {
-                                        egui::Button::new(
-                                            RichText::new(t!("🎤 Solo Vocal")).size(12.0).color(p.text),
-                                        )
-                                    };
-                                    if ui
-                                        .add(solo_btn)
-                                        .on_hover_text(t!(
-                                            "Choose one Uma as exclusive main singer; mute all other slots"
-                                        ))
-                                        .clicked()
-                                    {
-                                        let target = main_slot.unwrap_or(center_idx);
-                                        set_solo_slot = Some(target);
-                                    }
-
-                                    // Full Cast (Auto Part) button
-                                    let auto_btn = if is_all_auto {
-                                        egui::Button::new(
-                                            RichText::new(t!("👥 Full Cast (Auto Part)"))
-                                                .size(12.0)
-                                                .color(p.accent)
-                                                .strong(),
-                                        )
-                                        .fill(p.accent.gamma_multiply(0.18))
-                                        .stroke(Stroke::new(1.4, p.accent))
-                                    } else {
-                                        egui::Button::new(
-                                            RichText::new(t!("👥 Full Cast (Auto Part)"))
-                                                .size(12.0)
-                                                .color(p.text),
-                                        )
-                                    };
-                                    if ui
-                                        .add(auto_btn)
-                                        .on_hover_text(t!(
-                                            "Perform original stage score triggers across all slots"
-                                        ))
-                                        .clicked()
-                                    {
-                                        set_all_auto = true;
-                                    }
-
-                                    // Instrumental button
-                                    let inst_btn = if is_all_mute {
-                                        egui::Button::new(
-                                            RichText::new(t!("🎼 Instrumental"))
-                                                .size(12.0)
-                                                .color(p.accent)
-                                                .strong(),
-                                        )
-                                        .fill(p.accent.gamma_multiply(0.18))
-                                        .stroke(Stroke::new(1.4, p.accent))
-                                    } else {
-                                        egui::Button::new(
-                                            RichText::new(t!("🎼 Instrumental"))
-                                                .size(12.0)
-                                                .color(p.text),
-                                        )
-                                    };
-                                    if ui
-                                        .add(inst_btn)
-                                        .on_hover_text(t!(
-                                            "Mute all singers and play instrumental accompaniment only"
-                                        ))
-                                        .clicked()
-                                    {
-                                        set_all_mute = true;
-                                    }
-
-                                    if is_custom {
-                                        ui.label(
-                                            RichText::new(t!("⚙ Custom"))
-                                                .size(11.0)
-                                                .color(p.weak),
-                                        );
-                                    }
-
-                                    // Quick single-singer selector when solo mode is active
-                                    if has_single_main {
-                                        ui.add_space(8.0);
-                                        let curr_target = main_slot.unwrap();
-                                        let curr_chara_id = self
-                                            .music
-                                            .live_lineup
-                                            .get(curr_target)
-                                            .map(|s| s.chara_id)
-                                            .unwrap_or(0);
-                                        let curr_name = self
-                                            .music
-                                            .live_lineup
-                                            .get(curr_target)
-                                            .map(|s| s.name.clone())
-                                            .unwrap_or_default();
-
-                                        ui.label(
-                                            RichText::new(t!("Solo singer:"))
-                                                .size(11.5)
-                                                .color(p.accent)
-                                                .strong(),
-                                        );
-                                        egui::ComboBox::from_id_salt("quick_solo_singer_selector")
-                                            .selected_text(RichText::new(&curr_name).size(12.0))
-                                            .width(170.0)
-                                            .show_ui(ui, |ui| {
-                                                for cand in &candidates {
-                                                    let cname = self
-                                                        .gameaudio
-                                                        .master
-                                                        .chara_name(cand.chara_id)
-                                                        .map(String::from)
-                                                        .unwrap_or_else(|| tf!("Chara #{}", cand.chara_id));
-                                                    let is_sel = cand.chara_id == curr_chara_id;
-                                                    ui.horizontal(|ui| {
-                                                        if ui.selectable_label(is_sel, &cname).clicked() {
-                                                            select_solo_chara = Some(cand.chara_id);
-                                                        }
-                                                        if cand.voice_ready {
-                                                            ui.label(
-                                                                RichText::new(t!("✓ Ready"))
-                                                                    .size(10.0)
-                                                                    .color(p.accent),
-                                                            );
-                                                        } else {
-                                                            ui.label(
-                                                                RichText::new(t!("⏳ Missing"))
-                                                                    .size(10.0)
-                                                                    .color(p.weak),
-                                                            );
-                                                        }
-                                                    });
-                                                }
-                                            });
-                                        ui.label(
-                                            RichText::new(tf!("(Slot {})", curr_target + 1))
-                                                .size(11.0)
-                                                .color(p.weak),
-                                        );
-                                    }
-                                });
-
-                                ui.add_space(3.0);
-
-                                // Guidance banner
-                                if is_all_mute {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(t!(
-                                                "🎼 Instrumental mode (No vocal selected). Playing live will play the accompaniment only. Select [🎤 Solo Vocal] or [👥 Full Cast] to enable singing."
-                                            ))
-                                            .size(11.5)
-                                            .color(p.weak),
-                                        );
-                                    });
-                                } else if has_single_main {
-                                    let curr_target = main_slot.unwrap();
-                                    let solo_slot = &self.music.live_lineup[curr_target];
-                                    let is_ready = self
-                                        .gameaudio
-                                        .is_live_chara_ready(song.music_id, solo_slot.chara_id);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(tf!(
-                                                "🎤 Solo Vocal: {} (Slot {}). All other stage slots are muted for clean single-singer playback.",
-                                                &solo_slot.name,
-                                                curr_target + 1
-                                            ))
-                                            .size(11.5)
-                                            .color(p.accent),
-                                        );
-                                        if !is_ready && solo_slot.chara_id > 0 {
-                                            ui.label(
-                                                RichText::new(t!("⚠ Voice file is not downloaded in game yet."))
-                                                    .size(11.0)
-                                                    .color(p.warn),
-                                            );
-                                        }
-                                    });
-                                } else if is_all_auto {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(t!(
-                                                "👥 Full Cast (Auto Part): All performers sing according to original stage part triggers."
-                                            ))
-                                            .size(11.5)
-                                            .color(p.weak),
-                                        );
-                                    });
-                                } else if candidates.is_empty() {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(t!(
-                                                "ℹ This live song has no vocal data in game files (Instrumental only)."
-                                            ))
-                                            .size(11.5)
-                                            .color(p.weak),
-                                        );
-                                    });
-                                }
-                            });
-                        });
-                    ui.add_space(8.0);
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(t!("STAGE PERFORMER LINEUP")).size(11.0).color(p.weak));
-                        ui.add_space(10.0);
-
-                        match main_slot {
-                            Some(i) => {
-                                let slot = &self.music.live_lineup[i];
-                                let voice_ready =
-                                    self.gameaudio.is_live_chara_ready(song.music_id, slot.chara_id);
-                                ui.label(RichText::new(t!("🎤 Main vocal:")).size(11.5).color(p.accent).strong())
-                                    .on_hover_text(t!("This performer is forced to sing the main vocal"));
-
-                                let avatar_dim = 22.0;
-                                let (avatar_rect, avatar_resp) = ui.allocate_exact_size(vec2(avatar_dim, avatar_dim), egui::Sense::hover());
-                                let avatar_tex = if slot.chara_id > 0 {
-                                    self.music.textures.get_or_request_avatar(
-                                        &self.gameaudio.game_path,
-                                        slot.chara_id,
-                                        &self.gameaudio.manifest_entries,
-                                        self.root.as_deref(),
-                                    )
-                                } else {
-                                    None
-                                };
-                                if let Some(tex) = avatar_tex {
-                                    egui::Image::from_texture(tex)
-                                        .corner_radius(CornerRadius::same(5))
-                                        .paint_at(ui, avatar_rect);
-                                    ui.painter().rect_stroke(
-                                        avatar_rect,
-                                        CornerRadius::same(5),
-                                        Stroke::new(1.2, p.accent),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                } else {
-                                    ui.painter().rect_filled(avatar_rect, CornerRadius::same(5), p.input.gamma_multiply(0.4));
-                                    ui.painter().text(
-                                        avatar_rect.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        "👤",
-                                        egui::FontId::proportional(11.0),
-                                        p.weak,
-                                    );
-                                    ui.painter().rect_stroke(
-                                        avatar_rect,
-                                        CornerRadius::same(5),
-                                        Stroke::new(1.0, p.border.gamma_multiply(0.8)),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
-                                avatar_resp.on_hover_text(tf!(
-                                    "{0} - {1} (Slot {2})",
-                                    t!("Main vocal avatar"),
-                                    &slot.name,
-                                    i + 1
-                                ));
-
-                                let name = ui.label(RichText::new(&slot.name).size(11.5).color(if voice_ready {
-                                    p.text
-                                } else {
-                                    p.warn
-                                }));
-                                if !voice_ready {
-                                    name.on_hover_text(t!("Main vocal voice file is not downloaded in game yet."));
-                                }
-                                ui.label(RichText::new(tf!("Slot {}", i + 1)).size(11.0).color(p.weak));
-                            }
-                            None => {
-                                ui.label(RichText::new(t!("🎤 Main vocal:")).size(11.0).color(p.weak))
-                                    .on_hover_text(t!("Follows stage part triggers dynamically"));
-                                ui.label(RichText::new(t!("Auto (Part)")).size(11.0).color(p.weak));
-                            }
-                        }
-                    });
-                    ui.add_space(4.0);
-
-                    for slot_idx in 0..self.music.live_lineup.len() {
-                        let is_center = slot_idx == center_idx;
-                        let slot = &mut self.music.live_lineup[slot_idx];
-                        let is_forced_main = slot.mode == SingingMode::ForceMain;
-                        let is_ready = self.gameaudio.is_live_chara_ready(song.music_id, slot.chara_id);
-
-                        egui::Frame::new()
-                            .fill(if is_forced_main {
-                                p.accent.gamma_multiply(0.12)
-                            } else if is_center {
-                                p.accent.gamma_multiply(0.08)
-                            } else {
-                                p.input.gamma_multiply(0.2)
-                            })
-                            .stroke(Stroke::new(
-                                if is_forced_main {
-                                    1.8
-                                } else if is_center {
-                                    1.5
-                                } else {
-                                    1.0
-                                },
-                                if is_forced_main || is_center { p.accent } else { p.border },
-                            ))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    // Slot position indicator
-                                    let slot_label = if is_center {
-                                        tf!("★ Slot {} (Center)", slot_idx + 1)
-                                    } else {
-                                        tf!("Slot {}", slot_idx + 1)
-                                    };
-                                    ui.label(RichText::new(slot_label).size(12.5).color(if is_center { p.accent } else { p.weak }).strong());
-
-                                    if is_forced_main {
-                                        ui.label(
-                                            RichText::new(t!("🎤 [Main Vocal]"))
-                                                .size(11.0)
-                                                .color(p.accent)
-                                                .strong(),
-                                        )
-                                        .on_hover_text(t!("This performer is forced to sing the main vocal"));
-                                    }
-
-                                    if !slot.main_vocal_enabled {
-                                        ui.label(
-                                            RichText::new(t!("🔇 [Main Off]"))
-                                                .size(11.0)
-                                                .color(p.weak),
-                                        )
-                                        .on_hover_text(t!("Main vocal wave is muted for this performer"));
-                                    }
-
-                                    // Performer avatar thumbnail
-                                    let avatar_dim = 26.0;
-                                    let (avatar_rect, avatar_resp) = ui.allocate_exact_size(vec2(avatar_dim, avatar_dim), egui::Sense::hover());
-                                    let avatar_tex = if slot.chara_id > 0 {
-                                        self.music.textures.get_or_request_avatar(
-                                            &self.gameaudio.game_path,
-                                            slot.chara_id,
-                                            &self.gameaudio.manifest_entries,
-                                            self.root.as_deref(),
-                                        )
-                                    } else {
-                                        None
-                                    };
-                                    if let Some(tex) = avatar_tex {
-                                        egui::Image::from_texture(tex)
-                                            .corner_radius(CornerRadius::same(6))
-                                            .paint_at(ui, avatar_rect);
-                                        ui.painter().rect_stroke(
-                                            avatar_rect,
-                                            CornerRadius::same(6),
-                                            Stroke::new(if is_forced_main { 1.8 } else { 1.0 }, if is_forced_main { p.accent } else { p.border }),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                    } else {
-                                        ui.painter().rect_filled(avatar_rect, CornerRadius::same(6), p.input.gamma_multiply(0.4));
-                                        ui.painter().text(
-                                            avatar_rect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            "👤",
-                                            egui::FontId::proportional(12.0),
-                                            p.weak,
-                                        );
-                                        ui.painter().rect_stroke(
-                                            avatar_rect,
-                                            CornerRadius::same(6),
-                                            Stroke::new(if is_forced_main { 1.5 } else { 1.0 }, if is_forced_main { p.accent } else { p.border.gamma_multiply(0.6) }),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                    }
-                                    let role_str = if is_forced_main {
-                                        t!("🎤 Main vocal")
-                                    } else if is_center {
-                                        t!("★ Center")
-                                    } else {
-                                        t!("Auto (Part)")
-                                    };
-                                    avatar_resp.on_hover_text(tf!("{0} - {1} (Slot {2}) · {3}", t!("Performer avatar"), &slot.name, slot_idx + 1, role_str));
-
-                                    // Character selector combobox
-                                    let curr_chara_id = slot.chara_id;
-                                    let curr_name = slot.name.clone();
-
-                                    egui::ComboBox::from_id_salt(format!("slot_chara_{slot_idx}"))
-                                        .selected_text(RichText::new(&curr_name).size(12.5))
-                                        .width(200.0)
-                                        .show_ui(ui, |ui| {
-                                            for cand in &candidates {
-                                                let cname = self
-                                                    .gameaudio
-                                                    .master
-                                                    .chara_name(cand.chara_id)
-                                                    .map(String::from)
-                                                    .unwrap_or_else(|| tf!("Chara #{}", cand.chara_id));
-                                                let is_sel = cand.chara_id == curr_chara_id;
-                                                ui.horizontal(|ui| {
-                                                    let (mini_rect, mini_resp) = ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
-                                                    let mini_tex = if cand.chara_id > 0 {
-                                                        self.music.textures.get_or_request_avatar(
-                                                            &self.gameaudio.game_path,
-                                                            cand.chara_id,
-                                                            &self.gameaudio.manifest_entries,
-                                                            self.root.as_deref(),
-                                                        )
-                                                    } else {
-                                                        None
-                                                    };
-                                                    if let Some(tex) = mini_tex {
-                                                        egui::Image::from_texture(tex)
-                                                            .corner_radius(CornerRadius::same(3))
-                                                            .paint_at(ui, mini_rect);
-                                                    } else {
-                                                        ui.painter().rect_filled(mini_rect, CornerRadius::same(3), p.input.gamma_multiply(0.4));
-                                                        ui.painter().text(mini_rect.center(), egui::Align2::CENTER_CENTER, "👤", egui::FontId::proportional(9.0), p.weak);
-                                                    }
-                                                    mini_resp.on_hover_text(format!("{} (#{})", &cname, cand.chara_id));
-                                                    if ui.selectable_label(is_sel, &cname).clicked() {
-                                                        slot.chara_id = cand.chara_id;
-                                                        slot.name = cname;
-                                                        lineup_changed = true;
-                                                    }
-                                                    if cand.voice_ready {
-                                                        ui.label(RichText::new(t!("✓ Ready")).size(10.0).color(p.accent));
-                                                    } else {
-                                                        ui.label(RichText::new(t!("⏳ Missing")).size(10.0).color(p.weak));
-                                                    }
-                                                });
-                                            }
-                                        });
-
-                                    // Status badge
-                                    if slot.chara_id == 0 {
-                                        ui.label(RichText::new(t!("No vocal data")).size(11.0).color(p.weak));
-                                    } else if is_ready {
-                                        ui.label(RichText::new(t!("✓ Ready")).size(11.0).color(p.accent));
-                                    } else {
-                                        ui.label(RichText::new(t!("⏳ Missing")).size(11.0).color(p.weak))
-                                            .on_hover_text(t!("Missing vocal file in game"));
-                                    }
-
-                                    ui.add_space(6.0);
-
-                                    // Quick action button: set as the exclusive single main vocal
-                                    let is_exclusive_solo = has_single_main && main_slot == Some(slot_idx);
-                                    let solo_btn = if is_exclusive_solo {
-                                        egui::Button::new(
-                                            RichText::new(t!("🎤 Solo [Active]")).size(11.5).color(p.accent).strong(),
-                                        )
-                                        .fill(p.accent.gamma_multiply(0.2))
-                                        .stroke(Stroke::new(1.3, p.accent))
-                                    } else {
-                                        egui::Button::new(
-                                            RichText::new(t!("🎤 Set as Solo")).size(11.5).color(p.weak),
-                                        )
-                                    };
-
-                                    if ui
-                                        .add(solo_btn)
-                                        .on_hover_text(if is_exclusive_solo {
-                                            t!("Currently the exclusive main singer. Click to mute and switch to Instrumental.")
-                                        } else {
-                                            t!("Set this performer as the exclusive main singer; mutes all other stage slots.")
-                                        })
-                                        .clicked()
-                                    {
-                                        set_solo_slot = Some(slot_idx);
-                                    }
-
-                                    // Singing mode combobox
-                                    let mode_text = match slot.mode {
-                                        SingingMode::Auto => t!("Auto (Part)"),
-                                        SingingMode::ForceMain => t!("Main"),
-                                        SingingMode::ForceExtra => t!("Extra"),
-                                        SingingMode::ForceMerge => t!("Merge"),
-                                        SingingMode::Mute => t!("Mute"),
-                                    };
-
-                                    egui::ComboBox::from_id_salt(format!("slot_mode_{slot_idx}"))
-                                        .selected_text(RichText::new(mode_text).size(11.5))
-                                        .width(95.0)
-                                        .show_ui(ui, |ui| {
-                                            if ui.selectable_value(&mut slot.mode, SingingMode::Auto, t!("Auto (Part)")).clicked() {
-                                                controls_changed = true;
-                                            }
-                                            if ui.selectable_value(&mut slot.mode, SingingMode::ForceMain, t!("Main")).clicked() {
-                                                controls_changed = true;
-                                            }
-                                            if ui.selectable_value(&mut slot.mode, SingingMode::ForceExtra, t!("Extra")).clicked() {
-                                                controls_changed = true;
-                                            }
-                                            if ui.selectable_value(&mut slot.mode, SingingMode::ForceMerge, t!("Merge")).clicked() {
-                                                controls_changed = true;
-                                            }
-                                            if ui.selectable_value(&mut slot.mode, SingingMode::Mute, t!("Mute")).clicked() {
-                                                controls_changed = true;
-                                            }
-                                        });
-
-                                    // Main vocal wave toggle checkbox
-                                    let is_main_vocal = slot.main_vocal_enabled;
-                                    let main_cb = ui.checkbox(
-                                        &mut slot.main_vocal_enabled,
-                                        RichText::new(t!("Main vocal")).size(11.5).color(if is_main_vocal { p.text } else { p.weak }),
-                                    )
-                                    .on_hover_text(t!("Toggle the main vocal wave (Wave 0) for this performer. When off, only extra/harmony voice plays if active."));
-                                    if main_cb.changed() {
-                                        controls_changed = true;
-                                    }
-
-                                    // Solo button
-                                    let solo_color = if slot.solo { p.accent } else { p.weak };
-                                    if ui
-                                        .button(RichText::new("⭐ Solo").size(11.5).color(solo_color))
-                                        .on_hover_text(t!("Solo this performer (mutes other non-solo singers)"))
-                                        .clicked()
-                                    {
-                                        slot.solo = !slot.solo;
-                                        controls_changed = true;
-                                    }
-
-                                    // Volume slider
-                                    let vol_slider = egui::Slider::new(&mut slot.volume, 0.0..=1.0)
-                                        .show_value(false)
-                                        .trailing_fill(true);
-                                    let resp = ui.add_sized(Vec2::new(60.0, 16.0), vol_slider);
-                                    if resp.dragged() || resp.clicked() {
-                                        controls_changed = true;
-                                    }
-                                    let pct = (slot.volume * 100.0).round() as u32;
-                                    ui.label(RichText::new(format!("{pct}%")).size(11.0).color(p.weak));
-                                });
-                            });
-                        ui.add_space(4.0);
-                    }
-                });
-
-            let curr_main_slot = self
-                .music
-                .live_lineup
-                .iter()
-                .position(|s| s.mode == SingingMode::ForceMain);
-            let curr_has_single_main = curr_main_slot.is_some()
-                && (!self.music.live_lineup.is_empty()
-                    && self
-                        .music
-                        .live_lineup
-                        .iter()
-                        .filter(|s| s.mode == SingingMode::Mute)
-                        .count()
-                        == self.music.live_lineup.len().saturating_sub(1));
-            let center_slot_idx = ((song.live_member_number as usize).saturating_sub(1)) / 2;
-
-            if let Some(target_idx) = set_solo_slot {
-                let is_already_exclusive_solo =
-                    curr_has_single_main && curr_main_slot == Some(target_idx);
-                if is_already_exclusive_solo {
-                    if let Some(s) = self.music.live_lineup.get_mut(target_idx) {
-                        s.mode = SingingMode::Mute;
-                    }
-                } else {
-                    for (i, s) in self.music.live_lineup.iter_mut().enumerate() {
-                        if i == target_idx {
-                            s.mode = SingingMode::ForceMain;
-                            s.solo = false;
-                        } else {
-                            s.mode = SingingMode::Mute;
-                            s.solo = false;
-                        }
-                    }
-                }
-                controls_changed = true;
-            }
-
-            if let Some(new_cid) = select_solo_chara {
-                let target_idx = curr_main_slot.unwrap_or(center_slot_idx);
-                if let Some(s) = self.music.live_lineup.get_mut(target_idx) {
-                    if s.chara_id != new_cid {
-                        s.chara_id = new_cid;
-                        s.name = self
-                            .gameaudio
-                            .master
-                            .chara_name(new_cid)
-                            .map(String::from)
-                            .unwrap_or_else(|| tf!("Chara #{new_cid}"));
-                        s.mode = SingingMode::ForceMain;
-                        s.solo = false;
-                        lineup_changed = true;
-                    }
-                }
-                for (i, s) in self.music.live_lineup.iter_mut().enumerate() {
-                    if i != target_idx {
-                        s.mode = SingingMode::Mute;
-                        s.solo = false;
-                    }
-                }
-                controls_changed = true;
-            }
-
-            if set_all_auto {
-                for s in self.music.live_lineup.iter_mut() {
-                    s.mode = SingingMode::Auto;
-                    s.solo = false;
-                }
-                controls_changed = true;
-            }
-
-            if set_all_mute {
-                for s in self.music.live_lineup.iter_mut() {
-                    s.mode = SingingMode::Mute;
-                    s.solo = false;
-                }
-                controls_changed = true;
-            }
-
-            if controls_changed && is_current_song {
-                self.sync_live_mixer_controls();
-            }
-            if lineup_changed && is_current_playing {
-                play_action = true;
-            }
-        });
-
-        if deselect {
-            self.music.live_selected_id = None;
-        }
-        if randomize_action {
-            self.randomize_live_lineup(song.music_id, song.live_member_number as usize);
-            if is_current_playing {
-                play_action = true;
-            }
-        }
-        if reset_action {
-            self.init_live_lineup(song.music_id, song.live_member_number as usize);
-            if is_current_playing {
-                play_action = true;
-            }
-        }
-        if play_action {
-            self.start_live_playback(song.music_id, song.title.clone());
-        }
-        if export_action {
-            let lineup = self.live_lineup_effective();
-            self.gameaudio.export_live_song_wav(
-                song.music_id,
-                song.title.clone(),
-                self.music.live_sfx,
-                lineup,
-                self.music.live_mute_oke,
-                self.music.live_mute_vocals,
-            );
-        }
-    }
-
-    /// Scrollable synchronized karaoke lyrics list for the current live performance.
-    ///
-    /// Highlights the line active at the mixer's playback position, auto-scrolls
-    /// when that line changes (and on song changes), and explains why lyrics are
-    /// unavailable instead of showing an empty panel.
-    fn music_live_lyrics_panel(&mut self, ui: &mut egui::Ui) {
-        let p = pal(ui);
-        let gameaudio = &self.gameaudio;
-        let music = &mut self.music;
-
-        egui::Frame::new()
-            .fill(p.surface.gamma_multiply(0.8))
-            .corner_radius(CornerRadius::same(8))
-            .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.5)))
-            .inner_margin(Margin::symmetric(14, 10))
-            .show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(t!("🎤 Synchronized Karaoke Lyrics"))
-                                .size(11.0)
-                                .color(p.accent),
-                        );
-                        if let Some(score) = &gameaudio.current_live_score {
-                            let pos_ms = (gameaudio.position_secs() * 1000.0) as u32;
-                            if let Some(trig) = score.part_at(pos_ms) {
-                                let active_indices: Vec<_> = trig
-                                    .members
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, m)| m.track > 0)
-                                    .map(|(idx, _)| idx)
-                                    .collect();
-                                if !active_indices.is_empty() {
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(tf!(
-                                                "Active voices: {}",
-                                                active_indices.len()
-                                            ))
-                                            .size(11.0)
-                                            .color(p.weak),
-                                        );
-                                    });
-                                }
-                            }
-                        }
-                    });
-
-                    ui.add_space(4.0);
-
-                    let Some(score) = gameaudio.current_live_score.as_ref() else {
-                        ui.label(
-                            RichText::new(t!(
-                                "Play a Live performance to see synchronized lyrics."
-                            ))
-                            .size(13.0)
-                            .color(p.weak),
-                        );
-                        return;
-                    };
-
-                    if Some(score.music_id) != music.live_selected_id {
-                        ui.label(
-                            RichText::new(t!(
-                                "Play this Live performance to see synchronized lyrics."
-                            ))
-                            .size(13.0)
-                            .color(p.weak),
-                        );
-                        return;
-                    }
-
-                    match &score.lyrics_status {
-                        LyricsLoadState::Failed(reason) => {
-                            ui.label(
-                                RichText::new(tf!(
-                                    "⚠ {}: {}",
-                                    t!("Could not read lyrics data"),
-                                    reason
-                                ))
-                                .size(13.0)
-                                .color(p.weak),
-                            );
-                        }
-                        LyricsLoadState::NoScoreAsset => {
-                            ui.label(
-                                RichText::new(t!(
-                                    "This song has no lyrics data in the game files."
-                                ))
-                                .size(13.0)
-                                .color(p.weak),
-                            );
-                        }
-                        LyricsLoadState::NotDownloaded => {
-                            ui.label(
-                                RichText::new(t!("Lyrics data is not downloaded in game yet."))
-                                    .size(13.0)
-                                    .color(p.weak),
-                            );
-                        }
-                        LyricsLoadState::NotLoaded | LyricsLoadState::Loaded { lyric_lines: 0 } => {
-                            ui.label(
-                                RichText::new(t!("This song has no lyrics (instrumental)."))
-                                    .size(13.0)
-                                    .color(p.weak),
-                            );
-                        }
-                        LyricsLoadState::Loaded { .. } => {
-                            let pos_ms = (gameaudio.position_secs() * 1000.0).max(0.0) as u32;
-                            let active_idx = score.lyrics_index_at(pos_ms);
-
-                            if let Some(idx) = active_idx {
-                                ui.label(
-                                    RichText::new(tf!("Line {}/{}", idx + 1, score.lyrics.len()))
-                                        .size(11.0)
-                                        .color(p.weak),
-                                );
-                                ui.add_space(4.0);
-                            }
-
-                            // Auto-scroll only when the anchor changes, so manual
-                            // scrolling is never fought: a new score jumps to the
-                            // top, a changed active line centers itself.
-                            let anchor_now = (score.music_id, active_idx);
-                            let scroll_now = music.live_lyrics_anchor != Some(anchor_now);
-                            let scroll_line = match music.live_lyrics_anchor {
-                                None => active_idx,
-                                Some((mid, _)) if mid != score.music_id => None,
-                                Some(_) => active_idx,
-                            };
-                            music.live_lyrics_anchor = Some(anchor_now);
-
-                            egui::ScrollArea::vertical()
-                                .id_salt("live_lyrics_list")
-                                .max_height(210.0)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    for (idx, trig) in score.lyrics.iter().enumerate() {
-                                        let is_active = Some(idx) == active_idx;
-                                        let near_active =
-                                            active_idx.is_some_and(|a| idx.abs_diff(a) <= 2);
-                                        let text = if is_active {
-                                            RichText::new(&trig.text)
-                                                .size(15.0)
-                                                .color(p.accent)
-                                                .strong()
-                                        } else if near_active {
-                                            RichText::new(&trig.text).size(12.5).color(p.text)
-                                        } else {
-                                            RichText::new(&trig.text).size(12.5).color(p.weak)
-                                        };
-                                        let resp = ui.label(text);
-                                        if scroll_now {
-                                            if scroll_line == Some(idx) {
-                                                resp.scroll_to_me(Some(Align::Center));
-                                            } else if scroll_line.is_none() && idx == 0 {
-                                                resp.scroll_to_me(Some(Align::Min));
-                                            }
-                                        }
-                                    }
-                                });
-                        }
-                    }
-                });
-            });
-    }
-
-    /// Selects a live performance track and initializes its performer lineup.
-    pub(crate) fn select_live_song(&mut self, music_id: i32, member_count: usize) {
-        if self.music.live_selected_id != Some(music_id) {
-            self.music.live_selected_id = Some(music_id);
-            self.init_live_lineup(music_id, member_count);
-        }
-    }
-
-    /// Initializes performer stage slots from real lineup candidates
-    /// (permission table + manifest voice assets). Slots stay without vocal
-    /// data when the catalog has none for this song; no ids are fabricated.
-    pub(crate) fn init_live_lineup(&mut self, music_id: i32, member_count: usize) {
-        let ids: Vec<i32> = self
-            .gameaudio
-            .active_catalog()
-            .live_chara_candidates(music_id)
-            .into_iter()
-            .map(|c| c.chara_id)
-            .collect();
-        let mut lineup = Vec::with_capacity(member_count);
-
-        for i in 0..member_count {
-            let (cid, name) = if ids.is_empty() {
-                (0, t!("No vocal data").to_string())
-            } else {
-                let cid = ids[i % ids.len()];
-                let name = self
-                    .gameaudio
-                    .master
-                    .chara_name(cid)
-                    .map(String::from)
-                    .unwrap_or_else(|| tf!("Chara #{cid}"));
-                (cid, name)
-            };
-
-            lineup.push(crate::gameaudio::PerformerSlotConfig {
-                chara_id: cid,
-                name,
-                mode: SingingMode::Mute,
-                solo: false,
-                volume: 1.0,
-                main_vocal_enabled: true,
-            });
-        }
-
-        self.music.live_lineup = lineup;
-    }
-
-    /// Randomly assigns permitted characters to live stage slots.
-    pub(crate) fn randomize_live_lineup(&mut self, music_id: i32, member_count: usize) {
-        let ids: Vec<i32> = self
-            .gameaudio
-            .active_catalog()
-            .live_chara_candidates(music_id)
-            .into_iter()
-            .map(|c| c.chara_id)
-            .collect();
-        if ids.is_empty() {
-            return;
-        }
-
-        let mut candidates = ids;
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as usize)
-            .unwrap_or(42);
-
-        let mut chosen = Vec::new();
-        for step in 0..member_count {
-            let idx = (seed + step * 31) % candidates.len();
-            let cid = candidates[idx];
-            if candidates.len() > 1 {
-                candidates.remove(idx);
-            }
-            chosen.push(cid);
-        }
-
-        for (i, &cid) in chosen.iter().enumerate() {
-            if i < self.music.live_lineup.len() {
-                let name = self
-                    .gameaudio
-                    .master
-                    .chara_name(cid)
-                    .map(String::from)
-                    .unwrap_or_else(|| tf!("Chara #{cid}"));
-                self.music.live_lineup[i].chara_id = cid;
-                self.music.live_lineup[i].name = name;
-            }
-        }
-    }
-
-    /// Resolves live stage lineup with effective performer volumes
-    /// scaled by the overall vocal volume gain.
-    pub(crate) fn live_lineup_effective(&self) -> Vec<PerformerSlotConfig> {
-        let gain = if self.music.live_vocal_volume.is_finite() {
-            self.music.live_vocal_volume.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        let mut lineup = self.music.live_lineup.clone();
-        for slot in &mut lineup {
-            let slot_vol = if slot.volume.is_finite() {
-                slot.volume
-            } else {
-                1.0
-            };
-            slot.volume = (slot_vol * gain).clamp(0.0, 1.0);
-        }
-        lineup
-    }
-
-    /// Synchronizes live mixer controls (modes, solo, volumes, mutes) in real-time.
-    ///
-    /// Controls are keyed by slot index so two slots holding the same Uma
-    /// stay independently controllable.
-    pub(crate) fn sync_live_mixer_controls(&self) {
-        let gain = if self.music.live_vocal_volume.is_finite() {
-            self.music.live_vocal_volume.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        let controls: Vec<_> = self
-            .music
-            .live_lineup
-            .iter()
-            .enumerate()
-            .map(|(slot, s)| {
-                let slot_vol = if s.volume.is_finite() { s.volume } else { 1.0 };
-                PerformerControlUpdate {
-                    slot,
-                    mode: s.mode,
-                    solo: s.solo,
-                    volume: (slot_vol * gain).clamp(0.0, 1.0),
-                    main_vocal_enabled: s.main_vocal_enabled,
-                }
-            })
-            .collect();
-
-        self.gameaudio.update_live_mixer(
-            self.music.live_mute_oke,
-            self.music.live_mute_vocals,
-            controls,
-        );
-    }
-
-    /// Starts multi-track playback of selected live song.
-    pub(crate) fn start_live_playback(&mut self, music_id: i32, title: String) {
-        let lineup = self.live_lineup_effective();
-        self.gameaudio.play_live_song(
-            music_id,
-            title,
-            self.music.live_sfx,
-            lineup,
-            self.music.live_mute_oke,
-            self.music.live_mute_vocals,
-            true,
-        );
-    }
-
-    /// Mini-player fixed at the bottom of the Music tab.
-    fn music_mini_player(&mut self, ui: &mut egui::Ui) {
-        let p = pal(ui);
-        let state = self.gameaudio.playback_state();
-        let pos = self.gameaudio.position_secs();
-        let dur = self.gameaudio.duration_secs();
-        let title = self
-            .gameaudio
-            .current_title()
-            .unwrap_or_else(|| t!("Track").to_string());
-        let mut vol = self.gameaudio.volume();
-        let mut is_lp = self.gameaudio.is_loop();
-
-        egui::Frame::new()
-            .fill(p.surface)
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::symmetric(14, 8))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.set_min_height(38.0);
-
-                    // Track title & Status
-                    let status_icon = match state {
-                        PlaybackState::Playing => "▶",
-                        PlaybackState::Paused => "⏸",
-                        PlaybackState::Stopped => "⏹",
-                    };
-                    ui.label(RichText::new(status_icon).size(16.0).color(p.accent));
-                    ui.add_space(4.0);
-
-                    let title_text = RichText::new(&title).size(13.5).color(p.text);
-                    ui.label(title_text).on_hover_text(&title);
-
-                    ui.add_space(12.0);
-
-                    // Playback Controls
-                    let play_pause_icon = if state == PlaybackState::Playing {
-                        "⏸"
-                    } else {
-                        "▶"
-                    };
-                    if ui
-                        .button(RichText::new(play_pause_icon).size(15.0))
-                        .on_hover_text(if state == PlaybackState::Playing {
-                            t!("Pause")
-                        } else {
-                            t!("Play")
-                        })
-                        .clicked()
-                    {
-                        if state == PlaybackState::Playing {
-                            self.gameaudio.pause();
-                        } else {
-                            self.gameaudio.play();
-                        }
-                    }
-
-                    if ui
-                        .button(RichText::new("⏹").size(15.0))
-                        .on_hover_text(t!("Stop"))
-                        .clicked()
-                    {
-                        self.gameaudio.stop();
-                    }
-
-                    ui.add_space(8.0);
-
-                    // Progress bar & Time
-                    let time_str = format!(
-                        "{:02}:{:02} / {:02}:{:02}",
-                        (pos / 60.0) as u32,
-                        (pos % 60.0) as u32,
-                        (dur / 60.0) as u32,
-                        (dur % 60.0) as u32
-                    );
-                    ui.label(RichText::new(time_str).size(12.0).color(p.weak));
-
-                    let mut seek_pos = pos;
-                    let slider = egui::Slider::new(&mut seek_pos, 0.0..=dur.max(0.1))
-                        .show_value(false)
-                        .trailing_fill(true);
-                    let resp = ui.add_sized(Vec2::new(160.0, 20.0), slider);
-                    if resp.dragged() || resp.clicked() {
-                        self.gameaudio.seek(seek_pos);
-                    }
-
-                    ui.add_space(8.0);
-
-                    // Loop toggle
-                    if ui
-                        .checkbox(&mut is_lp, t!("Loop"))
-                        .on_hover_text(t!("Seamless track repeat"))
-                        .changed()
-                    {
-                        self.gameaudio.set_loop(is_lp);
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // Dismiss button
-                        if ui
-                            .button(RichText::new("✕").size(13.0).color(p.weak))
-                            .on_hover_text(t!("Close player"))
-                            .clicked()
-                        {
-                            self.gameaudio.stop();
-                        }
-
-                        // Volume slider
-                        ui.add_space(4.0);
-                        let vol_slider = egui::Slider::new(&mut vol, 0.0..=3.0)
-                            .show_value(false)
-                            .trailing_fill(true);
-                        let vol_resp = ui.add_sized(Vec2::new(70.0, 18.0), vol_slider);
-                        if vol_resp.dragged() || vol_resp.clicked() {
-                            self.request_set_volume(vol);
-                        }
-
-                        let vol_pct = (vol * 100.0).round() as u32;
-                        ui.label(
-                            RichText::new(format!("🔊 {vol_pct}%"))
-                                .size(12.0)
-                                .color(p.weak),
-                        );
-                    });
-                });
-            });
+    /// An empty queue is the only state where the tray's "Next track" must do nothing at all.
+    #[test]
+    fn skipping_without_a_queue_changes_nothing() {
+        let mut state = MusicTabState::default();
+        let mut gameaudio = GameAudioState::new();
+
+        assert!(state.juke_queue.is_empty());
+        assert!(state.skip_next(&mut gameaudio).is_none());
+        assert_eq!(state.juke_queue_pos, 0);
+        assert_eq!(state.juke_selected_id, None);
+        assert!(!state.juke_scroll_to_playing);
     }
 }

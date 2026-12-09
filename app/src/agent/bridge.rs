@@ -11,8 +11,16 @@
 //!   and so the next question's server (one per `opencode run`) carries on from it.
 //!
 //! Every value read back is checked: a plan must parse as a `Plan`, builds must have five stats.
+//!
+//! **Authentication.** When UmaYu starts the server it hands it this session's 256-bit token
+//! (`UMAYU_BRIDGE_TOKEN`, in the MCP `environment` map, never on the command line), and every file
+//! written in either direction is a v2 envelope — version, nonce, HMAC-SHA256 over
+//! `v2|filename|nonce|payload`, payload — so a file dropped into the folder by something else is
+//! ignored rather than acted on. A standalone `umayu --mcp` server that no window started has no
+//! token and keeps the plain files an external client (Claude Code, Claude Desktop) expects.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -23,17 +31,137 @@ use crate::sim::run::{SimOptions, UmaBuild};
 
 pub(crate) const ENV: &str = "UMALORD_AGENT_DIR";
 const ANSWER_WAIT: Duration = Duration::from_secs(50);
+/// The envelope version written and read when a session token is active.
+const ENVELOPE_VERSION: u64 = 2;
+/// The MAC's leading field: the envelope version, so an old MAC can never verify a new envelope.
+const MAC_PREFIX: &str = "v2";
+/// A 256-bit token written as hex.
+const TOKEN_HEX_LEN: usize = 64;
 
-/// The window's folder for the bridge.
-pub(crate) fn dir() -> Option<PathBuf> {
-    crate::settings::migrate_appdata();
-    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("UmaYu").join("agent"))
+/// This process is a standalone MCP server (no window, so no session token): set once, before
+/// anything touches the folder.
+static STANDALONE: AtomicBool = AtomicBool::new(false);
+
+/// Records that this process serves an external MCP client rather than UmaYu's window, so the
+/// bridge keeps its legacy plain files instead of demanding signatures.
+pub(crate) fn init_session() {
+    if std::env::var_os(crate::ai_security::BRIDGE_TOKEN_ENV).is_none() {
+        STANDALONE.store(true, Ordering::Relaxed);
+    }
 }
 
-fn stamp() -> u64 {
-    std::time::SystemTime::now()
+/// The bridge's HMAC key for this process: the window's own session token, or the one it passed in
+/// the environment when it started this server. None in a standalone server or a test.
+fn token() -> Option<&'static str> {
+    static TOKEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    TOKEN
+        .get_or_init(|| {
+            if let Ok(t) = std::env::var(crate::ai_security::BRIDGE_TOKEN_ENV)
+                && t.len() == TOKEN_HEX_LEN
+                && t.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                return Some(t);
+            }
+            if STANDALONE.load(Ordering::Relaxed) || cfg!(test) {
+                return None;
+            }
+            Some(crate::ai_security::session_token().to_string())
+        })
+        .as_deref()
+}
+
+/// `v2|filename|nonce|payload` under the session key.
+fn mac_for(token: &str, name: &str, nonce: &str, payload: &str) -> String {
+    let message = format!("{MAC_PREFIX}|{name}|{nonce}|{payload}");
+    crate::ai_security::hmac_sha256_hex(&crate::ai_security::token_key(token), message.as_bytes())
+}
+
+/// `payload` as the text of `name`: a signed envelope when a token is active, the bare JSON the
+/// bridge has always written otherwise.
+fn seal_with(token: Option<&str>, name: &str, payload: &Value) -> String {
+    let Some(token) = token else {
+        return payload.to_string();
+    };
+    let nonce = crate::ai_security::random_hex(16);
+    let body = payload.to_string();
+    let mac = mac_for(token, name, &nonce, &body);
+    json!({"v": ENVELOPE_VERSION, "nonce": nonce, "mac": mac, "payload": payload}).to_string()
+}
+
+/// The payload `name`'s text carries, or None when this session requires a signature and the file
+/// has none, carries another key's MAC, or was edited after signing.
+fn open_with(token: Option<&str>, name: &str, text: &str) -> Option<Value> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let Some(token) = token else {
+        return Some(value);
+    };
+    if value["v"].as_u64() != Some(ENVELOPE_VERSION) {
+        return None;
+    }
+    let nonce = value["nonce"].as_str()?;
+    let mac = value["mac"].as_str()?;
+    let payload = value.get("payload")?.clone();
+    let want = mac_for(token, name, nonce, &payload.to_string());
+    crate::ai_security::ct_eq(want.as_bytes(), mac.as_bytes()).then_some(payload)
+}
+
+/// Reads one bridge file, refusing a reparse point (a junction would lead somewhere else) and a
+/// file that fails this session's signature check.
+fn read_signed(dir: &Path, name: &str) -> Option<Value> {
+    let path = dir.join(name);
+    if crate::win32::is_reparse_point(&path) {
+        return None;
+    }
+    open_with(token(), name, &std::fs::read_to_string(path).ok()?)
+}
+
+/// Writes one bridge file, never through a reparse point.
+fn write_signed(dir: &Path, name: &str, payload: &Value) -> bool {
+    let path = dir.join(name);
+    if crate::win32::is_reparse_point(&path) {
+        return false;
+    }
+    std::fs::write(path, seal_with(token(), name, payload)).is_ok()
+}
+
+/// The window's folder for the bridge. A junction or symlink where the folder should be is refused
+/// outright: the whole point of the folder is that only this app and its server write to it.
+pub(crate) fn dir() -> Option<PathBuf> {
+    crate::settings::migrate_appdata();
+    let dir = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("UmaYu").join("agent"))?;
+    if crate::win32::is_reparse_point(&dir) {
+        return None;
+    }
+    restrict_once(&dir);
+    Some(dir)
+}
+
+/// Applies the owner-only ACL to a bridge folder, once per process.
+fn restrict_once(dir: &Path) {
+    use std::sync::{Mutex, OnceLock};
+    static DONE: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+    let done = DONE.get_or_init(|| Mutex::new(Vec::new()));
+    let mut seen = done.lock().unwrap_or_else(|p| p.into_inner());
+    if seen.iter().any(|p| p == dir) {
+        return;
+    }
+    if crate::win32::restrict_dir_to_current_user(dir).is_ok() {
+        seen.push(dir.to_path_buf());
+    }
+}
+
+/// An id that cannot be guessed: the second it was made in (so the folder still sorts by age) and
+/// 32 random bits from the OS CSPRNG.
+fn unique_id() -> u64 {
+    let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
+        .map_or(0, |d| d.as_secs());
+    let mut bytes = [0u8; 4];
+    let low = match crate::win32::random_bytes(&mut bytes) {
+        Ok(()) => u32::from_le_bytes(bytes),
+        Err(_) => secs as u32,
+    };
+    ((secs & 0xFFFF_FFFF) << 32) | u64::from(low)
 }
 
 fn build_json(u: &UmaBuild) -> Value {
@@ -117,8 +245,7 @@ pub(crate) struct Draft {
 }
 
 pub(crate) fn read_draft(dir: &Path) -> Option<Draft> {
-    let v: Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.join("draft.json")).ok()?).ok()?;
+    let v: Value = read_signed(dir, "draft.json")?;
     let plan = serde_json::from_value(v["plan"].clone()).ok()?;
     // Only a plan file inside plans/ counts.
     let open_file = v["open_file"].as_str().map(PathBuf::from).filter(|p| {
@@ -172,10 +299,10 @@ pub(crate) fn pending_approvals(dir: &Path) -> Vec<Pending> {
                 .strip_suffix(".json")?
                 .parse()
                 .ok()?;
-            if dir.join(format!("approval-{id}.answer")).exists() {
+            if read_answer(dir, id).is_some() {
                 return None;
             }
-            let v: Value = serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok()?;
+            let v = read_signed(dir, &name)?;
             Some(Pending {
                 id,
                 tool: v["tool"].as_str()?.to_string(),
@@ -187,36 +314,38 @@ pub(crate) fn pending_approvals(dir: &Path) -> Vec<Pending> {
     out
 }
 
+/// Writes the window's answer to `approval-<id>.answer`.
 pub(crate) fn answer(dir: &Path, id: u64, yes: bool) {
-    let _ = std::fs::write(
-        dir.join(format!("approval-{id}.answer")),
-        if yes { "yes" } else { "no" },
-    );
+    let name = format!("approval-{id}.answer");
+    write_signed(dir, &name, &json!(if yes { "yes" } else { "no" }));
+}
+
+/// The window's answer, when one is there and this session accepts it.
+fn read_answer(dir: &Path, id: u64) -> Option<bool> {
+    let name = format!("approval-{id}.answer");
+    read_signed(dir, &name).map(|v| v.as_str() == Some("yes"))
 }
 
 /// Server side: ask the window and wait for the answer. Err when nobody answered in time.
 pub(crate) fn ask_window(dir: &Path, tool: &str, question: &str) -> Result<bool, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let id = stamp();
-    let req = dir.join(format!("approval-{id}.json"));
-    let ans = dir.join(format!("approval-{id}.answer"));
-    std::fs::write(
-        &req,
-        json!({"tool": tool, "question": question}).to_string(),
-    )
-    .map_err(|e| e.to_string())?;
+    let id = unique_id();
+    let req = format!("approval-{id}.json");
+    if !write_signed(dir, &req, &json!({"tool": tool, "question": question})) {
+        return Err("The bridge folder refused the approval card.".to_string());
+    }
     let start = Instant::now();
     let result = loop {
-        if let Ok(a) = std::fs::read_to_string(&ans) {
-            break Ok(a.trim() == "yes");
+        if let Some(yes) = read_answer(dir, id) {
+            break Ok(yes);
         }
         if start.elapsed() > ANSWER_WAIT {
             break Err("The user didn't answer the approval card in time. Ask them in chat whether to go ahead, then call the tool again.".to_string());
         }
         std::thread::sleep(Duration::from_millis(200));
     };
-    let _ = std::fs::remove_file(&req);
-    let _ = std::fs::remove_file(&ans);
+    let _ = std::fs::remove_file(dir.join(&req));
+    let _ = std::fs::remove_file(dir.join(format!("approval-{id}.answer")));
     result
 }
 
@@ -261,19 +390,20 @@ pub(crate) fn take_ui_requests(dir: &Path) -> Vec<OpenAt> {
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            p.file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with("ui-"))
+            p.file_name().is_some_and(|n| {
+                let name = n.to_string_lossy();
+                name.starts_with("ui-") && name.ends_with(".json")
+            })
         })
         .collect();
     files.sort();
     files
         .into_iter()
         .filter_map(|p| {
-            let v = std::fs::read_to_string(&p)
-                .ok()
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+            let name = p.file_name()?.to_string_lossy().to_string();
+            let at = read_signed(dir, &name).and_then(|v| open_from(&v));
             let _ = std::fs::remove_file(&p);
-            open_from(&v?)
+            at
         })
         .collect()
 }
@@ -302,7 +432,7 @@ impl App {
             "compared": self.sim.compare.is_some(),
         });
         let _ = std::fs::create_dir_all(dir);
-        let _ = std::fs::write(dir.join("draft.json"), v.to_string());
+        write_signed(dir, "draft.json", &v);
     }
 
     /// Server side: carry on from the last question's draft.
@@ -323,10 +453,7 @@ impl App {
             return;
         };
         let _ = std::fs::create_dir_all(dir);
-        let _ = std::fs::write(
-            dir.join(format!("ui-{}.json", stamp())),
-            open_key(at).to_string(),
-        );
+        write_signed(dir, &format!("ui-{}.json", unique_id()), &open_key(at));
     }
 
     /// Window side: open the assistant's draft plan in the Planner (undoable from the chat).
@@ -438,5 +565,51 @@ mod tests {
         );
         assert!(take_ui_requests(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A signed envelope verifies only for its own file name, its own payload and this session's
+    /// key; without a token the bridge writes the bare JSON it always has.
+    #[test]
+    fn envelopes_are_signed_and_bound_to_their_file() {
+        let key = "a".repeat(TOKEN_HEX_LEN);
+        let token = Some(key.as_str());
+        let payload = json!({"tool": "save_plan", "question": "Save plan 'X'?"});
+        let text = seal_with(token, "approval-1.json", &payload);
+        assert_ne!(text, payload.to_string(), "the payload is wrapped");
+        assert_eq!(
+            open_with(token, "approval-1.json", &text),
+            Some(payload.clone())
+        );
+        assert_eq!(
+            open_with(token, "approval-2.json", &text),
+            None,
+            "the file name is part of the MAC"
+        );
+        let other = "b".repeat(TOKEN_HEX_LEN);
+        assert_eq!(
+            open_with(Some(other.as_str()), "approval-1.json", &text),
+            None,
+            "another session's key must not verify"
+        );
+        let tampered = text.replace("save_plan", "update_owned");
+        assert_eq!(
+            open_with(token, "approval-1.json", &tampered),
+            None,
+            "an edited payload must not verify"
+        );
+        assert_eq!(
+            open_with(token, "approval-1.json", &payload.to_string()),
+            None,
+            "an unsigned file is refused while a token is active"
+        );
+        assert_eq!(
+            seal_with(None, "draft.json", &payload),
+            payload.to_string(),
+            "a standalone server keeps the legacy format"
+        );
+        assert_eq!(
+            open_with(None, "draft.json", &payload.to_string()),
+            Some(payload)
+        );
     }
 }

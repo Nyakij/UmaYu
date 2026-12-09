@@ -11,10 +11,13 @@ use eframe::egui::{
 
 use crate::App;
 use crate::knowledge::{Distance, Style};
+use crate::race3d::{self, CourseLayout, Race3dSetup};
 use crate::sim::builder::build_skill_data;
 use crate::sim::course::Course;
 use crate::sim::data::SimData;
+use crate::sim::field::{FieldRaceResult, FieldUma, run_field};
 use crate::sim::hpcalc;
+use crate::sim::npc;
 use crate::sim::params::{
     APTITUDES, HorseDesc, NIGE, OIKOMI, OONIGE, SASI, SENKOU, base_stats, parse_aptitude,
     strategy_name,
@@ -24,11 +27,11 @@ use crate::sim::run::{
     run_chart, run_comparison, run_hpcalc,
 };
 use crate::sim::solver::Perspective;
-use crate::theme::pal;
 use crate::theme::size;
+use crate::theme::{self, pal};
 use crate::ui_util::UiExt;
 use crate::ui_util::{
-    card, card_titled, page_header, search_combo, semibold, stat_row, tier_color,
+    card, card_titled, page_header, search_combo, segmented, semibold, stat_row, tier_color,
 };
 
 pub const GROUNDS: [&str; 4] = ["Firm", "Good", "Soft", "Heavy"];
@@ -107,6 +110,23 @@ pub(crate) struct Job {
     label: String,
 }
 
+/// The 3D field race running next to the dashboard job: one `run_field` pass whose result the
+/// Race 3D session replays in Unity.
+pub(crate) struct FieldJob {
+    pub progress: Arc<Progress>,
+    rx: mpsc::Receiver<FieldRaceResult>,
+}
+
+/// The ▶ Run popup's choices, kept while it is open (`gamelive_race_enabled`).
+pub(crate) struct RunChoice {
+    /// Whole field size, 2..=18; 2 is Uma 1 vs Uma 2 with no generated rivals.
+    pub uma_count: usize,
+    /// `entry` or `paddock`; the wire spelling, so `segmented` can hold it by value.
+    pub staging: &'static str,
+    /// `camera` or `off`: the opening course flyover (`gamelive_race_intro`).
+    pub intro: &'static str,
+}
+
 pub(crate) struct SimState {
     pub mode: Mode,
     pub course: u32,
@@ -143,6 +163,11 @@ pub(crate) struct SimState {
     /// Where the results were drawn last frame, and a pending "Save chart as PNG".
     pub results_rect: Option<Rect>,
     pub save_png: bool,
+    /// The 2D/3D choice popup, and the 3D field job that feeds the Race 3D session.
+    pub run_choice: Option<RunChoice>,
+    pub field_job: Option<FieldJob>,
+    /// Why the 3D choice is unavailable, recomputed when the popup opens.
+    pub race_blocked: Option<String>,
 }
 
 #[derive(Clone)]
@@ -163,6 +188,17 @@ struct SimSnapshot {
     season: i32,
     time: i32,
     force_full: bool,
+}
+
+/// One run's frozen inputs: everything a worker thread needs, taken before the spawn so the UI
+/// keeps responding and both the 2D dashboard and the 3D field race read the same seed.
+struct RunPrep {
+    data: Arc<SimData>,
+    course: Arc<Course>,
+    snapshot: SimSnapshot,
+    uma1: UmaBuild,
+    uma2: UmaBuild,
+    opts: SimOptions,
 }
 
 pub fn default_uma() -> UmaBuild {
@@ -224,6 +260,9 @@ impl Default for SimState {
             },
             results_rect: None,
             save_png: false,
+            run_choice: None,
+            field_job: None,
+            race_blocked: None,
         }
     }
 }
@@ -279,12 +318,40 @@ pub fn conditions_text(ground: i32, weather: i32, season: i32, time: i32) -> Str
     )
 }
 
+/// The one-line stage title of the inline Race 3D status strip.
+fn race3d_stage_title(phase: &race3d::Race3dPhase) -> &'static str {
+    match phase {
+        race3d::Race3dPhase::Launching => t!("Launching UmaYuLive…"),
+        race3d::Race3dPhase::Loading | race3d::Race3dPhase::Ready => {
+            t!("Loading course & models…")
+        }
+        _ => t!("Waiting for the UmaYuLive window…"),
+    }
+}
+
 fn new_seed() -> f64 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos() ^ (d.as_secs() as u32))
         .unwrap_or(1);
     f64::from(nanos % 0x7fff_ffff)
+}
+
+/// The `race.grade` code for a grade label, as `race_bgm.grade` uses it (G1 = 100 … Debut = 900).
+/// An unknown label is `0`, which asks Unity for its region default theme.
+fn grade_code(label: &str) -> i32 {
+    match label {
+        "G1" => 100,
+        "G2" => 200,
+        "G3" => 300,
+        "OP/L (Open/Listed)" => 400,
+        "Pre-OP" => 700,
+        "Maiden (New Horse/Unraced)" => 800,
+        "Debut" => 900,
+        "URA Finals" => 999,
+        "Aoharu Cup" => 1000,
+        _ => 0,
+    }
 }
 
 impl App {
@@ -346,6 +413,7 @@ impl App {
     pub(crate) fn sim_tab(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.sim_poll(&ctx);
+        self.run_choice_modal(&ctx);
         egui::Panel::left("sim_race")
             .resizable(false)
             .exact_size(300.0)
@@ -369,6 +437,30 @@ impl App {
 
     /// Collect a finished run, and keep repainting while one is going.
     pub(crate) fn sim_poll(&mut self, ctx: &egui::Context) {
+        if let Some(job) = &self.sim.field_job {
+            match job.rx.try_recv() {
+                Ok(result) => {
+                    self.sim.field_job = None;
+                    for warning in &result.warnings {
+                        self.toast(
+                            tf!("Left out: {}", warning),
+                            crate::ui_util::ToastKind::Warn,
+                        );
+                    }
+                    self.race3d.attach_result(result);
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100))
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.sim.field_job = None;
+                    self.toast(
+                        t!("The 3D race stopped unexpectedly."),
+                        crate::ui_util::ToastKind::Error,
+                    );
+                }
+            }
+        }
         if let Some(job) = &self.sim.extra {
             match job.rx.try_recv() {
                 Ok(items) => {
@@ -385,7 +477,9 @@ impl App {
                 Err(mpsc::TryRecvError::Disconnected) => self.sim.extra = None,
             }
         }
-        let Some(job) = &self.sim.job else { return };
+        let Some(job) = &self.sim.job else {
+            return;
+        };
         match job.rx.try_recv() {
             Ok(result) => {
                 match result {
@@ -796,14 +890,15 @@ impl App {
         }
     }
 
-    /// Start the selected mode in a background thread.
-    pub(crate) fn sim_start(&mut self, ctx: &egui::Context) {
+    /// Freeze one run's inputs: the data, the course, the seed and a normalised copy of both
+    /// builds. `None` when the simulator data or the course is missing (a toast explains it).
+    fn run_prepare(&mut self) -> Option<RunPrep> {
         let Some(data) = self.sim_data.clone() else {
-            return;
+            return None;
         };
         let Some(course) = data.courses.get(&self.sim.course).cloned() else {
             self.toast(t!("Pick a course first."), crate::ui_util::ToastKind::Warn);
-            return;
+            return None;
         };
         if self.sim.auto_seed {
             self.sim.opts.seed = new_seed();
@@ -811,8 +906,7 @@ impl App {
         for u in &mut self.sim.umas {
             u.normalise(&data);
         }
-        let course = Arc::new(course);
-        let s = SimSnapshot {
+        let snapshot = SimSnapshot {
             mode: self.sim.mode,
             ground: self.sim.ground,
             weather: self.sim.weather,
@@ -820,20 +914,58 @@ impl App {
             time: self.sim.time,
             force_full: self.sim.force_full,
         };
-        let progress = Arc::new(Progress::default());
-        let (tx, rx) = mpsc::channel();
-        let (opts, u1, u2) = (
-            self.sim.opts.clone(),
-            self.sim.umas[0].clone(),
-            self.sim.umas[1].clone(),
-        );
+        let uma1 = self.sim.umas[0].clone();
+        let uma2 = self.sim.umas[1].clone();
+        let opts = self.sim.opts.clone();
         self.sim.ran = Some(RunInfo {
             course: self.sim.course,
-            conditions: conditions_text(s.ground, s.weather, s.season, s.time),
-            umas: [u1.clone(), u2.clone()],
+            conditions: conditions_text(
+                snapshot.ground,
+                snapshot.weather,
+                snapshot.season,
+                snapshot.time,
+            ),
+            umas: [uma1.clone(), uma2.clone()],
             opts: opts.clone(),
-            race: (s.ground, s.weather, s.season, s.time),
+            race: (
+                snapshot.ground,
+                snapshot.weather,
+                snapshot.season,
+                snapshot.time,
+            ),
         });
+        Some(RunPrep {
+            data,
+            course: Arc::new(course),
+            snapshot,
+            uma1,
+            uma2,
+            opts,
+        })
+    }
+
+    /// Start the selected mode in a background thread.
+    pub(crate) fn sim_start(&mut self, ctx: &egui::Context) {
+        let Some(prep) = self.run_prepare() else {
+            return;
+        };
+        self.start_job(ctx, prep, None);
+    }
+
+    /// Spawns the dashboard job for an already frozen run. `field_size` overrides the field the
+    /// engine assumes for `order_rate` conditions; only a 3D run sets it, so the dashboard it
+    /// fills describes the same field the 3D view replays.
+    fn start_job(&mut self, ctx: &egui::Context, prep: RunPrep, field_size: Option<usize>) {
+        let RunPrep {
+            data,
+            course,
+            snapshot: s,
+            uma1: u1,
+            uma2: u2,
+            opts,
+        } = prep;
+        let progress = Arc::new(Progress::default());
+        let (tx, rx) = mpsc::channel();
         let repaint = ctx.clone();
         let p2 = progress.clone();
         let label;
@@ -841,7 +973,10 @@ impl App {
             Mode::Compare => {
                 label = tf!("{} runs", opts.samples);
                 progress.total.store(opts.samples, Ordering::Relaxed);
-                let race = race_params(s.ground, s.weather, s.season, s.time, None);
+                let mut race = race_params(s.ground, s.weather, s.season, s.time, None);
+                if let Some(count) = field_size {
+                    race.num_umas = Some(count as i32);
+                }
                 std::thread::spawn(move || {
                     let r = run_comparison(
                         &data,
@@ -903,6 +1038,492 @@ impl App {
             rx,
             label,
         });
+    }
+
+    /// Opens the 2D/3D choice for the next Compare run, restoring the last field size and the
+    /// preferred pre-race level and re-checking the 3D prerequisites.
+    fn open_run_choice(&mut self) {
+        self.sim.race_blocked = self.race3d_blocker().err();
+        self.sim.run_choice = Some(RunChoice {
+            uma_count: race3d::configured_uma_count(),
+            staging: race3d::configured_staging(),
+            intro: race3d::configured_intro_key(),
+        });
+    }
+
+    /// Why the 3D choice cannot run right now, or `Ok(())` when it can.
+    fn race3d_blocker(&self) -> Result<(), String> {
+        if self.sim_data.is_none() {
+            return Err(
+                t!("The simulator data is missing. Run the knowledge update first.").to_string(),
+            );
+        }
+        if self.sim.course == 0 {
+            return Err(t!("Pick a course first.").to_string());
+        }
+        if self.sim.umas.iter().any(|u| u.outfit.is_none()) {
+            return Err(t!("Pick an outfit for Uma 1 and Uma 2 first.").to_string());
+        }
+        let exe = crate::settings::get("gamelive_unity_exe")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        if exe.trim().is_empty() {
+            return Err(
+                t!("Set the UmaYuLive executable in Settings → Game audio to race in 3D.")
+                    .to_string(),
+            );
+        }
+        if !std::path::Path::new(exe.trim()).is_file() {
+            return Err(tf!("UmaYuLive.exe was not found at {}", exe.trim()));
+        }
+        if self.gameaudio.game_path.trim().is_empty() {
+            return Err(
+                t!("Point the game data path at your Umamusume install to race in 3D.").to_string(),
+            );
+        }
+        if self.race3d.is_racing() || self.sim.field_job.is_some() {
+            return Err(
+                t!("A 3D race is already running. Close it before starting another.").to_string(),
+            );
+        }
+        if race3d::configured_race_port() == crate::gamelive::UnityBridge::configured_port() {
+            return Err(tf!(
+                "The Race 3D port matches the Live port ({}). Give Race 3D its own port.",
+                race3d::configured_race_port()
+            ));
+        }
+        Ok(())
+    }
+
+    /// The ▶ Run popup: pick 2D or 3D and, for 3D, the field size and the pre-race level.
+    pub(crate) fn run_choice_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut choice) = self.sim.run_choice.take() else {
+            return;
+        };
+        let mut close = false;
+        let mut picked: Option<bool> = None;
+        let blocked = self.sim.race_blocked.clone();
+        let modal = egui::Modal::new(egui::Id::unique("sim_run_choice")).show(ctx, |ui| {
+            let p = pal(ui);
+            ui.set_width(460.0);
+            ui.horizontal(|ui| {
+                ui.label(semibold(t!("How should this race run?"), size::XL));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(t!("✖ Close")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(t!(
+                    "2D shows the numbers in this window. 3D opens UmaYuLive and replays the very same race on the course."
+                ))
+                .size(size::SM)
+                .color(p.weak),
+            );
+            ui.add_space(theme::space(theme::gap::MD));
+
+            ui.horizontal(|ui| {
+                let two = ui
+                    .add(
+                        egui::Button::new(semibold(t!("2D (in-app)"), size::MD))
+                            .min_size(vec2(200.0, 44.0)),
+                    )
+                    .on_hover_text(t!(
+                        "Simulate in this window, exactly as before, with no extra process"
+                    ));
+                if two.clicked() {
+                    picked = Some(false);
+                }
+                let three = ui
+                    .add_enabled(
+                        blocked.is_none(),
+                        egui::Button::new(semibold(t!("3D (UmaYuLive)"), size::MD))
+                            .min_size(vec2(200.0, 44.0)),
+                    )
+                    .on_hover_text(tf!(
+                        "Open UmaYuLive on the race port and replay this race in 3D, {} umas on the course",
+                        choice.uma_count
+                    ));
+                let three = match &blocked {
+                    Some(reason) => three.on_disabled_hover_text(reason.clone()),
+                    None => three,
+                };
+                if three.clicked() {
+                    picked = Some(true);
+                }
+            });
+
+            ui.add_space(theme::space(theme::gap::MD));
+            ui.horizontal(|ui| {
+                ui.label(semibold(t!("Field size"), size::BODY));
+                ui.add(
+                    egui::Slider::new(&mut choice.uma_count, 2..=18)
+                        .clamping(egui::SliderClamping::Always),
+                );
+            });
+            ui.label(
+                RichText::new(if choice.uma_count == 2 {
+                    t!("Uma 1 vs Uma 2, like the race you set up.").to_string()
+                } else {
+                    tf!(
+                        "Uma 1 and Uma 2, plus {} generated rivals.",
+                        choice.uma_count - 2
+                    )
+                })
+                .size(size::SM)
+                .color(p.weak),
+            );
+
+            ui.add_space(theme::space(theme::gap::SM));
+            ui.horizontal(|ui| {
+                ui.label(semibold(t!("Pre-race"), size::BODY));
+                segmented(
+                    ui,
+                    &mut choice.staging,
+                    &[
+                        (
+                            "entry",
+                            t!("Entry board").to_string(),
+                            t!("List the field on the entry board, then the gate"),
+                        ),
+                        (
+                            "paddock",
+                            t!("Paddock").to_string(),
+                            t!(
+                                "The paddock view when this install has one; it falls back to the entry board and says so"
+                            ),
+                        ),
+                    ],
+                );
+            });
+
+            ui.add_space(theme::space(theme::gap::SM));
+            ui.horizontal(|ui| {
+                ui.label(semibold(t!("Intro"), size::BODY));
+                segmented(
+                    ui,
+                    &mut choice.intro,
+                    &[
+                        (
+                            "camera",
+                            t!("Course camera").to_string(),
+                            t!(
+                                "Fly over the course with the game's own title camera, or a procedural aerial sweep when this install has no clip"
+                            ),
+                        ),
+                        (
+                            "off",
+                            t!("No intro").to_string(),
+                            t!("Skip the flyover and go straight from the entry board to the gate"),
+                        ),
+                    ],
+                );
+            });
+
+            if let Some(reason) = &blocked {
+                ui.add_space(theme::space(theme::gap::SM));
+                ui.label(RichText::new(reason).size(size::SM).color(p.warn));
+            }
+            ui.add_space(theme::space(theme::gap::XS));
+            ui.label(
+                RichText::new(t!(
+                    "3D opens a second UmaYuLive window, so it uses more memory than 2D."
+                ))
+                .size(size::XS)
+                .color(p.weak),
+            );
+        });
+
+        if close || modal.should_close() {
+            self.sim.run_choice = None;
+            return;
+        }
+        match picked {
+            Some(true) => {
+                race3d::set_uma_count(choice.uma_count);
+                race3d::set_staging(choice.staging);
+                race3d::set_intro(choice.intro);
+                self.sim.run_choice = None;
+                self.start_race3d(ctx, choice);
+            }
+            Some(false) => {
+                self.sim.run_choice = None;
+                let ctx = ctx.clone();
+                self.sim_start(&ctx);
+            }
+            None => self.sim.run_choice = Some(choice),
+        }
+    }
+
+    /// The field a 3D race replays: Uma 1, Uma 2, then the generated rivals that fill the field.
+    /// Shared by the Run popup and the end-to-end reference dump, so both build the same field.
+    fn race_field(
+        &self,
+        data: &SimData,
+        course: &Course,
+        uma1: &UmaBuild,
+        uma2: &UmaBuild,
+        count: usize,
+        seed: f64,
+    ) -> Vec<FieldUma> {
+        let mut field: Vec<FieldUma> = [uma1, uma2]
+            .into_iter()
+            .map(|build| FieldUma {
+                build: build.clone(),
+                chara_id: build.outfit.map_or(0, |o| (o / 100) as i32),
+                dress_id: build.outfit.map_or(0, |o| o as i32),
+                head_id: 0,
+                name: build
+                    .outfit
+                    .and_then(|o| self.kb.umas.get(&o))
+                    .map_or_else(String::new, |i| i.name.clone()),
+            })
+            .collect();
+        let players: Vec<u32> = field.iter().filter_map(|u| u.build.outfit).collect();
+        let target = self.sim_meta_stats().map(|(_, stats)| stats);
+        field.extend(npc::generate_npcs(
+            &self.kb, data, course, count, seed, target, &players,
+        ));
+        field
+    }
+
+    /// The `race_load` setup for one 3D race, from the frozen run the popup started.
+    fn race3d_setup_for(
+        &self,
+        course: &Course,
+        snapshot: &SimSnapshot,
+        count: usize,
+        staging: &str,
+        seed: f64,
+    ) -> Race3dSetup {
+        let (audio_enabled, audio_volume) = race3d::configured_audio();
+        Race3dSetup {
+            course_id: self.sim.course,
+            track_id: course.race_track_id,
+            distance: course.distance.round() as u32,
+            surface: course.surface,
+            conditions: [
+                snapshot.ground,
+                snapshot.weather,
+                snapshot.season,
+                snapshot.time,
+            ],
+            uma_count: count,
+            player_count: 2,
+            staging: staging.to_string(),
+            intro: race3d::configured_intro(),
+            audio_enabled,
+            audio_volume,
+            clock_scale: GAME_CLOCK,
+            seed,
+            race: self.sim_race_ref(),
+            layout: Some(CourseLayout::from_course(course)),
+            ui: Some(race3d::RaceUiPrefs::from_app(
+                crate::lang::current(),
+                self.dark,
+                self.look,
+            )),
+            ..Race3dSetup::default()
+        }
+    }
+
+    /// Fills the additive display metadata `race_load` carries (contract §5.1): the readable
+    /// course, track and race names plus a skill id → name map covering every skill the field
+    /// holds, so Unity can label its callouts without reading the app's data files.
+    fn fill_race3d_display(&self, setup: &mut Race3dSetup, course: &Course, field: &[FieldUma]) {
+        setup.race_name = self
+            .sim_race_entry(course)
+            .map_or_else(String::new, |r| r.name.clone());
+        let Some(data) = self.sim_data.as_ref() else {
+            return;
+        };
+        setup.course_name = data.course_name(self.sim.course);
+        setup.track_name = data
+            .tracks
+            .get(&course.race_track_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut names = race3d::SkillNameMap::new();
+        for uma in field {
+            for id in &uma.build.skills {
+                names.entry(*id).or_insert_with(|| data.skill_name(*id));
+            }
+        }
+        setup.skill_names = names;
+    }
+
+    /// The authored race of this course that the music lookup and the intro banner both use.
+    fn sim_race_entry(&self, course: &Course) -> Option<&crate::knowledge::RaceInfo> {
+        self.kb
+            .races
+            .iter()
+            .filter(|r| {
+                r.track_id == Some(course.race_track_id) && r.distance == course.distance as u32
+            })
+            .filter(|r| grade_code(&r.grade) > 0)
+            // The lowest code is the highest grade (G1 = 100, Debut = 900).
+            .min_by_key(|r| grade_code(&r.grade))
+    }
+
+    fn start_race3d(&mut self, ctx: &egui::Context, choice: RunChoice) {
+        let Some(prep) = self.run_prepare() else {
+            return;
+        };
+        let Some(data) = self.sim_data.clone() else {
+            return;
+        };
+        let count = choice.uma_count.clamp(2, 18);
+        let field = self.race_field(
+            &data,
+            &prep.course,
+            &prep.uma1,
+            &prep.uma2,
+            count,
+            prep.opts.seed,
+        );
+        if field.len() != count {
+            let reason = tf!("Could not build a {} uma field for this course.", count);
+            self.toast(reason.clone(), crate::ui_util::ToastKind::Warn);
+            self.sim.race_blocked = Some(reason);
+            return;
+        }
+        let mut setup = self.race3d_setup_for(
+            &prep.course,
+            &prep.snapshot,
+            count,
+            choice.staging,
+            prep.opts.seed,
+        );
+        self.fill_race3d_display(&mut setup, &prep.course, &field);
+        let region = match self.gameaudio.active_region {
+            crate::gameaudio::GameRegion::Global => "Global",
+            crate::gameaudio::GameRegion::Jp => "Jp",
+        };
+        let data_path = self.gameaudio.game_path.trim().to_string();
+        // Launch the race window at the layout engine's exact 16:9 client size, like the Live
+        // stage: a pinned preset or a non-windowed mode keeps the user's own values.
+        let race_spec = crate::window_layout::StageWindowSpec::from_preset(
+            crate::gamelive::UnityBridge::configured_window_mode(),
+            crate::gamelive::UnityBridge::configured_resolution(),
+        );
+        let race_window_size = self.window_layout.suggested_stage_window_size(
+            crate::window_layout::WindowRole::Race3d,
+            race_spec,
+            crate::gamelive::control_mode(),
+        );
+        if let Err(reason) = self
+            .race3d
+            .start(setup, &field, region, &data_path, race_window_size)
+        {
+            self.toast(
+                tf!("Race 3D could not start: {}", reason),
+                crate::ui_util::ToastKind::Error,
+            );
+            self.sim.race_blocked = Some(reason);
+            return;
+        }
+        // The race window preloads hidden and reveals later from its own process: ask for a
+        // foreground raise now, which fires the moment the reveal is observed.
+        self.race_stage_raise.request(std::time::Instant::now());
+
+        // The field race Unity replays: one pass, at 15 Hz, with the same seed the dashboard uses.
+        let progress = Arc::new(Progress::default());
+        progress.total.store(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        let repaint = ctx.clone();
+        let p2 = progress.clone();
+        // `race_params` hard-codes a 9-uma field for the `order_rate` conditions; a 3D race must
+        // use its own field size, the same one the dashboard job is told below.
+        let race = crate::sim::params::RaceParams {
+            num_umas: Some(count as i32),
+            ..race_params(
+                prep.snapshot.ground,
+                prep.snapshot.weather,
+                prep.snapshot.season,
+                prep.snapshot.time,
+                None,
+            )
+        };
+        // One run: a 3D race replays a single field race, not a sample of many.
+        let field_opts = SimOptions {
+            samples: 1,
+            ..prep.opts.clone()
+        };
+        let (sim_data, course) = (data, prep.course.clone());
+        std::thread::spawn(move || {
+            let result = run_field(&sim_data, &course, &race, &field, &field_opts, Some(&p2));
+            let _ = tx.send(result);
+            repaint.request_repaint();
+        });
+        self.sim.field_job = Some(FieldJob { progress, rx });
+
+        // The dashboard keeps filling from the same frozen run, with the real field size.
+        self.start_job(ctx, prep, Some(count));
+    }
+
+    /// Field size, pre-race level and opening camera the `UMALORD_RACE3D=1` harness launches.
+    const HARNESS_UMAS: usize = 18;
+    const HARNESS_STAGING: &str = "paddock";
+    const HARNESS_INTRO: &str = "camera";
+
+    /// `UMALORD_RACE3D=1` dev aid: takes the 3D branch of the Run popup once the Race page has
+    /// simulator data and two outfits, exactly as a user clicking "3D (UmaYuLive)" does, so a
+    /// release run reproduces the launch with nobody at the screen.
+    pub(crate) fn race3d_harness(&mut self, ctx: &egui::Context) {
+        if (self.tab, self.career_tab) != (crate::Tab::Career, crate::CareerTab::Race)
+            || self.sim_data.is_none()
+            || self.sim.field_job.is_some()
+            || self.race3d.is_active()
+        {
+            return;
+        }
+        // The popup needs an outfit on both umas: borrow the first two the roster (or the
+        // knowledge base) offers, so the traced run needs no clicks.
+        if self.sim.umas.iter().any(|u| u.outfit.is_none()) {
+            let mut pool: Vec<u32> = self
+                .roster
+                .umas
+                .iter()
+                .filter_map(|u| u.outfit.trim().parse::<u32>().ok())
+                .collect();
+            pool.sort_unstable();
+            if pool.is_empty() {
+                pool = self.kb.umas.keys().copied().collect();
+                pool.sort_unstable();
+            }
+            for (i, uma) in self.sim.umas.iter_mut().enumerate() {
+                if uma.outfit.is_none() {
+                    let Some(outfit) = pool.get(i).copied() else {
+                        return;
+                    };
+                    uma.outfit = Some(outfit);
+                }
+            }
+        }
+        self.debug_race3d = false;
+        let choice = RunChoice {
+            uma_count: Self::HARNESS_UMAS,
+            staging: Self::HARNESS_STAGING,
+            intro: Self::HARNESS_INTRO,
+        };
+        race3d::set_uma_count(choice.uma_count);
+        race3d::set_staging(choice.staging);
+        race3d::set_intro(choice.intro);
+        self.start_race3d(ctx, choice);
+    }
+
+    /// The race identity the music lookup uses: the best-graded authored race on this track and
+    /// distance, so Unity can pick the music the game would play there. A course with no authored
+    /// race leaves the identity out and Unity keeps its region default theme.
+    fn sim_race_ref(&self) -> Option<race3d::RaceRef> {
+        let course = self.sim_data.as_ref()?.courses.get(&self.sim.course)?;
+        self.sim_race_entry(course).map(|r| race3d::RaceRef {
+            id: i64::from(r.id),
+            instance_id: None,
+            grade: grade_code(&r.grade),
+            group: 0,
+        })
     }
 
     /// Skills worth testing on Uma 1: buyable (white or gold, not unique or evolved), not already
@@ -1013,6 +1634,21 @@ impl App {
                         run = ui.add(b).on_hover_text(t!("Start the simulation. It runs in the background; you can keep using the app.")).clicked();
                     }
                 }
+                if let Some(job) = &self.sim.field_job {
+                    if ui
+                        .small_btn("✖")
+                        .on_hover_text(t!("Stop the 3D race"))
+                        .clicked()
+                    {
+                        job.progress.cancel.store(true, Ordering::Relaxed);
+                    }
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(t!("Racing in 3D…"))
+                            .size(size::SM)
+                            .color(pal(ui).weak),
+                    );
+                }
             }
             if ui
                 .add(egui::Button::new(t!("📋 Load from Planner")).min_size(vec2(0.0, 30.0)))
@@ -1029,8 +1665,15 @@ impl App {
         });
         if run {
             let ctx = ui.ctx().clone();
-            self.sim_start(&ctx);
+            // Compare is the only mode with a field to render, so it is the only one that offers
+            // the 2D/3D choice; every other mode keeps its one-click Run.
+            if self.sim.mode == Mode::Compare && race3d::race_enabled() {
+                self.open_run_choice();
+            } else {
+                self.sim_start(&ctx);
+            }
         }
+        self.race3d_inline_status(ui);
         let two = self.sim.mode == Mode::Compare;
         if two && ui.available_width() >= 900.0 {
             ui.columns(2, |cols| {
@@ -1059,6 +1702,78 @@ impl App {
         if self.sim.save_png {
             self.sim.save_png = false;
             self.save_results_png(ui.ctx());
+        }
+    }
+
+    /// Inline Race 3D status for the Race sim page.
+    ///
+    /// In dock mode the strip has no window of its own until Unity reveals the race window, so
+    /// the launch, load and failure states are reported here instead: progress with a Stop
+    /// button, or the failure reason with Dismiss.
+    fn race3d_inline_status(&mut self, ui: &mut egui::Ui) {
+        // A failure has no window and no dock, so it must still reach this card; every other
+        // inactive phase (Idle/Closed) has nothing to say.
+        if self.race_dock_plugin.is_open
+            || (!self.race3d.is_active()
+                && !matches!(self.race3d.phase, race3d::Race3dPhase::Failed(_)))
+        {
+            return;
+        }
+        let p = pal(ui);
+        let phase = self.race3d.phase.clone();
+        let progress = self.race3d.progress.clone();
+        let mut stop = false;
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                if let race3d::Race3dPhase::Failed(reason) = &phase {
+                    ui.label(RichText::new("✖").size(15.0).color(p.bad));
+                    ui.vertical(|ui| {
+                        ui.label(semibold(t!("The 3D race could not start"), 14.0).color(p.bad));
+                        ui.label(RichText::new(reason).size(12.0).color(p.bad));
+                    });
+                } else {
+                    ui.spinner();
+                    ui.vertical(|ui| {
+                        ui.label(semibold(race3d_stage_title(&phase), 14.0));
+                        if progress.pct > 0.0 {
+                            let stage = if progress.stage.is_empty() {
+                                String::new()
+                            } else {
+                                format!("{} · ", progress.stage)
+                            };
+                            ui.label(
+                                RichText::new(format!("{stage}{:.0}%", progress.pct))
+                                    .size(12.0)
+                                    .color(p.accent),
+                            );
+                        } else if let Some(detail) = &progress.detail {
+                            ui.label(RichText::new(detail).size(12.0).color(p.weak));
+                        }
+                    });
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if matches!(phase, race3d::Race3dPhase::Failed(_)) {
+                        t!("✖ Dismiss")
+                    } else {
+                        t!("✖ Stop")
+                    };
+                    if ui.button(label).clicked() {
+                        stop = true;
+                    }
+                });
+            });
+            if !matches!(phase, race3d::Race3dPhase::Failed(_)) && progress.pct > 0.0 {
+                ui.add_space(4.0);
+                ui.add(
+                    egui::ProgressBar::new((progress.pct / 100.0).clamp(0.0, 1.0))
+                        .desired_width(ui.available_width()),
+                );
+            }
+        });
+        ui.add_space(8.0);
+        if stop {
+            self.race3d.shutdown();
+            self.race_dock_plugin.reset();
         }
     }
 
@@ -3048,5 +3763,293 @@ mod tests {
                 let _ = crate::ui_util::test_frame(&ctx, input, |ui| a.frame(ui));
             }
         }
+    }
+
+    /// The 3D blockers, the choice persistence and the field the 3D path builds.
+    #[test]
+    fn run_choice_reports_why_3d_is_unavailable() {
+        let mut a = App::for_tests();
+        a.sim_data = Some(std::sync::Arc::new(
+            SimData::load(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .unwrap(),
+            )
+            .expect("knowledge/data/sim present"),
+        ));
+        a.sim.course = 10506;
+
+        // No outfit on either uma yet.
+        a.sim.umas[0].outfit = None;
+        a.sim.umas[1].outfit = None;
+        assert!(
+            a.race3d_blocker()
+                .expect_err("no outfit")
+                .contains("outfit")
+        );
+
+        a.sim.umas[0].outfit = Some(100101);
+        a.sim.umas[1].outfit = Some(100201);
+        // Everything else depends on the machine's settings (executable, game path, ports), so
+        // the contract here is only that a blocker always explains itself instead of failing mute.
+        if let Err(reason) = a.race3d_blocker() {
+            assert!(!reason.trim().is_empty(), "a blocker must explain itself");
+        }
+
+        // Persisted choices are clamped and round-trip through settings; the user's real values
+        // are restored afterwards so the test leaves no trace.
+        let saved_count = crate::settings::get("gamelive_race_npc_count");
+        let saved_staging = crate::settings::get("gamelive_race_staging");
+        race3d::set_uma_count(99);
+        assert_eq!(race3d::configured_uma_count(), 18);
+        race3d::set_uma_count(1);
+        assert_eq!(race3d::configured_uma_count(), 2);
+        race3d::set_uma_count(7);
+        assert_eq!(race3d::configured_uma_count(), 7);
+        assert!(race3d::set_staging("paddock"));
+        assert_eq!(race3d::configured_staging(), "paddock");
+        assert!(!race3d::set_staging("bogus"));
+        assert_eq!(race3d::configured_staging(), "paddock");
+        race3d::set_staging("entry");
+        assert_eq!(race3d::configured_staging(), "entry");
+        crate::settings::set(
+            "gamelive_race_npc_count",
+            saved_count.unwrap_or(serde_json::Value::Null),
+        );
+        crate::settings::set(
+            "gamelive_race_staging",
+            saved_staging.unwrap_or(serde_json::Value::Null),
+        );
+    }
+
+    /// The popup draws in both themes with a field size and a pre-race choice.
+    #[test]
+    fn run_choice_modal_draws_in_both_themes() {
+        let mut a = App::for_tests();
+        a.sim.race_blocked = Some("missing".to_string());
+        let ctx = egui::Context::default();
+        for mode in [crate::theme::Mode::Dark, crate::theme::Mode::Light] {
+            crate::theme::install(&ctx, mode);
+            a.sim.run_choice = Some(RunChoice {
+                uma_count: 9,
+                staging: "paddock",
+                intro: "camera",
+            });
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                ..Default::default()
+            };
+            let _ = crate::ui_util::test_frame(&ctx, input, |ui| a.frame(ui));
+        }
+    }
+
+    /// Phase 8A end to end on the real player: the 3D path builds the field, starts the session
+    /// and replays it, with the dashboard Compare filling from the same frozen run.
+    ///
+    /// `cargo test --release tab_sim::tests::e2e_3d -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "spawns the real UmaYuLive player"]
+    fn e2e_3d_builds_the_field_and_streams_it() {
+        let mut a = App::for_tests();
+        a.sim_data = Some(std::sync::Arc::new(
+            SimData::load(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .unwrap(),
+            )
+            .expect("knowledge/data/sim present"),
+        ));
+        a.sim.umas[0].outfit = Some(100101);
+        a.sim.umas[1].outfit = Some(100201);
+        a.sim.course = 10506;
+        a.sim.auto_seed = false;
+        a.sim.opts.seed = 12345.0;
+        a.sim.opts.samples = 4;
+        if a.race3d_blocker().is_err() {
+            eprintln!("tab_sim e2e: 3D is not configured here; skipping");
+            return;
+        }
+
+        let ctx = egui::Context::default();
+        a.start_race3d(
+            &ctx,
+            RunChoice {
+                uma_count: 9,
+                staging: "entry",
+                intro: "camera",
+            },
+        );
+        let start = std::time::Instant::now();
+        while a.race3d.is_active() && start.elapsed().as_secs() < 120 {
+            a.sim_poll(&ctx);
+            a.race3d.poll();
+            // The proof is that the whole field reached Unity and the race started; playing it
+            // out would only add wall-clock time.
+            if a.race3d.phase == race3d::Race3dPhase::Playing && a.race3d.traces_loaded() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        println!("race3d phase: {:?}", a.race3d.phase);
+        println!("race3d progress: {:?}", a.race3d.progress);
+        assert!(
+            a.race3d.phase == race3d::Race3dPhase::Playing && a.race3d.traces_loaded(),
+            "the 3D race never started: {:?} / {:?}",
+            a.race3d.phase,
+            a.race3d.warnings
+        );
+        let result = a.race3d.result.clone().expect("the field race finished");
+        assert_eq!(result.umas.len(), 9, "the field Unity received");
+        assert!(a.sim.field_job.is_none(), "the field job is done");
+        assert!(
+            a.sim.job.is_some() || a.sim.compare.is_some(),
+            "the dashboard run was started too"
+        );
+    }
+
+    /// Phase 9A: writes the exact `race_load` / `race_trace` messages the app would send for the
+    /// verification matrix, so the end-to-end script replays Rust's own bytes instead of inventing
+    /// traces. One file per (course, field size) under `plan/race3d/e2e/`.
+    ///
+    /// The same run also proves the 2-uma case still matches the 2D Compare path (the parity gate
+    /// of D1) before anything is written.
+    ///
+    /// `cargo test --release tab_sim::tests::e2e_dump -- --ignored --nocapture`
+    #[test]
+    #[ignore = "writes plan/race3d/e2e reference files"]
+    fn e2e_dump_race3d_reference() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let out_dir = root.join("plan").join("race3d").join("e2e");
+        std::fs::create_dir_all(&out_dir).expect("reference directory");
+        let mut a = App::for_tests();
+        a.sim_data = Some(std::sync::Arc::new(
+            SimData::load(&root).expect("knowledge/data/sim present"),
+        ));
+        a.sim.umas[0].outfit = Some(100101);
+        a.sim.umas[1].outfit = Some(100201);
+        a.sim.auto_seed = false;
+        a.sim.opts.seed = 12345.0;
+        a.sim.opts.samples = 1;
+        let data = a.sim_data.clone().expect("sim data");
+        let mut written = 0;
+
+        for course_id in [10506u32, 10508, 10101, 10201] {
+            a.sim.course = course_id;
+            a.sim.ground = if data.courses[&course_id].surface == 2 {
+                2
+            } else {
+                1
+            };
+            a.sim.weather = 1;
+            a.sim.season = 4;
+            a.sim.time = 2;
+            for i in 0..2 {
+                a.fill_aptitudes(i);
+                a.sim.umas[i].normalise(&data);
+            }
+            let course = std::sync::Arc::new(data.courses[&course_id].clone());
+            let (uma1, uma2) = (a.sim.umas[0].clone(), a.sim.umas[1].clone());
+            let race = crate::sim::params::RaceParams {
+                num_umas: Some(2),
+                ..race_params(a.sim.ground, a.sim.weather, a.sim.season, a.sim.time, None)
+            };
+            let parity = run_comparison(
+                &data,
+                &course,
+                &race,
+                &uma1,
+                &uma2,
+                &a.sim.opts,
+                true,
+                true,
+                None,
+            );
+
+            for count in [2usize, 9, 18] {
+                let field = a.race_field(&data, &course, &uma1, &uma2, count, a.sim.opts.seed);
+                assert_eq!(field.len(), count, "course {course_id}: {count}-uma field");
+                let race = crate::sim::params::RaceParams {
+                    num_umas: Some(count as i32),
+                    ..race_params(a.sim.ground, a.sim.weather, a.sim.season, a.sim.time, None)
+                };
+                let result = run_field(&data, &course, &race, &field, &a.sim.opts, None);
+                assert_eq!(result.umas.len(), count);
+
+                if count == 2 {
+                    // D1: the 3D field and the 2D Compare read one engine, so a two-uma field must
+                    // reproduce the Compare run to the last digit at the same seed.
+                    for slot in 0..2 {
+                        assert!(
+                            (result.finish_times[slot] - parity.umas[slot].mean_time).abs() < 1e-9,
+                            "course {course_id}: 3D {:.9} != 2D {:.9} for slot {slot}",
+                            result.finish_times[slot],
+                            parity.umas[slot].mean_time
+                        );
+                    }
+                }
+
+                let mut setup = a.race3d_setup_for(
+                    &course,
+                    &SimSnapshot {
+                        mode: Mode::Compare,
+                        ground: a.sim.ground,
+                        weather: a.sim.weather,
+                        season: a.sim.season,
+                        time: a.sim.time,
+                        force_full: false,
+                    },
+                    count,
+                    "entry",
+                    a.sim.opts.seed,
+                );
+                a.fill_race3d_display(&mut setup, &course, &field);
+                let mut load = race3d::build_load_payload(&setup, &field);
+                load.as_object_mut().unwrap().remove("session_id");
+                let traces: Vec<serde_json::Value> = result
+                    .umas
+                    .iter()
+                    .map(|trace| {
+                        let rank = result
+                            .order
+                            .iter()
+                            .position(|slot| *slot == trace.slot)
+                            .map_or(trace.slot + 1, |position| position + 1);
+                        let mut value = race3d::trace_payload(&setup, trace, rank);
+                        value.as_object_mut().unwrap().remove("session_id");
+                        value
+                    })
+                    .collect();
+                let reference = serde_json::json!({
+                    "course_id": course_id,
+                    "track_id": course.race_track_id,
+                    "distance": course.distance,
+                    "count": count,
+                    "seed": a.sim.opts.seed,
+                    "load": load,
+                    "traces": traces,
+                    "order": result.order,
+                    "finish_times": result.finish_times,
+                    "warnings": result.warnings,
+                });
+                let path = out_dir.join(format!("reference_{course_id}_{count}.json"));
+                std::fs::write(&path, serde_json::to_vec(&reference).unwrap())
+                    .expect("reference file");
+                written += 1;
+                println!(
+                    "wrote {} ({} umas, {:.1} s winner, order {:?})",
+                    path.display(),
+                    count,
+                    result.finish_times[*result.order.first().unwrap()],
+                    result.order
+                );
+            }
+        }
+        assert_eq!(written, 12, "four courses x three field sizes");
     }
 }

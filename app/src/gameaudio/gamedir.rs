@@ -64,18 +64,85 @@ impl GameInstallation {
     }
 }
 
+/// Collapses lexical `.` and `..` segments, normalizes path separators, and strips trailing
+/// separators (preserving roots such as `D:\` or `/`) without adding `\\?\` verbatim prefixes.
+pub fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                stack.clear();
+                stack.push(Component::Prefix(p));
+            }
+            Component::RootDir => {
+                if !matches!(stack.last(), Some(Component::RootDir)) {
+                    stack.push(Component::RootDir);
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                _ => stack.push(Component::ParentDir),
+            },
+            Component::Normal(s) => {
+                stack.push(Component::Normal(s));
+            }
+        }
+    }
+
+    if stack.is_empty() && path.as_os_str() == "." {
+        return PathBuf::from(".");
+    }
+    let mut out = PathBuf::new();
+    for comp in stack {
+        out.push(comp.as_os_str());
+    }
+    out
+}
+
+/// Normalizes a raw path string lexically, returning an empty string for blank inputs.
+pub fn normalize_path_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    normalize_path(Path::new(trimmed))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Compares two path strings after lexical normalization (case-insensitive on Windows).
+pub fn paths_equal(a: &str, b: &str) -> bool {
+    let na = normalize_path_str(a);
+    let nb = normalize_path_str(b);
+    #[cfg(windows)]
+    {
+        na.eq_ignore_ascii_case(&nb)
+    }
+    #[cfg(not(windows))]
+    {
+        na == nb
+    }
+}
+
 /// Checks an arbitrary directory path for required game files.
 pub fn inspect_directory(
     path: &Path,
     label: impl Into<String>,
     region: GameRegion,
 ) -> GameInstallation {
-    let has_meta = path.join("meta").is_file();
-    let has_master = path.join("master").join("master.mdb").is_file();
-    let has_dat = path.join("dat").is_dir();
+    let norm = normalize_path(path);
+    let has_meta = norm.join("meta").is_file();
+    let has_master = norm.join("master").join("master.mdb").is_file();
+    let has_dat = norm.join("dat").is_dir();
     GameInstallation {
         label: label.into(),
-        path: path.to_path_buf(),
+        path: norm,
         region,
         has_meta,
         has_master,
@@ -89,8 +156,8 @@ pub fn detect_installations() -> Vec<GameInstallation> {
 
     // 1. AppData LocalLow Cygames umamusume (Global / English)
     if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
-        let locallow = PathBuf::from(local_appdata).join("..").join("LocalLow");
-        let global_dir = locallow.join("Cygames").join("umamusume");
+        let locallow = normalize_path(&PathBuf::from(local_appdata).join("..").join("LocalLow"));
+        let global_dir = normalize_path(&locallow.join("Cygames").join("umamusume"));
         if global_dir.exists() {
             let inst = inspect_directory(&global_dir, "Global (LocalLow)", GameRegion::Global);
             if inst.has_meta || inst.has_master || inst.has_dat {
@@ -99,7 +166,8 @@ pub fn detect_installations() -> Vec<GameInstallation> {
         }
 
         // 2. AppData LocalLow Cygames UmamusumePrettyDerby_Jpn (Steam JP)
-        let steam_jp_dir = locallow.join("Cygames").join("UmamusumePrettyDerby_Jpn");
+        let steam_jp_dir =
+            normalize_path(&locallow.join("Cygames").join("UmamusumePrettyDerby_Jpn"));
         if steam_jp_dir.exists() {
             let inst = inspect_directory(&steam_jp_dir, "Steam JP (LocalLow)", GameRegion::Jp);
             if inst.has_meta || inst.has_master || inst.has_dat {
@@ -125,9 +193,11 @@ pub fn detect_installations() -> Vec<GameInstallation> {
                                     .and_then(|d| d.get("path"))
                                     .and_then(|p| p.as_str())
                                 {
-                                    let persistent = PathBuf::from(install_path)
-                                        .join("umamusume_Data")
-                                        .join("Persistent");
+                                    let persistent = normalize_path(
+                                        &PathBuf::from(install_path)
+                                            .join("umamusume_Data")
+                                            .join("Persistent"),
+                                    );
                                     if persistent.exists() {
                                         let inst = inspect_directory(
                                             &persistent,
@@ -148,4 +218,51 @@ pub fn detect_installations() -> Vec<GameInstallation> {
     }
 
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_path_str_collapses_parent_and_trailing_slashes() {
+        assert_eq!(normalize_path_str("   "), "");
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                normalize_path_str(
+                    r"C:\Users\Test\AppData\Local\..\LocalLow\Cygames\umamusume\"
+                ),
+                r"C:\Users\Test\AppData\LocalLow\Cygames\umamusume"
+            );
+            assert_eq!(
+                normalize_path_str("C:/Users/Test/AppData/Local/./../LocalLow/Cygames/umamusume/"),
+                r"C:\Users\Test\AppData\LocalLow\Cygames\umamusume"
+            );
+            assert_eq!(normalize_path_str(r"D:\"), r"D:\");
+            assert!(!normalize_path_str(r"D:\Umamusume\").starts_with(r"\\?\"));
+        }
+    }
+
+    #[test]
+    fn paths_equal_matches_parent_and_canonical_locallow() {
+        #[cfg(windows)]
+        {
+            assert!(paths_equal(
+                r"C:\Users\Test\AppData\Local\..\LocalLow\Cygames\umamusume",
+                r"c:\users\test\appdata\locallow\cygames\umamusume\"
+            ));
+            assert!(!paths_equal(
+                r"C:\Users\Test\AppData\LocalLow\Cygames\umamusume",
+                r"D:\Umamusume\umamusume_Data\Persistent"
+            ));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(paths_equal(
+                "/tmp/Local/../LocalLow/umamusume/",
+                "/tmp/LocalLow/umamusume"
+            ));
+        }
+    }
 }

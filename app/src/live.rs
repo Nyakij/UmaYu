@@ -112,15 +112,35 @@ pub struct LiveData {
     pub announcements: Vec<Announcement>,
     /// Umalator's presets as fetched; course names are filled in when merging.
     pub umalator_presets: Vec<EventPreset>,
+    /// How many announcements of umamusume.com's feed are held: the `offset` the next
+    /// back-pagination asks for. Caches written before pagination existed read as `0`, which makes
+    /// the first back-page a re-fetch of the newest page and harmless.
+    #[serde(default)]
+    pub news_offset: usize,
+    /// True once a page came back shorter than a full one: no older page exists.
+    #[serde(default)]
+    pub news_exhausted: bool,
 }
 
 impl LiveData {
-    /// Keep what a failed source had last time.
+    /// Keep what a failed source had last time, and never let a successful refresh shorten the
+    /// news history: a refresh only re-reads the newest pages, while back-pagination may already
+    /// have brought in months of older announcements.
     pub fn keep_old(mut self, old: Option<&LiveData>) -> LiveData {
         if let Some(old) = old {
             if !self.news.ok {
                 self.announcements = old.announcements.clone();
                 self.news.fetched_at = old.news.fetched_at;
+                self.news_offset = old.news_offset;
+                self.news_exhausted = old.news_exhausted;
+            } else {
+                for a in &old.announcements {
+                    if !self.announcements.iter().any(|held| held.id == a.id) {
+                        self.announcements.push(a.clone());
+                    }
+                }
+                self.announcements.sort_by(|a, b| b.posted.cmp(&a.posted));
+                self.news_exhausted |= old.news_exhausted;
             }
             if !self.umalator.ok {
                 self.umalator_presets = old.umalator_presets.clone();
@@ -180,15 +200,28 @@ pub fn date_epoch(date: &str) -> Option<i64> {
 }
 
 pub fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    // The synced clock, so a wrong PC clock cannot shift the timeline or the notification.
+    // Tests stay on the system clock: they must not depend on the network.
+    if cfg!(test) {
+        crate::time_sync::system_now()
+    } else {
+        crate::time_sync::accurate_now()
+    }
 }
 
-/// A time in this computer's time zone (daylight saving for that date included):
-/// (year, month, day, hour, minute, weekday 0 = Sunday). Falls back to UTC off Windows.
+/// A time in the user's resolved living timezone (see `time_sync`):
+/// (year, month, day, hour, minute, weekday 0 = Sunday).
 pub fn local(t: i64) -> (i64, u32, u32, u32, u32, u32) {
+    if cfg!(test) {
+        system_local(t)
+    } else {
+        crate::time_sync::user_local(t)
+    }
+}
+
+/// A time in this computer's own time zone (daylight saving for that date included):
+/// (year, month, day, hour, minute, weekday 0 = Sunday). Falls back to UTC off Windows.
+pub fn system_local(t: i64) -> (i64, u32, u32, u32, u32, u32) {
     let utc = || {
         let days = t.div_euclid(86_400);
         let (y, m, d) = civil_from_days(days);
@@ -332,6 +365,139 @@ pub fn short_day(date: &str) -> String {
         }
         _ => date.to_string(),
     }
+}
+
+/// "Tue, Dec 1" / "T3, 1 thg 12": a compact weekday-and-date label for a timeline column.
+pub fn fmt_column_header(_y: i64, m: u32, d: u32, weekday: u32) -> String {
+    let weekday = weekday as usize % 7;
+    let m = (m as usize).clamp(1, 12);
+    if crate::lang::current() == crate::lang::Lang::Vi {
+        return format!("{}, {d} thg {m}", WEEKDAYS_VI[weekday]);
+    }
+    format!("{}, {} {d}", WEEKDAYS[weekday], MONTH_NAMES[m - 1])
+}
+
+/// "Dec 1, 2026" / "1 thg 12, 2026": the calendar date of a time, without the clock, for a card's
+/// date range line.
+pub fn fmt_short_calendar_date(t: i64) -> String {
+    let (y, m, d, _, _, _) = local(t);
+    let m = (m as usize).clamp(1, 12);
+    if crate::lang::current() == crate::lang::Lang::Vi {
+        return format!("{d} thg {m}, {y}");
+    }
+    format!("{} {d}, {y}", MONTH_NAMES[m - 1])
+}
+
+const MONTH_FULL: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// "Mon 7" / "T2 7": the daily tick over one calendar day column.
+pub fn fmt_day_tick(weekday: u32, d: u32) -> String {
+    let weekday = weekday as usize % 7;
+    if crate::lang::current() == crate::lang::Lang::Vi {
+        return format!("{} {d}", WEEKDAYS_VI[weekday]);
+    }
+    format!("{} {d}", WEEKDAYS[weekday])
+}
+
+/// "December 2026" / "Tháng 12, 2026": the month band over the day columns it spans.
+pub fn fmt_month_banner(y: i64, m: u32) -> String {
+    let m = (m as usize).clamp(1, 12);
+    if crate::lang::current() == crate::lang::Lang::Vi {
+        return format!("Tháng {m}, {y}");
+    }
+    format!("{} {y}", MONTH_FULL[m - 1])
+}
+
+/// "Dec 7, 05:00" / "7/12, 05:00": one exact moment, for a range line or a milestone.
+pub fn fmt_short_date_time(t: i64) -> String {
+    let (_, m, d, h, mi, _) = local(t);
+    let m = (m as usize).clamp(1, 12);
+    if crate::lang::current() == crate::lang::Lang::Vi {
+        return format!("{d}/{m:02}, {h:02}:{mi:02}");
+    }
+    format!("{} {d}, {h:02}:{mi:02}", MONTH_NAMES[m - 1])
+}
+
+/// "Dec 7, 2026, 05:00" / "7/12/2026, 05:00": one exact moment with its year, for a range whose
+/// ends may fall in different years.
+pub fn fmt_day_time(t: i64) -> String {
+    let (y, m, d, h, mi, _) = local(t);
+    let m = (m as usize).clamp(1, 12);
+    if crate::lang::current() == crate::lang::Lang::Vi {
+        return format!("{d}/{m:02}/{y}, {h:02}:{mi:02}");
+    }
+    format!("{} {d}, {y}, {h:02}:{mi:02}", MONTH_NAMES[m - 1])
+}
+
+/// The UTC offset every displayed time uses, in minutes east of UTC.
+pub fn tz_offset_mins(t: i64) -> i32 {
+    if cfg!(test) {
+        system_tz_offset_mins(t)
+    } else {
+        crate::time_sync::user_tz_offset_mins()
+    }
+}
+
+/// This computer's own offset east of UTC at `t`, in minutes.
+pub fn system_tz_offset_mins(t: i64) -> i32 {
+    // Compare whole minutes only, so a truncated second never rounds the offset off by one.
+    let base = t - t.rem_euclid(60);
+    let (_, _, _, h, mi, _) = system_local(base);
+    let local_secs = i64::from(h) * 3600 + i64::from(mi) * 60;
+    let mut diff = local_secs - base.rem_euclid(86_400);
+    if diff > 14 * 3600 {
+        diff -= 86_400;
+    } else if diff < -12 * 3600 {
+        diff += 86_400;
+    }
+    (diff / 60) as i32
+}
+
+/// "UTC+7", "UTC+5:30", "UTC-3": the offset label the clock strip and cards show.
+pub fn tz_label(offset_mins: i32) -> String {
+    let sign = if offset_mins < 0 { '-' } else { '+' };
+    let (h, m) = (offset_mins.abs() / 60, offset_mins.abs() % 60);
+    if m == 0 {
+        format!("UTC{sign}{h}")
+    } else {
+        format!("UTC{sign}{h}:{m:02}")
+    }
+}
+
+/// "Mon, Dec 7, 2026 · 17:18 (UTC+7)" and the Global server's "10:18": the live clock strip over
+/// the timeline, where local and server time are read side by side.
+pub fn fmt_live_clock_strip(now: i64) -> (String, String) {
+    let (y, m, d, h, mi, wd) = local(now);
+    let tz = tz_label(tz_offset_mins(now));
+    let utc_secs = (now - now.rem_euclid(60)).rem_euclid(86_400);
+    let utc = format!("{:02}:{:02}", utc_secs / 3600, (utc_secs / 60) % 60);
+    let m = (m as usize).clamp(1, 12);
+    let local = if crate::lang::current() == crate::lang::Lang::Vi {
+        format!(
+            "{}, {d} thg {m}, {y} · {h:02}:{mi:02} ({tz})",
+            WEEKDAYS_VI[wd as usize % 7]
+        )
+    } else {
+        format!(
+            "{}, {} {d}, {y} · {h:02}:{mi:02} ({tz})",
+            WEEKDAYS[wd as usize % 7],
+            MONTH_FULL[m - 1]
+        )
+    };
+    (local, utc)
 }
 
 /// "in 13 days", "in 5 h 20 min", "3 days ago".
@@ -1081,6 +1247,7 @@ pub fn merge(kb: &Knowledge, bundled: &[EventPreset], live: &LiveData) -> Vec<Ev
         p.announced = true;
         p.source = EventSource::Official;
         p.article = Some(a.id);
+        p.image = a.image.clone().or(p.image.clone());
     }
     out.sort_by(|a, b| a.date.cmp(&b.date));
     out
@@ -1117,22 +1284,100 @@ fn fetch(url: &str, body: Option<&str>) -> Result<String, String> {
     String::from_utf8(out.stdout).map_err(|e| e.to_string())
 }
 
-/// The news feed, newest first; pages back (up to 4 pages of 50) until it holds a Champions Meeting.
-fn fetch_news() -> Result<Vec<Announcement>, String> {
+/// How many announcements one page of umamusume.com's feed holds.
+const NEWS_PAGE_SIZE: usize = 50;
+/// How many pages a launch refresh walks before it stops looking for a Champions Meeting.
+const MAX_NEWS_PAGES: usize = 4;
+/// How many pages one back-pagination chunk fetches: 200 announcements bounds the wait at a few
+/// seconds while two months of news is far fewer than that.
+const MAX_PAGES_PER_CHUNK: usize = 4;
+
+/// The body umamusume.com's feed takes for the page starting at `offset`.
+fn news_page_body(offset: usize) -> String {
+    format!(r#"{{"announce_label":0,"limit":{NEWS_PAGE_SIZE},"offset":{offset}}}"#)
+}
+
+/// One page of the official feed.
+struct NewsPage {
+    items: Vec<Announcement>,
+    /// The page was shorter than a full one: nothing older follows.
+    exhausted: bool,
+}
+
+/// One page of the feed, newest items first.
+fn fetch_news_page(offset: usize) -> Result<NewsPage, String> {
+    let items = parse_news(&fetch(NEWS_URL, Some(&news_page_body(offset)))?)?;
+    Ok(NewsPage {
+        exhausted: items.len() < NEWS_PAGE_SIZE,
+        items,
+    })
+}
+
+/// The news feed, newest first; pages back (up to `MAX_NEWS_PAGES` pages of `NEWS_PAGE_SIZE`)
+/// until it holds a Champions Meeting. Returns the items and the next page offset.
+fn fetch_news() -> Result<(Vec<Announcement>, bool, usize), String> {
     let mut all = Vec::new();
-    for page in 0..4 {
-        let body = format!(
-            r#"{{"announce_label":0,"limit":50,"offset":{}}}"#,
-            page * 50
-        );
-        let items = parse_news(&fetch(NEWS_URL, Some(&body))?)?;
-        let done = items.len() < 50 || items.iter().any(|a| a.kind == Kind::ChampionsMeeting);
-        all.extend(items);
+    let mut exhausted = false;
+    let mut offset = 0;
+    for _ in 0..MAX_NEWS_PAGES {
+        let page = fetch_news_page(offset)?;
+        offset += NEWS_PAGE_SIZE;
+        exhausted = page.exhausted;
+        let done = page.exhausted || page.items.iter().any(|a| a.kind == Kind::ChampionsMeeting);
+        all.extend(page.items);
         if done {
             break;
         }
     }
-    Ok(all)
+    Ok((all, exhausted, offset))
+}
+
+/// A batch of older announcements, fetched when the timeline pages back past its window.
+pub struct NewsChunk {
+    /// The items found, in feed order (newest first).
+    pub announcements: Vec<Announcement>,
+    /// The `offset` the next back-page starts at.
+    pub next_offset: usize,
+    /// True once umamusume.com had no page older than what this batch holds.
+    pub exhausted: bool,
+}
+
+/// Pages back from `start_offset` until an announcement posted at or before `target_epoch` is in
+/// hand, the feed runs out, or `MAX_PAGES_PER_CHUNK` pages are read.
+fn fetch_older_news(start_offset: usize, target_epoch: i64) -> Result<NewsChunk, String> {
+    let mut chunk = NewsChunk {
+        announcements: Vec::new(),
+        next_offset: start_offset,
+        exhausted: false,
+    };
+    for _ in 0..MAX_PAGES_PER_CHUNK {
+        let page = fetch_news_page(chunk.next_offset)?;
+        chunk.next_offset += NEWS_PAGE_SIZE;
+        chunk.exhausted = page.exhausted;
+        let reached = page.items.iter().any(|a| a.posted <= target_epoch);
+        let empty = page.items.is_empty();
+        chunk.announcements.extend(page.items);
+        if reached || chunk.exhausted || empty {
+            break;
+        }
+    }
+    Ok(chunk)
+}
+
+/// Pages the official feed back on a background thread; the receiver gets the batch once.
+pub fn spawn_fetch_older_news(
+    start_offset: usize,
+    target_epoch: i64,
+    ctx: Option<eframe::egui::Context>,
+) -> Receiver<Result<NewsChunk, String>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(fetch_older_news(start_offset, target_epoch));
+        if let Some(ctx) = ctx {
+            ctx.request_repaint();
+        }
+    });
+    rx
 }
 
 /// Moomoolator's presets from its current app bundle.
@@ -1161,7 +1406,7 @@ pub fn refresh() -> LiveData {
         ..Default::default()
     };
     match fetch_news() {
-        Ok(a) => {
+        Ok((a, exhausted, offset)) => {
             let cms = a
                 .iter()
                 .filter(|x| x.kind == Kind::ChampionsMeeting)
@@ -1172,6 +1417,8 @@ pub fn refresh() -> LiveData {
                 fetched_at: Some(t),
             };
             d.announcements = a;
+            d.news_offset = offset;
+            d.news_exhausted = exhausted;
         }
         Err(e) => {
             d.news = SourceStatus {
@@ -1588,11 +1835,56 @@ impl crate::App {
         }
     }
 
+    /// Fold a back-paginated batch of announcements into the cache: deduplicated by article id,
+    /// newest first, with the next page offset and the end-of-feed flag taken from the batch. The
+    /// event list is merged again so historical Champions Meetings in the new pages appear too.
+    pub(crate) fn merge_older_news(&mut self, chunk: &NewsChunk) {
+        {
+            let Some(d) = self.live.data.as_mut() else {
+                return;
+            };
+            for a in &chunk.announcements {
+                if !d.announcements.iter().any(|held| held.id == a.id) {
+                    d.announcements.push(a.clone());
+                }
+            }
+            d.announcements.sort_by(|a, b| b.posted.cmp(&a.posted));
+            d.news_offset = chunk.next_offset;
+            d.news_exhausted = chunk.exhausted;
+            save_cache(d);
+        }
+        self.apply_live();
+    }
+
     /// Refresh now, in the background.
     pub(crate) fn refresh_live(&mut self, manual: bool) {
         if self.live.rx.is_none() {
             self.live.start = true;
             self.live.manual = manual;
+        }
+    }
+
+    /// The background tick: while the app sits in the tray overnight, refresh a schedule that
+    /// has passed `STALE_SECS`, so a notification due at 05:00 is built from fresh events.
+    pub(crate) fn live_stale_poll(&mut self, ctx: &eframe::egui::Context) {
+        /// How often the age of the schedule is checked; the refresh itself is throttled by
+        /// `STALE_SECS`.
+        const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+        if self.live_stale_check.elapsed() < CHECK_EVERY {
+            return;
+        }
+        self.live_stale_check = std::time::Instant::now();
+        if !self.tray_window_hidden || self.live.rx.is_some() || !enabled() {
+            return;
+        }
+        let stale = self
+            .live
+            .data
+            .as_ref()
+            .is_none_or(|d| now() - d.checked_at > STALE_SECS);
+        if stale {
+            self.refresh_live(false);
+            ctx.request_repaint();
         }
     }
 
@@ -1609,6 +1901,12 @@ impl crate::App {
         let (news_ok, uma_ok) = (d.news.ok, d.umalator.ok);
         let news_err = d.news.message.clone();
         self.live.data = Some(d);
+        if news_ok {
+            // Fresh pages reopen both ends of the timeline: something newer may have been announced,
+            // and the back-pagination may have more to page through than the last attempt found.
+            self.home.past_exhausted = false;
+            self.home.future_exhausted = false;
+        }
         self.apply_live();
         // The Ask tab's OpenCode reads the schedule from the digest.
         if std::env::var_os("UMALORD_PROFILE").is_none() {

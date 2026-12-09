@@ -973,6 +973,36 @@ impl App {
                 }
             }
         });
+        ui.add_space(10.0);
+        card(ui, |ui| {
+            ui.label(semibold(t!("🎬 How about live concerts?"), size::LG));
+            ui.label(
+                RichText::new(t!(
+                    "The optional Winning Live viewer plug-in lets you preview concert stages, songs, multi-track vocal parts, and performer lineups from your local game install, 100% offline. It is off by default."
+                ))
+                .color(p.weak),
+            );
+            ui.add_space(8.0);
+
+            let mut enabled = self.gamelive.enabled;
+            if ui
+                .checkbox(&mut enabled, t!("Enable the Winning Live viewer plug-in"))
+                .changed()
+            {
+                self.set_gamelive_enabled(enabled);
+            }
+
+            if self.gamelive.enabled {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(t!(
+                        "💡 Uses the same local game folder configured in ⚙ Settings → Game audio."
+                    ))
+                    .size(size::SM)
+                    .color(p.weak),
+                );
+            }
+        });
     }
 
     fn setup_import(&mut self, ui: &mut egui::Ui) {

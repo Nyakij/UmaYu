@@ -93,10 +93,10 @@ pub struct Progress {
 }
 
 impl Progress {
-    fn tick(&self) {
+    pub(super) fn tick(&self) {
         self.done.fetch_add(1, Ordering::Relaxed);
     }
-    fn cancelled(&self) -> bool {
+    pub(super) fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
 }

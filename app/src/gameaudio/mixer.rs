@@ -9,8 +9,8 @@ use std::cell::UnsafeCell;
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -22,13 +22,107 @@ use cridecoder::hca::HcaDecoder;
 /// Cygames CriWare HCA global encryption key (`75923756697503` / `0x450F27812E7F`).
 pub const CRIWARE_HCA_KEY: u64 = 75923756697503;
 
+/// Length of the procedural track-transition chime.
+const CHIME_DURATION_SECS: f32 = 0.16;
+
+/// Attack portion of the chime envelope.
+const CHIME_ATTACK_SECS: f32 = 0.012;
+
+/// Peak gain of the chime, low enough to sit under the music.
+const CHIME_PEAK_GAIN: f32 = 0.06;
+
+/// Fixed starting pitch of the track-transition chime, in Hz.
+const CHIME_START_FREQ_HZ: f32 = 520.0;
+
+/// Length of the click-free fade applied after a transition swap or a seek.
+const TRANSITION_FADE_SECS: f32 = 0.02;
+
+/// Time the chime takes to fall from its start pitch to two thirds of it.
+const CHIME_RAMP_SECS: f32 = 0.09;
+
+/// Ratio between the chime's end and start pitch.
+const CHIME_PITCH_RATIO: f32 = 2.0 / 3.0;
+
+/// Triangle-wave chime voice: a short pitch-swept blip layered onto the mix on a track switch.
+struct ChimeVoice {
+    active: bool,
+    elapsed: f32,
+    start_freq: f32,
+    phase: f32,
+}
+
+impl ChimeVoice {
+    const fn new() -> Self {
+        Self {
+            active: false,
+            elapsed: 0.0,
+            start_freq: CHIME_START_FREQ_HZ,
+            phase: 0.0,
+        }
+    }
+
+    /// Starts the chime at its fixed pitch.
+    fn trigger(&mut self) {
+        self.start_freq = CHIME_START_FREQ_HZ;
+        self.elapsed = 0.0;
+        self.phase = 0.0;
+        self.active = true;
+    }
+
+    /// One mono sample of the chime and advances it; `0.0` when the voice is idle.
+    fn next_sample(&mut self, sample_rate: u32) -> f32 {
+        if !self.active || sample_rate == 0 {
+            return 0.0;
+        }
+        let t = self.elapsed;
+        if t >= CHIME_DURATION_SECS {
+            self.active = false;
+            return 0.0;
+        }
+
+        let ratio = (t / CHIME_RAMP_SECS).clamp(0.0, 1.0);
+        let freq = self.start_freq * CHIME_PITCH_RATIO.powf(ratio);
+        self.phase += freq / sample_rate as f32;
+        if self.phase >= 1.0 {
+            self.phase -= 1.0;
+        }
+        let triangle = 4.0 * (self.phase - 0.5).abs() - 1.0;
+
+        // Exponential envelope: fast attack, then a decay to (almost) silence.
+        let gain = if t < CHIME_ATTACK_SECS {
+            let k = t / CHIME_ATTACK_SECS;
+            ChimeVoice::lerp_exp(0.0001, CHIME_PEAK_GAIN, k)
+        } else {
+            let k = (t - CHIME_ATTACK_SECS) / (CHIME_DURATION_SECS - CHIME_ATTACK_SECS);
+            ChimeVoice::lerp_exp(CHIME_PEAK_GAIN, 0.0001, k)
+        };
+
+        self.elapsed += 1.0 / sample_rate as f32;
+        triangle * gain
+    }
+
+    /// Exponential interpolation between two positive gains (`k` in `0.0..=1.0`).
+    fn lerp_exp(from: f32, to: f32, k: f32) -> f32 {
+        let k = k.clamp(0.0, 1.0);
+        (from.ln() + (to.ln() - from.ln()) * k).exp()
+    }
+}
+
 /// Lock-free Single-Producer Single-Consumer (SPSC) ring buffer.
+///
+/// Ownership is strict: the producer only ever writes `write_pos` and `discard_until`, the
+/// consumer only ever writes `read_pos`. Clearing the buffer is a producer-side handshake —
+/// the producer publishes `discard_until` and the consumer jumps over the stale samples on its
+/// next callback — so a seek can never be undone by an in-flight audio callback that still holds
+/// an older `read_pos`.
 pub struct SpscRingBuffer {
     buffer: Box<[UnsafeCell<f32>]>,
     capacity: usize,
     mask: usize,
     read_pos: AtomicUsize,
     write_pos: AtomicUsize,
+    /// Monotonic producer-only mark: every sample written before it is stale.
+    discard_until: AtomicUsize,
 }
 
 unsafe impl Send for SpscRingBuffer {}
@@ -48,6 +142,7 @@ impl SpscRingBuffer {
             mask: cap - 1,
             read_pos: AtomicUsize::new(0),
             write_pos: AtomicUsize::new(0),
+            discard_until: AtomicUsize::new(0),
         }
     }
 
@@ -75,7 +170,13 @@ impl SpscRingBuffer {
 
     /// Reads audio samples from the buffer into the output slice.
     pub fn read(&self, out: &mut [f32]) -> usize {
-        let read = self.read_pos.load(Ordering::Relaxed);
+        let mut read = self.read_pos.load(Ordering::Relaxed);
+        // Honour a producer clear before sizing the read: a discard mark at or ahead of the
+        // consumer position (within one buffer length) means those samples must be skipped.
+        let discard = self.discard_until.load(Ordering::Acquire);
+        if discard != read && discard.wrapping_sub(read) <= self.capacity {
+            read = discard;
+        }
         let write = self.write_pos.load(Ordering::Acquire);
         let available = write.wrapping_sub(read);
         let count = out.len().min(available);
@@ -90,17 +191,84 @@ impl SpscRingBuffer {
         count
     }
 
-    /// Returns the number of available samples ready to be read.
+    /// Returns the number of samples the producer considers unread, used for free-space checks.
     pub fn available_read(&self) -> usize {
         let read = self.read_pos.load(Ordering::Relaxed);
         let write = self.write_pos.load(Ordering::Acquire);
         write.wrapping_sub(read)
     }
 
-    /// Clears all buffered samples.
-    pub fn clear(&self) {
+    /// Returns the samples the consumer will really read next: everything after the more
+    /// advanced of `read_pos` and `discard_until`. Used for the playback clock, so a backward
+    /// seek reports the new position immediately instead of counting the discarded samples.
+    pub fn effective_unread_samples(&self) -> usize {
+        let mut read = self.read_pos.load(Ordering::Acquire);
+        let discard = self.discard_until.load(Ordering::Acquire);
+        if discard != read && discard.wrapping_sub(read) <= self.capacity {
+            read = discard;
+        }
         let write = self.write_pos.load(Ordering::Acquire);
-        self.read_pos.store(write, Ordering::Release);
+        write.wrapping_sub(read).min(self.capacity)
+    }
+
+    /// Discards every buffered sample (producer side; never touches the consumer's `read_pos`).
+    ///
+    /// The consumer jumps its read cursor to `discard_until` on its next callback, so the samples
+    /// written right after this call are heard immediately instead of after the stale ones drain.
+    pub fn clear(&self) {
+        let write = self.write_pos.load(Ordering::Relaxed);
+        self.discard_until.store(write, Ordering::Release);
+    }
+}
+
+/// Samples per interleaved stereo frame in every decoded buffer.
+pub(crate) const STEREO_SAMPLES_PER_FRAME: usize = 2;
+
+/// Turns a raw seek target into a safe position: non-finite values become `0.0` and the result
+/// is clamped into `0.0..=duration` when the duration is known.
+pub(crate) fn sanitize_seek(position_secs: f32, duration_secs: f32) -> f32 {
+    if !position_secs.is_finite() {
+        return 0.0;
+    }
+    let target = position_secs.max(0.0);
+    if duration_secs.is_finite() && duration_secs > 0.0 {
+        target.min(duration_secs)
+    } else {
+        target
+    }
+}
+
+/// The last legal interleaved sample index of a stereo buffer: strictly below
+/// `samples.len()` so a frame's right channel always exists, and even so frames stay aligned.
+pub(crate) fn last_stereo_sample_index(samples_len: usize) -> usize {
+    let last_frame = samples_len.saturating_sub(1) / STEREO_SAMPLES_PER_FRAME;
+    last_frame * STEREO_SAMPLES_PER_FRAME
+}
+
+/// Converts a position in seconds into a frame-aligned interleaved sample index, clamped to
+/// `[0, last legal frame]` of a buffer of `samples_len` stereo samples.
+pub(crate) fn seek_sample_index(position_secs: f32, sample_rate: u32, samples_len: usize) -> usize {
+    if samples_len < STEREO_SAMPLES_PER_FRAME || sample_rate == 0 {
+        return 0;
+    }
+    let last_index = last_stereo_sample_index(samples_len);
+    let secs = if position_secs.is_finite() {
+        position_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let frame = (secs * sample_rate as f32) as usize;
+    (frame * STEREO_SAMPLES_PER_FRAME).min(last_index)
+}
+
+/// Interleaved sample count of whichever source the mixer is currently rendering.
+fn current_source_samples(track: &Option<DecodedAudio>, live: &Option<LivePerformance>) -> usize {
+    if let Some(track) = track {
+        track.samples.len()
+    } else if let Some(live) = live {
+        live.oke_audio.samples.len()
+    } else {
+        0
     }
 }
 
@@ -177,6 +345,33 @@ impl DecodedAudio {
             self.channels = 2;
             self.loop_start = self.loop_start.map(|s| s * 2);
             self.loop_end = self.loop_end.map(|s| s * 2);
+        }
+    }
+
+    /// Peak-normalizes the audio track to -1 dBFS (target peak 0.891) for single-track playback.
+    ///
+    /// Increases volume (gain clamped to [1.0, 8.0]) so quiet game BGM matches Live volume;
+    /// never attenuates tracks and preserves loop offsets.
+    pub fn normalize_loudness(&mut self) {
+        let mut peak: f32 = 0.0;
+        for &sample in &self.samples {
+            let abs = sample.abs();
+            if abs > peak {
+                peak = abs;
+            }
+        }
+
+        if peak <= 0.0 || !peak.is_finite() {
+            return;
+        }
+
+        let gain = (0.891 / peak).clamp(1.0, 8.0);
+        if (gain - 1.0).abs() < 1e-6 {
+            return;
+        }
+
+        for sample in &mut self.samples {
+            *sample *= gain;
         }
     }
 }
@@ -524,10 +719,16 @@ pub enum MixerCommand {
     Play,
     Pause,
     Stop,
-    Seek(f32),
+    /// Seek request; `seq` lets the mixer discard results computed for an older request.
+    Seek {
+        position_secs: f32,
+        seq: u64,
+    },
     SetVolume(f32),
     SetLoop(bool),
     SetOutputRate(u32),
+    /// Plays the procedural track-transition chime.
+    TriggerChime,
     UpdateLiveControls {
         mute_oke: bool,
         mute_vocals: bool,
@@ -544,6 +745,10 @@ pub struct SharedAudioStatus {
     pub track_title: Mutex<Option<String>>,
     pub loop_enabled: AtomicBool,
     pub track_ended: AtomicBool,
+    /// Monotonic count of seeks asked for by the UI thread.
+    pub seek_requested_seq: AtomicU64,
+    /// Highest seek request the mixer thread has actually applied.
+    pub seek_applied_seq: AtomicU64,
 }
 
 impl SharedAudioStatus {
@@ -556,6 +761,8 @@ impl SharedAudioStatus {
             track_title: Mutex::new(None),
             loop_enabled: AtomicBool::new(false),
             track_ended: AtomicBool::new(false),
+            seek_requested_seq: AtomicU64::new(0),
+            seek_applied_seq: AtomicU64::new(0),
         }
     }
 
@@ -799,8 +1006,26 @@ impl AudioEngine {
     }
 
     /// Seeks to a position in seconds.
+    ///
+    /// The target is sanitised and clamped here, the position read back by the UI jumps to it
+    /// immediately (so rapid rewinds chain correctly), and the request carries a monotonic
+    /// sequence number so a chunk the mixer computed for an older request can never overwrite it.
     pub fn seek(&self, position_secs: f32) {
-        let _ = self.tx_cmd.send(MixerCommand::Seek(position_secs));
+        let duration = self.status.duration_secs();
+        let target = sanitize_seek(position_secs, duration);
+        let seq = self
+            .status
+            .seek_requested_seq
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        self.status
+            .position_bits
+            .store(f32::to_bits(target), Ordering::Release);
+        self.status.track_ended.store(false, Ordering::Release);
+        let _ = self.tx_cmd.send(MixerCommand::Seek {
+            position_secs: target,
+            seq,
+        });
     }
 
     /// Sets playback volume in range [0.0, 3.0].
@@ -813,6 +1038,11 @@ impl AudioEngine {
     /// Toggles seamless track looping.
     pub fn set_loop(&self, enabled: bool) {
         let _ = self.tx_cmd.send(MixerCommand::SetLoop(enabled));
+    }
+
+    /// Asks the mixer to layer the short procedural transition chime onto the output.
+    pub fn trigger_transition_chime(&self) {
+        let _ = self.tx_cmd.send(MixerCommand::TriggerChime);
     }
 }
 
@@ -851,11 +1081,19 @@ fn run_mixer_thread(
 
     // Fade envelope for click-free track transitions
     let mut fade_factor = 1.0f32;
-    let mut fade_step = 1.0f32 / (output_sample_rate as f32 * 0.02).max(1.0); // 20ms fade
+    let mut fade_step = 1.0f32 / (output_sample_rate as f32 * TRANSITION_FADE_SECS).max(1.0);
     let mut pending_swap: Option<(Option<DecodedAudio>, Option<Box<LivePerformance>>, bool)> = None;
+    // Highest seek request already applied to `current_sample_idx`, and a target that arrived
+    // while a transition swap was still fading out (applied to the incoming track instead).
+    let mut applied_seek_seq: u64 = 0;
+    let mut pending_seek_secs: Option<f32> = None;
 
     let chunk_frames = 1024usize;
     let mut chunk_buf = vec![0.0f32; chunk_frames * 2];
+
+    // The transition chime lives on this worker thread: it is a few floats, so it can never
+    // stall the real-time output callback.
+    let mut chime = ChimeVoice::new();
 
     loop {
         // 1. Process commands
@@ -867,6 +1105,8 @@ fn run_mixer_thread(
                 } => {
                     audio.resample_to(output_sample_rate);
                     audio.ensure_stereo();
+                    // A new track invalidates any seek that was meant for the old one.
+                    pending_seek_secs = None;
 
                     if is_playing {
                         pending_swap = Some((Some(audio), None, autoplay));
@@ -894,6 +1134,8 @@ fn run_mixer_thread(
                 MixerCommand::LoadLive { mut live, autoplay } => {
                     live.oke_audio.resample_to(output_sample_rate);
                     live.oke_audio.ensure_stereo();
+                    // A new source invalidates any seek that was meant for the old one.
+                    pending_seek_secs = None;
 
                     for p in &mut live.performers {
                         if let Some(m) = &mut p.main_audio {
@@ -961,28 +1203,38 @@ fn run_mixer_thread(
                 MixerCommand::Stop => {
                     is_playing = false;
                     current_sample_idx = 0;
+                    pending_seek_secs = None;
                     ring.clear();
                     status
                         .position_bits
                         .store(f32::to_bits(0.0), Ordering::Relaxed);
                     *status.state.lock().unwrap() = PlaybackState::Stopped;
                 }
-                MixerCommand::Seek(pos_secs) => {
-                    let total_samples = if let Some(track) = &current_track {
-                        track.samples.len()
-                    } else if let Some(live) = &current_live {
-                        live.oke_audio.samples.len()
-                    } else {
-                        0
-                    };
+                MixerCommand::Seek { position_secs, seq } => {
+                    applied_seek_seq = seq;
+                    status.seek_applied_seq.store(seq, Ordering::Release);
+                    status.track_ended.store(false, Ordering::Relaxed);
 
-                    if total_samples > 0 {
-                        let target_frame = (pos_secs * output_sample_rate as f32).max(0.0) as usize;
-                        current_sample_idx = (target_frame * 2).min(total_samples);
-                        ring.clear();
-                        status
-                            .position_bits
-                            .store(f32::to_bits(pos_secs), Ordering::Relaxed);
+                    let target = sanitize_seek(position_secs, status.duration_secs());
+                    if pending_swap.is_some() {
+                        // The incoming track has not started yet: remember the target so it
+                        // begins there instead of resetting to 0.0 when the swap commits.
+                        pending_seek_secs = Some(target);
+                    } else {
+                        let total_samples = current_source_samples(&current_track, &current_live);
+                        if total_samples > 0 {
+                            current_sample_idx =
+                                seek_sample_index(target, output_sample_rate, total_samples);
+                            ring.clear();
+                            // Re-ramp the gain so the jump cannot click.
+                            fade_factor = 0.0;
+                            let applied_secs = current_sample_idx as f32
+                                / STEREO_SAMPLES_PER_FRAME as f32
+                                / output_sample_rate as f32;
+                            status
+                                .position_bits
+                                .store(f32::to_bits(applied_secs), Ordering::Release);
+                        }
                     }
                 }
                 MixerCommand::SetVolume(v) => {
@@ -995,6 +1247,9 @@ fn run_mixer_thread(
                 MixerCommand::SetLoop(lp) => {
                     is_loop = lp;
                     status.loop_enabled.store(lp, Ordering::Relaxed);
+                }
+                MixerCommand::TriggerChime => {
+                    chime.trigger();
                 }
                 MixerCommand::SetOutputRate(new_rate) => {
                     if new_rate > 0 && new_rate != output_sample_rate {
@@ -1071,7 +1326,7 @@ fn run_mixer_thread(
                             || (track.loop_end.is_some()
                                 && current_sample_idx >= track.loop_end.unwrap())
                         {
-                            if is_loop || track.loop_start.is_some() {
+                            if is_loop {
                                 current_sample_idx = track.loop_start.unwrap_or(0);
                             } else {
                                 is_playing = false;
@@ -1238,15 +1493,28 @@ fn run_mixer_thread(
                 }
 
                 if generated_samples > 0 {
+                    if chime.active {
+                        for frame in chunk_buf[..generated_samples].chunks_exact_mut(2) {
+                            let blip = chime.next_sample(output_sample_rate);
+                            frame[0] = (frame[0] + blip).clamp(-1.0, 1.0);
+                            frame[1] = (frame[1] + blip).clamp(-1.0, 1.0);
+                        }
+                    }
+
                     ring.write(&chunk_buf[..generated_samples]);
-                    // Report audio the output device has already consumed:
-                    // samples still queued in the ring have not been heard yet.
-                    let played_frames =
-                        (current_sample_idx / 2).saturating_sub(ring.available_read() / 2);
+                    // Report audio the output device has already consumed: samples still queued
+                    // in the ring have not been heard yet, and samples the producer discarded
+                    // (a seek) never will be.
+                    let played_frames = (current_sample_idx / STEREO_SAMPLES_PER_FRAME)
+                        .saturating_sub(ring.effective_unread_samples() / STEREO_SAMPLES_PER_FRAME);
                     let played_secs = played_frames as f32 / output_sample_rate as f32;
-                    status
-                        .position_bits
-                        .store(f32::to_bits(played_secs), Ordering::Relaxed);
+                    // Never let a chunk computed for an older state overwrite the target of a
+                    // seek that is still in flight.
+                    if applied_seek_seq == status.seek_requested_seq.load(Ordering::Acquire) {
+                        status
+                            .position_bits
+                            .store(f32::to_bits(played_secs), Ordering::Release);
+                    }
                 }
 
                 if let Some((next_track, next_live, next_autoplay)) = pending_swap.take() {
@@ -1255,7 +1523,7 @@ fn run_mixer_thread(
                         ring.clear();
                         status
                             .position_bits
-                            .store(f32::to_bits(0.0), Ordering::Relaxed);
+                            .store(f32::to_bits(0.0), Ordering::Release);
 
                         if let Some(track) = next_track {
                             status
@@ -1272,6 +1540,23 @@ fn run_mixer_thread(
                             *status.track_title.lock().unwrap() = Some(live.title.clone());
                             current_live = Some(*live);
                             current_track = None;
+                        }
+
+                        // A seek that arrived during the fade belongs to the track that is
+                        // starting now, so the new song opens at that position instead of 0:00.
+                        if let Some(secs) = pending_seek_secs.take() {
+                            let total_samples =
+                                current_source_samples(&current_track, &current_live);
+                            let target = sanitize_seek(secs, status.duration_secs());
+                            current_sample_idx =
+                                seek_sample_index(target, output_sample_rate, total_samples);
+                            ring.clear();
+                            let applied_secs = current_sample_idx as f32
+                                / STEREO_SAMPLES_PER_FRAME as f32
+                                / output_sample_rate as f32;
+                            status
+                                .position_bits
+                                .store(f32::to_bits(applied_secs), Ordering::Release);
                         }
 
                         fade_factor = 0.0;
@@ -1511,5 +1796,84 @@ mod tests {
         );
         assert_eq!(performers[0].mode, SingingMode::Mute);
         assert!(performers[0].main_audio.is_none());
+    }
+
+    #[test]
+    fn spsc_clear_discards_stale_samples_and_preserves_post_clear_writes() {
+        // A producer-side clear must drop everything already buffered while the consumer
+        // keeps owning its read cursor, and samples written afterwards must arrive intact —
+        // this is the backward-seek path that used to resurrect ~0.68 s of old audio.
+        let ring = SpscRingBuffer::new(1024);
+        let stale: Vec<f32> = (0..200).map(|i| i as f32).collect();
+        ring.write(&stale);
+
+        ring.clear();
+        let post_seek: Vec<f32> = (0..64).map(|i| 1000.0 + i as f32).collect();
+        ring.write(&post_seek);
+
+        let mut out = [0.0f32; 64];
+        let read = ring.read(&mut out);
+        assert_eq!(read, 64);
+        assert_eq!(&out[..], &post_seek[..]);
+    }
+
+    #[test]
+    fn spsc_effective_unread_excludes_discarded_samples() {
+        // The playback clock must not count samples a seek already threw away, otherwise the
+        // reported position keeps showing the pre-seek timestamp.
+        let ring = SpscRingBuffer::new(1024);
+        let buffered: Vec<f32> = vec![0.5; 300];
+        ring.write(&buffered);
+        assert_eq!(ring.effective_unread_samples(), 300);
+
+        ring.clear();
+        assert_eq!(ring.effective_unread_samples(), 0);
+
+        ring.write(&vec![0.25; 40]);
+        assert_eq!(ring.effective_unread_samples(), 40);
+    }
+
+    #[test]
+    fn spsc_concurrent_clear_and_read_never_corrupts_bounds() {
+        // Interleaved clear/read/write cycles must never expose more than the buffer capacity
+        // and must never hand the consumer a sample written before the clear.
+        let ring = SpscRingBuffer::new(1024);
+        let mut out = [0.0f32; 128];
+
+        for round in 0..8 {
+            let chunk: Vec<f32> = (0..300).map(|i| (round * 1000 + i) as f32).collect();
+            ring.write(&chunk);
+            assert!(ring.available_read() <= ring.capacity);
+
+            // Consumer drains part of it, then a seek clears the rest mid-flight.
+            let _ = ring.read(&mut out);
+            ring.clear();
+            assert!(ring.effective_unread_samples() <= ring.capacity);
+
+            let fresh: Vec<f32> = (0..50).map(|i| 9000.0 + i as f32).collect();
+            ring.write(&fresh);
+            let read = ring.read(&mut out);
+            assert_eq!(read, 50);
+            assert_eq!(out[0], 9000.0);
+            assert_eq!(out[49], 9049.0);
+            assert!(ring.available_read() <= ring.capacity);
+        }
+    }
+
+    #[test]
+    fn seek_sample_index_stays_frame_aligned_and_in_bounds() {
+        // 1 s at 48 kHz stereo is 96 000 samples; the last legal index is the last whole frame
+        // minus one sample-free slot, so a frame's right channel always exists.
+        assert_eq!(seek_sample_index(0.5, 48_000, 96_000), 48_000);
+        assert_eq!(seek_sample_index(0.0, 48_000, 96_000), 0);
+        assert_eq!(seek_sample_index(-3.0, 48_000, 96_000), 0);
+        assert_eq!(seek_sample_index(f32::NAN, 48_000, 96_000), 0);
+        assert_eq!(seek_sample_index(9_999.0, 48_000, 96_000), 96_000 - 2);
+        assert_eq!(seek_sample_index(1.0, 48_000, 0), 0);
+        assert_eq!(seek_sample_index(1.0, 0, 96_000), 0);
+        // Every returned index is even, so stereo frames never start mid-pair.
+        for secs in [0.01f32, 0.33, 1.7, 12.5] {
+            assert_eq!(seek_sample_index(secs, 44_100, 44_100 * 20) % 2, 0);
+        }
     }
 }

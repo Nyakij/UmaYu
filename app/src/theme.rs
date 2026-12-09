@@ -45,6 +45,10 @@ pub mod gap {
 /// Corner radius of cards, panels and dialogs.
 pub const RADIUS: u8 = 12;
 
+/// Alpha of the accent that fills a selected row (and any egui selection), dark then light.
+/// Text drawn on that fill must be picked with [`on_selection`] rather than being the accent.
+pub const SELECTION_TINT: (f32, f32) = (0.28, 0.22);
+
 /// Dark, light, or whatever Windows uses; saved as `theme` in settings.json.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -470,6 +474,40 @@ pub fn contrast(a: Color32, b: Color32) -> f32 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
+/// The accent-tinted text colour for a selected row.
+///
+/// A selected row is filled with the accent at [`SELECTION_TINT`], so the accent itself is no
+/// longer readable on it: in the darker Looks `accent_strong` equals the accent and lands at
+/// ~3.8–4.4:1. Pick the first of the theme's accent, link and text colours that clears WCAG AA
+/// against both backgrounds a row can sit on (a card and the striped table body).
+pub fn on_selection(p: Palette, dark: bool) -> Color32 {
+    let alpha = if dark {
+        SELECTION_TINT.0
+    } else {
+        SELECTION_TINT.1
+    };
+    let worst = |c: Color32| {
+        [p.surface, p.bg]
+            .into_iter()
+            .map(|bg| contrast(c, tint_over(p.accent, bg, alpha)))
+            .fold(f32::INFINITY, f32::min)
+    };
+    [p.accent_strong, p.link, p.text]
+        .into_iter()
+        .find(|c| worst(*c) >= 4.5)
+        .unwrap_or(p.text)
+}
+
+/// `fg` painted over `bg` at `alpha`, as egui's premultiplied fill composites it.
+fn tint_over(fg: Color32, bg: Color32, alpha: f32) -> Color32 {
+    let mix = |f: u8, b: u8| (f32::from(f) * alpha + f32::from(b) * (1.0 - alpha)).round() as u8;
+    Color32::from_rgb(
+        mix(fg.r(), bg.r()),
+        mix(fg.g(), bg.g()),
+        mix(fg.b(), bg.b()),
+    )
+}
+
 /// The palette for the theme `ui` is drawn in.
 pub fn pal(ui: &egui::Ui) -> Palette {
     palette(ui.visuals().dark_mode)
@@ -497,7 +535,13 @@ fn visuals(dark: bool) -> Visuals {
     v.window_corner_radius = CornerRadius::same(RADIUS);
     v.menu_corner_radius = CornerRadius::same(10);
     v.hyperlink_color = p.link;
-    v.selection.bg_fill = p.accent.gamma_multiply(if dark { 0.28 } else { 0.22 });
+    v.selection.bg_fill = p
+        .accent
+        .gamma_multiply(if dark {
+            SELECTION_TINT.0
+        } else {
+            SELECTION_TINT.1
+        });
     v.selection.stroke = Stroke::new(1.0, p.accent_strong);
 
     let r = CornerRadius::same(8);
@@ -532,7 +576,8 @@ fn visuals(dark: bool) -> Visuals {
 }
 
 /// Segoe UI (Windows' UI font) for text, Segoe UI Semibold for headings, then egui's own fonts,
-/// Segoe UI Symbol for ☆ ♪ ≠ ∞ ♡, and a Japanese font for event text. Falls back to egui's
+/// Segoe UI Symbol for ☆ ♪ ≠ ∞ ♡, Segoe UI Emoji for the newer pictographs (🧹, 🗑 …) that the
+/// symbol font has no glyph for, and a Japanese font for event text. Falls back to egui's
 /// defaults where a font is missing.
 fn install_fonts(ctx: &egui::Context) {
     let dir = std::env::var_os("WINDIR")
@@ -552,6 +597,7 @@ fn install_fonts(ctx: &egui::Context) {
     let semibold = load("Segoe UI Semibold", &["seguisb.ttf"]);
     let fallbacks: Vec<String> = [
         load("Segoe UI Symbol", &["seguisym.ttf"]),
+        load("Segoe UI Emoji", &["seguiemj.ttf"]),
         load("Japanese", &["YuGothR.ttc", "meiryo.ttc", "msgothic.ttc"]),
     ]
     .into_iter()
@@ -665,6 +711,27 @@ mod tests {
                     "text on the accent, {look:?} {}: {r:.2}",
                     if dark { "dark" } else { "light" }
                 );
+            }
+        }
+    }
+
+    /// Text drawn on a selected row must stay readable: the row is filled with the accent, so the
+    /// accent itself is not usable as its own text colour in the darker Looks.
+    #[test]
+    fn selected_row_text_passes_contrast() {
+        for look in Look::ALL {
+            for dark in [true, false] {
+                let p = palette_for(look, dark);
+                let alpha = if dark {
+                    SELECTION_TINT.0
+                } else {
+                    SELECTION_TINT.1
+                };
+                let c = on_selection(p, dark);
+                for bg in [p.surface, p.bg] {
+                    let r = contrast(c, tint_over(p.accent, bg, alpha));
+                    assert!(r >= 4.5, "{look:?} dark={dark}: {r:.2}");
+                }
             }
         }
     }

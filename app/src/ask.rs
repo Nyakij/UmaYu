@@ -2,16 +2,15 @@
 //! in `agent/`: it drafts plans, picks decks and skills, runs the race simulator, and saves plans
 //! and results once the user approves.
 //!
-//! Two backends. The Claude API: raw HTTP through Windows' curl.exe (Rust has no official
-//! Anthropic SDK, and TLS crates need a C compiler this toolchain lacks), streamed over SSE; the UI
+//! Two backends. The Claude API: native WinHTTP over SChannel (see `ai_security`), streamed over
+//! SSE in memory — no `curl.exe`, no temporary files, and the key never leaves the process; the UI
 //! thread runs the tools (they read and change App state) and a worker thread only does HTTP.
 //! OpenCode: `opencode run` with the same tools over MCP (`umayu.exe --mcp`), which writes its
 //! approvals, page requests and draft to the bridge folder this tab watches (`agent/bridge.rs`).
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Child;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -26,7 +25,6 @@ use crate::theme::{pal, size};
 use crate::ui_util::UiExt;
 use crate::ui_util::{badge, semibold, truncate};
 
-const API_URL: &str = "https://api.anthropic.com/v1/messages";
 /// Tool rounds per question: enough for plan → deck → skills → simulations → save.
 const MAX_TOOL_ROUNDS: u32 = 30;
 /// Wall-clock limit per question.
@@ -41,9 +39,10 @@ pub const MODELS: [(&str, &str, bool, bool); 3] = [
 pub const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 enum Auth {
-    ApiKey(String),
-    /// OAuth access token from `ant auth print-credentials --access-token`.
-    Bearer(String),
+    ApiKey(crate::ai_security::SecretString),
+    /// OAuth access token from `ant auth print-credentials --access-token`, when the user
+    /// explicitly allowed that fallback.
+    Bearer(crate::ai_security::SecretString),
 }
 
 /// One line of the chat.
@@ -73,8 +72,105 @@ pub(crate) enum ToolState {
 pub(crate) enum Backend {
     /// OpenCode with a free model: no key, no cost.
     OpenCode,
+    /// A model on the user's own PC, run through Ollama by OpenCode: nothing goes online.
+    Ollama,
     /// The Claude API with the user's key.
     ClaudeApi,
+}
+
+impl Backend {
+    /// The value kept in `ask_backend` in settings.json.
+    pub fn key(self) -> &'static str {
+        match self {
+            Backend::OpenCode => "opencode",
+            Backend::Ollama => "ollama",
+            Backend::ClaudeApi => "claude_api",
+        }
+    }
+
+    /// The backend a saved `ask_backend` names; anything unknown is the free one.
+    pub fn from_key(key: &str) -> Backend {
+        match key {
+            "ollama" => Backend::Ollama,
+            "claude_api" => Backend::ClaudeApi,
+            _ => Backend::OpenCode,
+        }
+    }
+}
+
+/// The local Ollama server, from Settings → AI assistant.
+pub(crate) struct OllamaState {
+    /// The native API base, normalized: no trailing `/` and no `/v1`.
+    pub base_url: String,
+    /// The URL box's text, saved when it loses focus.
+    pub url_input: String,
+    /// The bare tag, e.g. `qwen3:8b`.
+    pub model: String,
+    /// The context window to ask for; `0` is the model's own default (Auto).
+    pub num_ctx: u32,
+    /// What Test & Refresh found.
+    pub models: Vec<crate::ask_opencode::OllamaModelInfo>,
+    /// The probe Test & Refresh started.
+    pub probe_rx: Option<Receiver<crate::ask_opencode::OllamaProbeResult>>,
+    /// A capability probe for the model it was started for, so a stale answer is ignored.
+    pub caps_rx: Option<(String, Receiver<crate::ask_opencode::OllamaProbeResult>)>,
+    pub caps: Option<crate::ask_opencode::OllamaCapabilities>,
+    /// Why the last probe failed.
+    pub error: Option<String>,
+    /// A probe has finished once, so "no models" can be told apart from "not tested yet".
+    pub probed: bool,
+}
+
+impl OllamaState {
+    /// Probe the server in the background: its models, and the selected model's capabilities.
+    fn refresh(&mut self, ctx: &egui::Context) {
+        self.error = None;
+        self.probed = false;
+        let model = (!self.model.is_empty()).then(|| self.model.clone());
+        let wake = ctx.clone();
+        self.probe_rx = Some(crate::ask_opencode::probe(
+            self.base_url.clone(),
+            model,
+            move || wake.request_repaint(),
+        ));
+    }
+
+    /// Learn whether the selected model can call tools, once per model.
+    fn probe_caps(&mut self, ctx: &egui::Context) {
+        if self.model.is_empty() || self.caps_rx.is_some() {
+            return;
+        }
+        let wake = ctx.clone();
+        self.caps_rx = Some((
+            self.model.clone(),
+            crate::ask_opencode::probe(
+                self.base_url.clone(),
+                Some(self.model.clone()),
+                move || wake.request_repaint(),
+            ),
+        ));
+    }
+
+    /// The local model as OpenCode must be told about it.
+    fn caller(&self) -> crate::ask_opencode::OllamaUse<'_> {
+        crate::ask_opencode::OllamaUse {
+            base_url: &self.base_url,
+            model: &self.model,
+            num_ctx: self.num_ctx,
+        }
+    }
+}
+
+/// Start clearing UmaYu's own OpenCode session database on a background thread, because the run
+/// lock may be held by an OpenCode process that is still finishing. `%APPDATA%\UmaYu\opencode\
+/// data\opencode` is the only place touched.
+pub fn reset_session_db_async(wake: impl Fn() + Send + 'static) -> Receiver<Result<bool, String>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::ask_opencode::reset_session_db());
+        wake();
+    });
+    rx
 }
 
 pub(crate) struct OcState {
@@ -91,6 +187,8 @@ pub(crate) struct OcState {
     pub install_rx: Option<Receiver<crate::ask_opencode::InstallEvent>>,
     pub install_progress: u64,
     pub install_error: Option<String>,
+    /// The session-database reset running on a background thread, so the frame never waits.
+    pub reset_rx: Option<Receiver<Result<bool, String>>>,
     /// The bridge folder: when it was last scanned, the approvals already shown, the draft's
     /// time, and the plans/ files' times when the question started.
     pub scanned: Option<Instant>,
@@ -122,7 +220,8 @@ enum CallState {
 /// The response being streamed.
 struct Stream {
     rx: Receiver<StreamEvent>,
-    child: Arc<Mutex<Option<Child>>>,
+    /// Aborts the live TLS request when the user clicks Stop or the window closes.
+    cancel: crate::ai_security::WinHttpCancelHandle,
     /// Content block index → its turn (text or note).
     turns: HashMap<usize, usize>,
 }
@@ -130,6 +229,7 @@ struct Stream {
 pub(crate) struct AskState {
     pub backend: Backend,
     pub oc: OcState,
+    pub ollama: OllamaState,
     /// Full API transcript, append-only (thinking blocks stay valid).
     messages: Vec<Value>,
     pub(crate) turns: Vec<Turn>,
@@ -144,7 +244,19 @@ pub(crate) struct AskState {
     pub(crate) effort: usize,
     key_input: String,
     remember: bool,
-    saved_key: Option<String>,
+    /// The key from the Windows Credential Vault, held in RAM while the app runs.
+    saved_key: Option<crate::ai_security::SecretString>,
+    /// Where the key in use came from, for the Settings badge.
+    pub key_source: crate::ai_security::KeySource,
+    /// Why the vault refused a key, when it did: shown rather than swallowed.
+    pub key_error: Option<String>,
+    /// What TLS the last request negotiated.
+    pub last_tls: Option<crate::ai_security::TlsInfo>,
+    /// The `Verify key & TLS` job in flight.
+    pub verify_rx:
+        Option<Receiver<Result<(crate::ai_security::TlsInfo, String), (crate::ai_security::TlsInfo, String)>>>,
+    /// The last `Verify key & TLS` result, shown under its button in Settings.
+    pub verify_note: Option<(String, bool)>,
     status: Option<(String, bool)>,
     tokens_in: u64,
     tokens_out: u64,
@@ -170,11 +282,21 @@ const SUGGESTIONS: [&str; 4] = [
     "Which of my umas should I raise to Potential 5 first, and why?",
 ];
 
+/// The in-app Ollama guide's model suggestions: graphics memory, then what to pull. Guide text,
+/// not logic: the server's own models are discovered at runtime.
+const OLLAMA_GUIDE_MODELS: [(&str, &str); 3] = [
+    ("8 GB", "qwen3:8b"),
+    ("12–16 GB", "qwen3:14b or gpt-oss:20b"),
+    ("24 GB+", "qwen3:32b"),
+];
+
 impl AskState {
     pub fn new(root: Option<&Path>) -> Self {
-        let saved_key = crate::settings::get("api_key")
-            .and_then(|v| v.as_str().map(str::to_string))
-            .filter(|k| !k.is_empty());
+        // A key saved by an older build sat in plaintext here: it moves into the Windows
+        // Credential Vault (DPAPI) and the plaintext copy is deleted before anything else runs.
+        let stored = crate::ai_security::startup_key();
+        let saved_key = stored.key;
+        let key_source = stored.source;
         let exe = crate::ask_opencode::find_exe(root);
         let saved = |k: &str| crate::settings::get(k).and_then(|v| v.as_str().map(str::to_string));
         let flag = |k: &str| {
@@ -183,13 +305,29 @@ impl AskState {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
         };
-        let backend = match saved("ask_backend").as_deref() {
-            Some("claude_api") => Backend::ClaudeApi,
-            // Default to the free backend; if OpenCode isn't installed the tab offers the download.
-            _ => Backend::OpenCode,
-        };
+        let backend = Backend::from_key(&saved("ask_backend").unwrap_or_default());
+        let ollama_base_url =
+            crate::ask_opencode::normalize_base_url(&saved("ollama_base_url").unwrap_or_default());
+        let ollama_saved_model = saved("ollama_model").unwrap_or_default();
+        let ollama_model = crate::ask_opencode::ollama_tag(&ollama_saved_model).to_string();
+        let ollama_num_ctx = crate::settings::get("ollama_num_ctx")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(crate::ask_opencode::OLLAMA_DEFAULT_NUM_CTX);
         Self {
             backend,
+            ollama: OllamaState {
+                url_input: ollama_base_url.clone(),
+                base_url: ollama_base_url,
+                model: ollama_model,
+                num_ctx: ollama_num_ctx,
+                models: Vec::new(),
+                probe_rx: None,
+                caps_rx: None,
+                caps: None,
+                error: None,
+                probed: false,
+            },
             oc: OcState {
                 exe,
                 models: Vec::new(),
@@ -203,6 +341,7 @@ impl AskState {
                 install_rx: None,
                 install_progress: 0,
                 install_error: None,
+                reset_rx: None,
                 scanned: None,
                 plans_scanned: None,
                 shown: HashSet::new(),
@@ -222,6 +361,11 @@ impl AskState {
             key_input: String::new(),
             remember: false,
             saved_key,
+            key_source,
+            key_error: stored.error,
+            last_tls: None,
+            verify_rx: None,
+            verify_note: None,
             status: None,
             tokens_in: 0,
             tokens_out: 0,
@@ -241,27 +385,122 @@ impl AskState {
         if let Ok(k) = std::env::var("ANTHROPIC_API_KEY")
             && !k.trim().is_empty()
         {
-            return Some(Auth::ApiKey(k.trim().to_string()));
+            return Some(Auth::ApiKey(crate::ai_security::SecretString::new(
+                k.trim(),
+            )));
         }
-        if !self.key_input.trim().is_empty() {
-            return Some(Auth::ApiKey(self.key_input.trim().to_string()));
+        if let Ok(key) = crate::ai_security::validate_claude_api_key(&self.key_input) {
+            return Some(Auth::ApiKey(key));
         }
         if let Some(k) = &self.saved_key {
             return Some(Auth::ApiKey(k.clone()));
         }
-        ant_token().map(Auth::Bearer)
+        // Shelling out to another program is opt-in: not something this layer does behind the
+        // user's back.
+        if crate::ai_security::allow_ant_cli() {
+            return ant_token().map(|t| Auth::Bearer(crate::ai_security::SecretString::new(t)));
+        }
+        None
     }
 
-    fn auth_label(&self) -> &'static str {
-        if std::env::var("ANTHROPIC_API_KEY").is_ok_and(|k| !k.trim().is_empty()) {
-            "ANTHROPIC_API_KEY"
-        } else if !self.key_input.trim().is_empty() {
-            "key entered below"
-        } else if self.saved_key.is_some() {
-            "saved key"
-        } else {
-            "no key set yet"
+    /// The key's masked fingerprint for the vault badge: `sk-ant-…a9f2`.
+    pub fn key_hint(&self) -> Option<String> {
+        self.saved_key.as_ref().map(|k| k.masked_hint())
+    }
+
+    /// What the Ollama backend can honestly claim about privacy right now, and whether the model
+    /// still runs on this machine.
+    pub(crate) fn ollama_privacy(&self) -> (String, bool) {
+        // The shape check alone decides where the server is; `allow_remote` decides whether it may
+        // be used, not whether it is remote. A blocked address must never read as "local".
+        let local = crate::ask_opencode::validate_ollama_url(&self.ollama.base_url, true)
+            .map_or(false, |(_, local)| local);
+        if local {
+            return (
+                t!("🔒 Local: the model runs on this PC and nothing is sent online.").to_string(),
+                true,
+            );
         }
+        let allow_remote = crate::ai_security::ollama_allow_remote();
+        if !allow_remote {
+            (
+                tf!(
+                    "🌐 Remote Ollama at {} is blocked until you allow it in Settings → AI assistant.",
+                    self.ollama.base_url
+                ),
+                false,
+            )
+        } else if self.ollama.base_url.starts_with("https://") {
+            (
+                tf!(
+                    "🌐 Remote Ollama (HTTPS): {} — your prompts leave this PC.",
+                    self.ollama.base_url
+                ),
+                false,
+            )
+        } else {
+            (
+                tf!(
+                    "🌐 LAN / remote Ollama over HTTP: {} — unencrypted, and your prompts leave this PC.",
+                    self.ollama.base_url
+                ),
+                false,
+            )
+        }
+    }
+
+    /// One line naming what protects the active backend right now, and whether every switch is on.
+    pub(crate) fn security_posture(&self) -> (String, bool) {
+        let redaction = if crate::ai_security::redact_cloud_secrets() {
+            t!("secret redaction ON")
+        } else {
+            t!("secret redaction OFF")
+        };
+        match self.backend {
+            Backend::ClaudeApi => {
+                let storage = if self.saved_key.is_some() || self.key_source != crate::ai_security::KeySource::None {
+                    t!("DPAPI Credential Vault")
+                } else {
+                    t!("key in RAM only")
+                };
+                let tls = self
+                    .last_tls
+                    .as_ref()
+                    .map(|t| t.protocol.clone())
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| "WinHTTP TLS 1.3/1.2".to_string());
+                (
+                    tf!("{} · {} · zero temp files · {}", storage, tls, redaction),
+                    crate::ai_security::redact_cloud_secrets(),
+                )
+            }
+            Backend::Ollama => {
+                let (_, local) = self.ollama_privacy();
+                if local {
+                    (t!("Loopback-only local isolation").to_string(), true)
+                } else {
+                    (tf!("Remote Ollama server · {}", redaction), false)
+                }
+            }
+            Backend::OpenCode => (
+                tf!(
+                    "Read-only sandbox · env keys scrubbed · signed MCP bridge · {}",
+                    redaction
+                ),
+                crate::ai_security::redact_cloud_secrets(),
+            ),
+        }
+    }
+
+    /// Wipes every copy of the key this tab holds: the vault copy in RAM, the typed buffer and the
+    /// pending verification. Called by Lock & clear and on exit.
+    pub fn wipe_secrets(&mut self) {
+        crate::ai_security::SecretString::zeroize_string(&mut self.key_input);
+        self.saved_key = None;
+        self.remember = false;
+        self.verify_rx = None;
+        self.verify_note = None;
+        self.last_tls = None;
     }
 
     /// Whether a Write tool may run without the approval card.
@@ -321,6 +560,8 @@ pub(crate) enum StreamEvent {
     /// The whole message: content, stop_reason, usage, model, and `invalid_inputs` (tool use id →
     /// the raw input that wasn't valid JSON).
     Done(Result<Value, String>),
+    /// What the socket negotiated, once the handshake has happened.
+    Tls(crate::ai_security::TlsInfo),
 }
 
 /// The message as the SSE events build it.
@@ -450,7 +691,7 @@ impl Acc {
                 self.error = Some(
                     data["error"]["message"]
                         .as_str()
-                        .unwrap_or("The API reported an error.")
+                        .unwrap_or(t!("The API reported an error."))
                         .to_string(),
                 )
             }
@@ -461,7 +702,7 @@ impl Acc {
 
     fn finish(mut self) -> Result<Value, String> {
         if let Some(e) = self.error {
-            return Err(format!("API error: {e}"));
+            return Err(tf!("API error: {}", e));
         }
         let details = self.usage.remove("stop_details").unwrap_or(Value::Null);
         Ok(json!({
@@ -475,13 +716,17 @@ impl Acc {
     }
 }
 
-/// POST the body with curl.exe and stream the answer back. Headers go through a temp file so the
-/// key isn't on a command line.
+/// POST the body over WinHTTP and stream the answer back.
+///
+/// Everything happens on this worker thread and in memory: the host and path come from
+/// `ai_security`, the header block is wiped right after it is sent, and the SSE bytes are parsed
+/// here into the same [`Acc`] the UI drains. Cancelling closes the request handle, so the socket
+/// is gone the moment the user clicks Stop.
 fn stream_request(
     body: Value,
     auth: Auth,
     betas: Vec<&'static str>,
-    child: Arc<Mutex<Option<Child>>>,
+    cancel: crate::ai_security::WinHttpCancelHandle,
     tx: Sender<StreamEvent>,
     wake: impl Fn() + Send + 'static,
 ) {
@@ -490,113 +735,83 @@ fn stream_request(
             let _ = tx.send(e);
             wake();
         };
-        let tmp = std::env::temp_dir();
-        let stamp = format!(
-            "umalord-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        );
-        let body_path = tmp.join(format!("{stamp}.json"));
-        let head_path = tmp.join(format!("{stamp}.hdr"));
-        let mut headers = vec![
-            "content-type: application/json".to_string(),
-            "anthropic-version: 2023-06-01".to_string(),
-        ];
-        let mut betas = betas;
-        match &auth {
-            Auth::ApiKey(k) => headers.push(format!("x-api-key: {k}")),
-            Auth::Bearer(t) => {
-                headers.push(format!("authorization: Bearer {t}"));
-                betas.push("oauth-2025-04-20");
-            }
-        }
-        if !betas.is_empty() {
-            headers.push(format!("anthropic-beta: {}", betas.join(",")));
-        }
+        let mut acc = Acc::default();
         let result = (|| -> Result<Value, String> {
-            std::fs::write(&body_path, body.to_string()).map_err(|e| e.to_string())?;
-            std::fs::write(&head_path, headers.join("\n")).map_err(|e| e.to_string())?;
-            let mut cmd = std::process::Command::new("curl.exe");
-            cmd.args([
-                "-sS",
-                "-N",
-                "--max-time",
-                "900",
-                "-X",
-                "POST",
-                API_URL,
-                "-H",
-                &format!("@{}", head_path.display()),
-                "--data-binary",
-                &format!("@{}", body_path.display()),
-                "-w",
-                "\n%{http_code}",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-            hidden(&mut cmd);
-            let mut proc = cmd
-                .spawn()
-                .map_err(|e| format!("couldn't run curl.exe: {e}"))?;
-            let stdout = proc.stdout.take();
-            let mut stderr = proc.stderr.take();
-            *child.lock().unwrap_or_else(|p| p.into_inner()) = Some(proc);
-            let mut acc = Acc::default();
-            let mut other = String::new();
-            for line in BufReader::new(stdout.ok_or("no output from curl")?)
-                .lines()
-                .map_while(Result::ok)
-            {
-                if let Some(d) = line.strip_prefix("data:") {
-                    if let Ok(v) = serde_json::from_str::<Value>(d.trim()) {
+            let secret = match auth {
+                Auth::ApiKey(key) => crate::ai_security::AuthKind::ApiKey(key),
+                Auth::Bearer(token) => crate::ai_security::AuthKind::Bearer(token),
+            };
+            let request = crate::ai_security::Request {
+                path: crate::ai_security::PATH_MESSAGES,
+                body: Some(body.to_string()),
+                auth: secret,
+                betas,
+            };
+            let mut failure: Option<String> = None;
+            let (response, error_body) = crate::ai_security::stream(request, &cancel, |data| {
+                if data.is_empty() || data == "[DONE]" {
+                    return;
+                }
+                match serde_json::from_str::<Value>(data) {
+                    Ok(v) => {
                         for e in acc.apply(&v) {
                             send(e);
                         }
                     }
-                } else if !line.starts_with("event:") && !line.trim().is_empty() {
-                    other.push_str(&line);
-                    other.push('\n');
+                    Err(e) => {
+                        if failure.is_none() {
+                            failure = Some(tf!("couldn't read the API's stream: {}", e));
+                        }
+                    }
                 }
+            })?;
+            if let Some(failure) = failure {
+                return Err(failure);
             }
-            let mut err = String::new();
-            if let Some(e) = stderr.as_mut() {
-                let _ = e.read_to_string(&mut err);
-            }
-            let status = child
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .take()
-                .and_then(|mut p| p.wait().ok());
-            let Some(status) = status else {
-                return Err("Stopped.".into());
-            };
-            if !status.success() {
-                return Err(format!("curl failed: {}", err.trim()));
-            }
-            let (json_text, code) = other
-                .trim_end()
-                .rsplit_once('\n')
-                .map_or(("", other.trim()), |(a, b)| (a, b.trim()));
-            if code != "200" {
-                let msg = serde_json::from_str::<Value>(json_text)
+            if !response.ok() {
+                let message = serde_json::from_str::<Value>(&error_body)
                     .ok()
                     .and_then(|v| v["error"]["message"].as_str().map(String::from))
-                    .unwrap_or_else(|| "unknown error".into());
-                return Err(format!("API error {code}: {msg}"));
+                    .unwrap_or_else(|| t!("unknown error").into());
+                // The server's own words can quote the request back: redact before they reach the
+                // chat or a log.
+                return Err(tf!(
+                    "API error {}: {}",
+                    response.status,
+                    crate::ai_security::redact_secrets(&message)
+                ));
             }
+            send(StreamEvent::Tls(response.tls.clone()));
             acc.finish()
         })();
-        let _ = std::fs::remove_file(&body_path);
-        let _ = std::fs::remove_file(&head_path);
         send(StreamEvent::Done(result));
     });
 }
 
 // ---------------------------------------------------------------------------
 // The conversation
+
+/// The language the assistant must answer in, as a person names it ("Vietnamese (Tiếng Việt)").
+pub(crate) fn response_language_label(lang: crate::lang::Lang) -> &'static str {
+    match lang {
+        crate::lang::Lang::En => "English",
+        crate::lang::Lang::Vi => "Vietnamese (Tiếng Việt)",
+    }
+}
+
+/// The response-language rules for every backend: the language itself, the vocabulary the app
+/// keeps English (see the top of `lang.rs`) and the translated claim labels. AI-facing text, so
+/// it stays English whatever the UI language is.
+pub(crate) fn ai_language_instruction(lang: crate::lang::Lang) -> &'static str {
+    match lang {
+        crate::lang::Lang::En => {
+            "Answer in clear, plain English. Keep the game's proper nouns (uma, outfit, support card, skill, race and course names) and the community's standard terms (Speed, Stamina, Power, Guts, Wit, Turf, Dirt, Front/Pace/Late/End, CM, Team Trials, LoH, LB/MLB, SP, spark, meta) in English, and label every claim as data, simulation, community meta or opinion."
+        }
+        crate::lang::Lang::Vi => {
+            "Answer in natural, clear Vietnamese (Tiếng Việt). Keep the game's proper nouns (uma, outfit, support card, skill, race and course names) and the community's standard terms (Speed, Stamina, Power, Guts, Wit, Turf, Dirt, Front/Pace/Late/End, CM, Team Trials, LoH, LB/MLB, SP, spark, meta) in English, and translate the claim labels as dữ liệu, mô phỏng, meta cộng đồng and nhận định."
+        }
+    }
+}
 
 impl App {
     fn system_prompt(&self) -> String {
@@ -618,11 +833,15 @@ impl App {
                 c.level
             ));
         }
+        let lang_name = response_language_label(crate::lang::current());
+        let rule = ai_language_instruction(crate::lang::current());
         format!(
             "You are the UmaYu assistant inside the user's desktop app for Uma Musume: Pretty Derby (Global/English server). Today is {today}.\n\
              You answer questions about this account (its umas and support cards, what to train and why, decks, skills, parents and sparks, and goals such as \
              Team Trials, Champions Meeting, parent runs and League of Heroes), and you can work the app: draft career plans, choose trainees, decks and skills, \
              run the race simulator, and save plans and results once the user approves.\n\n\
+             Response language: {lang_name}. {rule}\n\
+             The <app_state> note names the response language again on every question, and the latest one wins: the user can switch Settings → Appearance → Language mid-conversation.\n\n\
              How to work:\n\
              - Use the tools for every game fact (aptitudes, growth, skill effects, card effects, events). Don't state game numbers from memory; if a tool can't confirm something, say it's unverified.\n\
              - Recommend owned umas and cards first. Read support effects at the owned level, not max level. A support card can't go in the deck of its own character, and a deck holds one card per character plus one borrowed friend card.\n\
@@ -647,7 +866,8 @@ impl App {
     }
 
     /// Where the user is in the app, sent with each question (appended, so the cache and the
-    /// thinking blocks stay valid).
+    /// thinking blocks stay valid). The response language rides along here too: the cached system
+    /// prompt can't be rewritten mid-conversation, so the newest note has the final word.
     fn app_state_note(&self) -> String {
         let page = match self.tab {
             crate::Tab::Career => format!("Career → {}", self.career_tab.info().1),
@@ -671,8 +891,10 @@ impl App {
             None => format!("'{}' (no trainee yet)", p.title),
         };
         format!(
-            "<app_state>Page before the question: {page}. Working plan in the Planner: {plan}. Today: {}.</app_state>",
-            crate::ui_util::today()
+            "<app_state>Page before the question: {page}. Working plan in the Planner: {plan}. Today: {today}. Response language: {lang_name}. {rule}</app_state>",
+            today = crate::ui_util::today(),
+            lang_name = response_language_label(crate::lang::current()),
+            rule = ai_language_instruction(crate::lang::current()),
         )
     }
 
@@ -683,7 +905,11 @@ impl App {
             return;
         }
         let Some(auth) = self.ask.auth() else {
-            self.ask.status = Some(("No API key. Set ANTHROPIC_API_KEY, enter one in ⚙ Settings → AI assistant, or log in with the ant CLI.".into(), true));
+            self.ask.status = Some((
+                t!("No API key. Set ANTHROPIC_API_KEY, enter one in ⚙ Settings → AI assistant, or log in with the ant CLI.")
+                    .into(),
+                true,
+            ));
             return;
         };
         if self.ask.system.is_none() {
@@ -714,14 +940,14 @@ impl App {
             betas.push("server-side-fallback-2026-07-01");
         }
         let (tx, rx) = channel();
-        let child: Arc<Mutex<Option<Child>>> = Default::default();
+        let cancel = crate::ai_security::WinHttpCancelHandle::default();
         let wake = ctx.clone();
-        stream_request(body, auth, betas, child.clone(), tx, move || {
+        stream_request(body, auth, betas, cancel.clone(), tx, move || {
             wake.request_repaint()
         });
         self.ask.stream = Some(Stream {
             rx,
-            child,
+            cancel,
             turns: HashMap::new(),
         });
         self.ask.status = None;
@@ -791,9 +1017,36 @@ impl App {
     }
 
     pub(crate) fn ask_poll(&mut self, ctx: &egui::Context) {
+        self.verify_poll(ctx);
         self.opencode_poll(ctx);
         self.stream_poll(ctx);
         self.advance_calls(ctx);
+    }
+
+    /// Take the `Verify key & TLS` answer when it lands.
+    fn verify_poll(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.ask.verify_rx else {
+            return;
+        };
+        let Ok(outcome) = rx.try_recv() else {
+            return;
+        };
+        self.ask.verify_rx = None;
+        match outcome {
+            Ok((tls, detail)) => {
+                self.ask.last_tls = Some(tls);
+                self.ask.verify_note = Some((detail.clone(), false));
+                self.ask.status = Some((detail, false));
+            }
+            Err((tls, detail)) => {
+                if !tls.protocol.is_empty() {
+                    self.ask.last_tls = Some(tls);
+                }
+                self.ask.verify_note = Some((detail.clone(), true));
+                self.ask.status = Some((detail, true));
+            }
+        }
+        ctx.request_repaint();
     }
 
     fn stream_poll(&mut self, ctx: &egui::Context) {
@@ -807,6 +1060,7 @@ impl App {
                     let label = crate::agent::find(&name).map_or(name, |s| s.label.to_string());
                     self.ask.activity.push(tf!("Preparing: {}", label));
                 }
+                StreamEvent::Tls(info) => self.ask.last_tls = Some(info),
                 StreamEvent::Done(result) => {
                     self.ask.stream = None;
                     match result {
@@ -966,8 +1220,13 @@ impl App {
         }
         let mut calls = std::mem::take(&mut self.ask.calls);
         let answer = self.ask.answer.take();
+        // A tool's output goes back to the model: whatever it read (a note, a plan, a file) is
+        // scrubbed on the way out, so a key pasted into a note never reaches a cloud model.
+        let privacy = self.privacy_options();
         for i in 0..calls.len() {
-            let result = |c: &Call, out: &ToolOut| json!({"type": "tool_result", "tool_use_id": c.id, "is_error": out.is_error, "content": out.text});
+            let result = |c: &Call, out: &ToolOut| {
+                json!({"type": "tool_result", "tool_use_id": c.id, "is_error": out.is_error, "content": privacy.apply(&out.text)})
+            };
             loop {
                 let next = match &calls[i].state {
                     CallState::Ready(_) => break,
@@ -1038,6 +1297,21 @@ impl App {
             .ask
             .started
             .is_some_and(|s| s.elapsed() > QUESTION_LIMIT);
+        // The spending guard: a runaway reply or tool loop stops here rather than at the API's
+        // bill. `0` disables the cap.
+        let cap = crate::ai_security::session_token_cap();
+        let spent = self.ask.tokens_in + self.ask.tokens_out;
+        if cap > 0 && spent >= cap {
+            self.ask.status = Some((
+                tf!(
+                    "Stopped at the {} token session cap. Raise the cap in Settings → AI assistant, or start a new conversation.",
+                    cap
+                ),
+                true,
+            ));
+            self.finish_question(ctx);
+            return;
+        }
         if self.ask.rounds >= MAX_TOOL_ROUNDS || over_time {
             // The transcript stays valid: the next question joins these tool results.
             self.ask.status = Some((
@@ -1066,9 +1340,7 @@ impl App {
     /// results, so the transcript stays valid).
     fn stop_answer(&mut self, ctx: &egui::Context) {
         if let Some(s) = self.ask.stream.take() {
-            if let Some(mut c) = s.child.lock().unwrap_or_else(|p| p.into_inner()).take() {
-                let _ = c.kill();
-            }
+            s.cancel.cancel();
             // Drop what streamed of the unfinished turn: it never reached the transcript.
             let mut gone: Vec<usize> = s.turns.values().copied().collect();
             gone.sort_unstable();
@@ -1117,17 +1389,29 @@ impl App {
         self.finish_question(ctx);
     }
 
-    /// Kill the request and OpenCode, if running (the window is closing).
+    /// Abort the request in flight and kill OpenCode, if running (the window is closing).
     pub(crate) fn stop_ask_processes(&mut self) {
-        let children = [
-            self.ask.stream.as_ref().map(|s| s.child.clone()),
-            Some(self.ask.oc.child.clone()),
-        ];
-        for child in children.into_iter().flatten() {
-            if let Some(mut c) = child.lock().unwrap_or_else(|p| p.into_inner()).take() {
-                let _ = c.kill();
-            }
+        if let Some(s) = self.ask.stream.take() {
+            s.cancel.cancel();
         }
+        if let Some(mut c) = self
+            .ask
+            .oc
+            .child
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            let _ = c.kill();
+        }
+        // The key and everything typed around it goes with the window.
+        self.ask.wipe_secrets();
+    }
+
+    /// What a cloud model may be told, from Settings → AI assistant: secrets and local paths
+    /// scrubbed before anything leaves the app, plus the trainer's name when asked to hide it.
+    fn privacy_options(&self) -> crate::ai_security::PrivacyOptions {
+        crate::ai_security::PrivacyOptions::from_settings(|| self.profile_name())
     }
 
     pub(crate) fn submit_question(&mut self, ctx: &egui::Context, q: String) {
@@ -1136,13 +1420,15 @@ impl App {
         self.ask.status = None;
         self.agent.sims = 0;
         self.agent.open_after = None;
-        if self.ask.backend == Backend::OpenCode {
+        if matches!(self.ask.backend, Backend::OpenCode | Backend::Ollama) {
             self.send_opencode(ctx, q);
             return;
         }
+        // The question travels scrubbed; the chat keeps exactly what the user typed.
+        let privacy = self.privacy_options();
         let blocks = [
-            json!({"type": "text", "text": q}),
-            json!({"type": "text", "text": self.app_state_note()}),
+            json!({"type": "text", "text": privacy.apply(&q)}),
+            json!({"type": "text", "text": privacy.apply(&self.app_state_note())}),
         ];
         // After a refusal or a stopped tool loop the transcript already ends with a user message;
         // add the question to it rather than starting a second one.
@@ -1202,6 +1488,37 @@ impl App {
             ));
             return;
         };
+        // A local model is only reachable through OpenCode, which needs to be told which one.
+        let local = self.ask.backend == Backend::Ollama;
+        if local && self.ask.ollama.model.trim().is_empty() {
+            self.ask.status = Some((
+                t!("No Ollama model selected yet: open Settings → AI assistant, then Test & Refresh models.")
+                    .into(),
+                true,
+            ));
+            return;
+        }
+        // Whether the model actually runs here: a saved URL is re-checked before every question,
+        // so a server that isn't this machine never receives the prompt unless the user opted in.
+        let mut loopback = true;
+        if local {
+            match crate::ask_opencode::validate_ollama_url(
+                &self.ask.ollama.base_url,
+                crate::ai_security::ollama_allow_remote(),
+            ) {
+                Ok((url, is_loopback)) => {
+                    loopback = is_loopback;
+                    if url != self.ask.ollama.base_url {
+                        crate::settings::set("ollama_base_url", json!(url));
+                        self.ask.ollama.base_url = url;
+                    }
+                }
+                Err(e) => {
+                    self.ask.status = Some((e, true));
+                    return;
+                }
+            }
+        }
         self.write_digest();
         let bridge = crate::agent::bridge::dir();
         if let Some(dir) = &bridge {
@@ -1215,15 +1532,39 @@ impl App {
         self.ask.oc.plans_before = self.plan_times();
         let ctx = ctx.clone();
         self.ask.oc.answer_open = false;
-        let mcp = std::env::current_exe()
-            .ok()
-            .map(|exe| crate::ask_opencode::mcp_config(&exe, &root, bridge.as_deref()));
+        let lang = crate::lang::current();
+        let local_config = local.then(|| self.ask.ollama.caller());
+        // A loopback Ollama is the one backend whose prompt leaves the app unchanged; OpenCode's
+        // free models are cloud models, and so is an Ollama server the user pointed elsewhere.
+        let question = if local && loopback {
+            q
+        } else {
+            self.privacy_options().apply(&q)
+        };
+        let mcp = std::env::current_exe().ok().map(|exe| {
+            crate::ask_opencode::opencode_config(
+                &exe,
+                &root,
+                bridge.as_deref(),
+                local_config.as_ref(),
+                lang,
+            )
+        });
+        let model = if local {
+            format!(
+                "ollama/{}",
+                crate::ask_opencode::ollama_tag(&self.ask.ollama.model)
+            )
+        } else {
+            self.ask.oc.model.clone()
+        };
         self.ask.oc.rx = Some(crate::ask_opencode::ask(
             exe,
             root,
-            self.ask.oc.model.clone(),
+            model,
             self.ask.oc.session.clone(),
-            q,
+            // The language directive travels with the turn, so `Turn::User` keeps the clean text.
+            crate::ask_opencode::format_prompt_for_lang(&question, lang),
             mcp,
             self.ask.oc.child.clone(),
             move || ctx.request_repaint(),
@@ -1404,13 +1745,13 @@ impl App {
 
     /// Download card shown while OpenCode isn't installed.
     pub(crate) fn opencode_install_ui(&mut self, ui: &mut egui::Ui) {
-        use crate::ask_opencode::{RELEASE, ZIP_SIZE};
+        use crate::ask_opencode::{RELEASE, REPO_SLUG, ZIP_NAME, ZIP_SHA256, ZIP_SIZE};
         let p = pal(ui);
         let mb = |b: u64| b as f32 / 1_048_576.0;
         ui.label(semibold(t!("OpenCode isn't installed yet"), 16.0));
         ui.label(
             RichText::new(t!(
-                "It answers your questions for free, with no key and no account."
+                "It answers your questions for free, with no key and no account, and it is what runs a local Ollama model with UmaYu's own tools."
             ))
             .color(p.weak),
         );
@@ -1444,22 +1785,87 @@ impl App {
             ui.label(RichText::new(err).color(pal(ui).warn));
         }
         ui.add_space(4.0);
-        ui.label(
-            RichText::new(tf!("Official release {} from github.com/anomalyco/opencode. The app checks its SHA-256 against the published one before installing it to tools\\opencode.", RELEASE))
-                .size(11.5)
-                .color(p.weak),
-        );
+        egui::CollapsingHeader::new(t!("📦 Download source & integrity"))
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(tf!(
+                        "OpenCode CLI {} — the open-source runner behind opencode.ai, from github.com/{}. UmaYu uses it for the free OpenCode models and for local Ollama models.",
+                        RELEASE,
+                        REPO_SLUG
+                    ))
+                    .size(11.5)
+                    .color(p.weak),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(t!("Release page:")).size(11.5).color(p.weak));
+                    let url = crate::ask_opencode::release_tag_url();
+                    crate::ui_util::web_link(ui, &format!("anomalyco/opencode {RELEASE}"), &url);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(t!("Asset:")).size(11.5).color(p.weak));
+                    ui.label(RichText::new(ZIP_NAME).monospace().size(11.0));
+                    ui.label(RichText::new("·").size(11.5).color(p.weak));
+                    ui.label(RichText::new(t!("Installs to:")).size(11.5).color(p.weak));
+                    ui.label(RichText::new("tools\\opencode\\opencode.exe").monospace().size(11.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(t!("SHA-256:")).size(11.5).color(p.weak));
+                    let short: String = ZIP_SHA256.chars().take(16).collect();
+                    ui.label(RichText::new(format!("{short}…")).monospace().size(11.0))
+                        .on_hover_text(ZIP_SHA256);
+                    if ui
+                        .small_btn(t!("📋 Copy"))
+                        .on_hover_text(t!("Copy the full hash"))
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(ZIP_SHA256.to_string());
+                    }
+                });
+                ui.label(
+                    RichText::new(t!("The download is checked against this hash and size before opencode.exe is written: a mismatch installs nothing."))
+                        .size(11.0)
+                        .color(p.weak),
+                );
+            });
+        ui.add_space(4.0);
+        if ui
+            .small_btn(t!("🔄 Check again"))
+            .on_hover_text(t!(
+                "For an opencode.exe you downloaded from GitHub yourself, into tools\\opencode or onto PATH."
+            ))
+            .clicked()
+        {
+            let exe = crate::ask_opencode::find_exe(self.root.as_deref());
+            let found = exe.is_some();
+            self.ask.oc.exe = exe.clone();
+            if let (Some(exe), Some(root)) = (exe, self.root.clone()) {
+                self.ask.oc.models_rx = Some(crate::ask_opencode::list_models(exe, root));
+            }
+            self.ask.status = Some(if found {
+                (t!("OpenCode is installed. Ask away.").into(), false)
+            } else {
+                (
+                    t!("Still no opencode.exe in tools\\opencode or on PATH.").into(),
+                    true,
+                )
+            });
+        }
     }
 
     fn opencode_poll(&mut self, ctx: &egui::Context) {
         use crate::ask_opencode::{InstallEvent, OcEvent};
+        self.ollama_poll(ctx);
         if let Some(rx) = &self.ask.oc.install_rx {
             for e in rx.try_iter().collect::<Vec<_>>() {
                 match e {
                     InstallEvent::Progress(n) => self.ask.oc.install_progress = n,
                     InstallEvent::Done(Ok(exe)) => {
                         self.ask.oc.install_rx = None;
-                        self.ask.oc.models_rx = Some(crate::ask_opencode::list_models(exe.clone()));
+                        if let Some(root) = self.root.clone() {
+                            self.ask.oc.models_rx =
+                                Some(crate::ask_opencode::list_models(exe.clone(), root));
+                        }
                         self.ask.oc.exe = Some(exe);
                         self.ask.status =
                             Some((t!("OpenCode is installed. Ask away.").into(), false));
@@ -1470,6 +1876,23 @@ impl App {
                     }
                 }
             }
+        }
+        if let Some(rx) = &self.ask.oc.reset_rx
+            && let Ok(result) = rx.try_recv()
+        {
+            self.ask.oc.reset_rx = None;
+            self.ask.status = Some(match result {
+                Ok(true) => (
+                    t!("OpenCode session database reset. The next question starts a fresh conversation.")
+                        .to_string(),
+                    false,
+                ),
+                Ok(false) => (
+                    t!("OpenCode session database is already empty; nothing to reset.").to_string(),
+                    false,
+                ),
+                Err(e) => (e, true),
+            });
         }
         if let Some(rx) = &self.ask.oc.models_rx
             && let Ok(result) = rx.try_recv()
@@ -1496,6 +1919,15 @@ impl App {
         for e in events {
             match e {
                 OcEvent::Session(s) => self.ask.oc.session = Some(s),
+                OcEvent::SessionReset => {
+                    // The isolated database was moved aside, so the old session id is gone.
+                    self.ask.oc.session = None;
+                    self.ask.status = Some((
+                        t!("UmaYu's OpenCode session database was reset. The question ran again on a fresh database.")
+                            .into(),
+                        false,
+                    ));
+                }
                 OcEvent::Tool(t) => {
                     self.ask
                         .activity
@@ -1578,6 +2010,42 @@ impl App {
         self.bridge_poll(ctx, false);
     }
 
+    /// Take the Ollama probe's answer when it lands: the models found, or why none answered.
+    fn ollama_poll(&mut self, ctx: &egui::Context) {
+        let probed = self
+            .ask
+            .ollama
+            .probe_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(result) = probed {
+            let o = &mut self.ask.ollama;
+            o.probe_rx = None;
+            o.probed = true;
+            o.error = result.error;
+            o.models = result.models;
+            o.caps = result.capabilities;
+            if !o.models.iter().any(|m| m.name == o.model) {
+                o.model = o.models.first().map(|m| m.name.clone()).unwrap_or_default();
+            }
+            ctx.request_repaint();
+        }
+        let caps = self
+            .ask
+            .ollama
+            .caps_rx
+            .as_ref()
+            .and_then(|(tag, rx)| rx.try_recv().ok().map(|r| (tag.clone(), r)));
+        if let Some((tag, result)) = caps {
+            let o = &mut self.ask.ollama;
+            o.caps_rx = None;
+            if tag == o.model {
+                o.caps = result.capabilities;
+            }
+            ctx.request_repaint();
+        }
+    }
+
     // -----------------------------------------------------------------------
     // The tab
 
@@ -1596,6 +2064,20 @@ impl App {
             });
         egui::Panel::bottom("ask_input").resizable(false).frame(egui::Frame::new().inner_margin(Margin::symmetric(18, 10))).show(ui, |ui| {
             let busy = self.ask_busy();
+            // A free model whose provider logs or trains on prompts gets a warning right where the
+            // text is typed, not buried in Settings.
+            if self.ask.backend == Backend::OpenCode
+                && crate::ask_opencode::model_trains_on_data(&self.ask.oc.model)
+            {
+                ui.label(
+                    RichText::new(t!(
+                        "⚠ This model's provider may log or train on what you send: don't paste personal data."
+                    ))
+                    .size(12.5)
+                    .color(p.warn),
+                );
+                ui.add_space(4.0);
+            }
             egui::Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(8)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let edit = ui.add_sized(
@@ -1634,7 +2116,8 @@ impl App {
                 // Cap, never widen: set_max_width alone can make the column wider than the
                 // panel, and everything centred or wrapped in it then runs off screen.
                 ui.set_max_width(ui.available_width().min(920.0));
-                let needs_install = self.ask.backend == Backend::OpenCode && self.ask.oc.exe.is_none();
+                let needs_install = matches!(self.ask.backend, Backend::OpenCode | Backend::Ollama)
+                    && self.ask.oc.exe.is_none();
                 if self.ask.turns.is_empty() && needs_install {
                     ui.add_space(40.0);
                     ui.vertical_centered(|ui| {
@@ -1653,7 +2136,11 @@ impl App {
                             crate::ui_util::chibi(ui, 5, 110.0);
                         }
                         ui.label(semibold(t!("What do you want to know?"), 20.0));
-                        let who = if self.ask.backend == Backend::OpenCode { t!("A free model (via OpenCode)") } else { "Claude" };
+                        let who = match self.ask.backend {
+                            Backend::OpenCode => t!("A free model (via OpenCode)"),
+                            Backend::Ollama => t!("A model on your own PC (via Ollama)"),
+                            Backend::ClaudeApi => "Claude",
+                        };
                         ui.label(
                             RichText::new(tf!(
                                 "{} looks things up in your roster, the uma.guide data, your plans and results, labels what is data and what is opinion, and can build a plan and race it in the simulator. You can undo every change it makes.",
@@ -1661,12 +2148,21 @@ impl App {
                             ))
                             .color(p.weak),
                         );
+                        if self.ask.backend == Backend::Ollama {
+                            let (line, local) = self.ask.ollama_privacy();
+                            ui.label(
+                                RichText::new(line)
+                                    .size(12.5)
+                                    .color(if local { p.good } else { p.warn }),
+                            );
+                        }
                         ui.add_space(16.0);
                         ui.label(RichText::new(t!("Try one of these:")).size(12.5).color(p.weak));
                         for s in SUGGESTIONS {
                             let b = egui::Button::new(RichText::new(t!(s)).size(13.5)).wrap().corner_radius(CornerRadius::same(12)).min_size(vec2(w, 34.0));
                             if ui.add(b).clicked() {
-                                actions.push(ChatAction::Ask(s.to_string()));
+                                // Send the text the user sees and clicked, not the English key.
+                                actions.push(ChatAction::Ask(t!(s).to_string()));
                             }
                         }
                     });
@@ -1723,7 +2219,12 @@ impl App {
                 }
                 if let Some((msg, err)) = &self.ask.status {
                     ui.add_space(8.0);
-                    ui.label(RichText::new(msg).color(if *err { pal(ui).warn } else { pal(ui).good }));
+                    // Every status line is redacted on the way out: an error from a provider can
+                    // quote the request, and a key must never appear in the chat.
+                    ui.label(
+                        RichText::new(crate::ai_security::redact_secrets(msg))
+                            .color(if *err { pal(ui).warn } else { pal(ui).good }),
+                    );
                 }
                 ui.add_space(8.0);
             });
@@ -1934,6 +2435,14 @@ impl App {
                     .trim_start_matches("opencode/")
                     .to_string(),
             ),
+            Backend::Ollama => (
+                t!("🦙 Ollama · local model"),
+                if self.ask.ollama.model.is_empty() {
+                    t!("No Ollama model selected yet").to_string()
+                } else {
+                    self.ask.ollama.model.clone()
+                },
+            ),
             Backend::ClaudeApi => (
                 t!("🔑 Claude API · your key"),
                 MODELS[self.ask.model].1.to_string(),
@@ -1941,10 +2450,21 @@ impl App {
         };
         ui.label(semibold(who, 14.0));
         ui.label(RichText::new(detail).size(12.5).color(p.weak));
-        if self.ask.backend == Backend::OpenCode && self.ask.oc.exe.is_none() {
+        if matches!(self.ask.backend, Backend::OpenCode | Backend::Ollama)
+            && self.ask.oc.exe.is_none()
+        {
             ui.label(
                 RichText::new(t!(
                     "OpenCode isn't installed yet: the download is in the chat area."
+                ))
+                .size(12.5)
+                .color(p.warn),
+            );
+        }
+        if self.ask.backend == Backend::Ollama && self.ask.ollama.model.is_empty() {
+            ui.label(
+                RichText::new(t!(
+                    "Pick a local model in Settings → AI assistant, then Test & Refresh models."
                 ))
                 .size(12.5)
                 .color(p.warn),
@@ -1960,6 +2480,29 @@ impl App {
         {
             self.open_settings(crate::settings_page::SettingsPage::Ai);
         }
+        // The live security posture of the backend in use: one line, clickable into Settings.
+        let (posture, all_on) = self.ask.security_posture();
+        let tone = if all_on { p.good } else { p.warn };
+        if ui
+            .add(
+                egui::Button::new(RichText::new(format!("🛡 {posture}")).size(11.5).color(tone))
+                    .frame(false),
+            )
+            .on_hover_text(t!("Privacy & security: what this backend does with your data"))
+            .clicked()
+        {
+            self.open_settings(crate::settings_page::SettingsPage::Ai);
+        }
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(tf!(
+                "🌐 Response language: {}",
+                crate::lang::current().label()
+            ))
+            .size(12.5)
+            .color(p.weak),
+        )
+        .on_hover_text(t!("Follows Settings → Appearance → Language"));
         filter_heading(ui, t!("What it can do"));
         for line in [
             "📋 Draft plans, decks and skills: undo each from the chat",
@@ -1989,6 +2532,13 @@ impl App {
                     .size(11.5)
                     .color(p.weak),
             );
+        } else if s.backend == Backend::Ollama {
+            let (line, local) = s.ollama_privacy();
+            ui.label(
+                RichText::new(line)
+                    .size(11.5)
+                    .color(if local { p.weak } else { p.warn }),
+            );
         }
         if ui
             .add_enabled(!busy, egui::Button::new(t!("🗑 New conversation")))
@@ -2006,18 +2556,33 @@ impl App {
                 ui,
                 |ui| {
                     for a in &self.ask.activity {
-                        ui.label(RichText::new(truncate(a, 120)).small().monospace());
+                        ui.label(
+                            RichText::new(truncate(&crate::ai_security::redact_secrets(a), 120))
+                                .small()
+                                .monospace(),
+                        );
                     }
                 },
             );
         }
     }
 
-    pub(crate) fn opencode_settings(ui: &mut egui::Ui, s: &mut AskState) {
+    /// Settings → AI assistant, OpenCode backend: the free model's picker and data note. `root`
+    /// is the app folder, where `opencode models` must run to see the project's own providers.
+    /// `busy` is the Ask tab's state, so the session-database reset waits for the current answer.
+    pub(crate) fn opencode_settings(
+        ui: &mut egui::Ui,
+        s: &mut AskState,
+        root: Option<&Path>,
+        busy: bool,
+    ) {
         let p = pal(ui);
         let Some(exe) = s.oc.exe.clone() else { return };
         if s.oc.models.is_empty() && s.oc.models_rx.is_none() {
-            s.oc.models_rx = Some(crate::ask_opencode::list_models(exe.clone()));
+            s.oc.models_rx = Some(crate::ask_opencode::list_models(
+                exe.clone(),
+                root.unwrap_or(Path::new(".")).to_path_buf(),
+            ));
         }
         filter_heading(ui, t!("Model"));
         if s.oc.models_rx.is_some() && s.oc.models.is_empty() {
@@ -2073,7 +2638,10 @@ impl App {
         ui.add_space(4.0);
         if ui.small_btn(t!("🔄 Refresh models")).clicked() && s.oc.models_rx.is_none() {
             s.oc.models.clear();
-            s.oc.models_rx = Some(crate::ask_opencode::list_models(exe));
+            s.oc.models_rx = Some(crate::ask_opencode::list_models(
+                exe,
+                root.unwrap_or(Path::new(".")).to_path_buf(),
+            ));
         }
         ui.add_space(6.0);
         ui.label(
@@ -2084,6 +2652,228 @@ impl App {
             .size(11.5)
             .color(p.weak),
         );
+        if opencode_session_db_action(ui, busy) {
+            report_session_db_reset(s, ui.ctx());
+        }
+    }
+
+    /// Settings → AI assistant, Ollama backend: the server, its models, the context window, and
+    /// the connection guide. Every probe runs on a background thread and reports through
+    /// `ollama_poll`, so nothing here blocks a frame.
+    pub(crate) fn ollama_settings(ui: &mut egui::Ui, s: &mut AskState, busy: bool) {
+        let p = pal(ui);
+        let ctx = ui.ctx().clone();
+        // Read before the URL is drawn: the guard below decides whether the address may be saved.
+        let allow_remote = crate::ai_security::ollama_allow_remote();
+        let o = &mut s.ollama;
+        filter_heading(ui, t!("Server"));
+        ui.label(
+            RichText::new(t!(
+                "Ollama runs the model on this PC. UmaYu still uses OpenCode as its bridge, so your questions and the game data never go online."
+            ))
+            .size(12.0)
+            .color(p.weak),
+        );
+        ui.add_space(4.0);
+        let mut commit = false;
+        let mut test = false;
+        ui.horizontal(|ui| {
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut o.url_input)
+                    .hint_text(crate::ask_opencode::OLLAMA_DEFAULT_URL)
+                    .desired_width(230.0),
+            );
+            commit = r.lost_focus() && !ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let busy = o.probe_rx.is_some();
+            if ui
+                .add_enabled(!busy, egui::Button::new(t!("🔌 Test & Refresh models")))
+                .on_hover_text(t!("Lists the models installed on this server."))
+                .clicked()
+            {
+                test = true;
+            }
+            if ui
+                .small_btn(t!("↺ Reset"))
+                .on_hover_text(t!("Back to http://localhost:11434"))
+                .clicked()
+            {
+                o.url_input = crate::ask_opencode::OLLAMA_DEFAULT_URL.to_string();
+                commit = true;
+            }
+        });
+        if commit || test {
+            // A server URL is only accepted when it passes the guard: HTTP(S), no credentials, no
+            // query, and loopback unless the user has explicitly allowed a remote server.
+            match crate::ask_opencode::validate_ollama_url(&o.url_input, allow_remote) {
+                Ok((url, _loopback)) => {
+                    let changed = url != o.base_url || o.url_input != url;
+                    o.base_url = url.clone();
+                    o.url_input = url;
+                    if changed {
+                        crate::settings::set("ollama_base_url", json!(o.base_url));
+                        o.models.clear();
+                        o.caps = None;
+                    }
+                    if test || changed {
+                        o.refresh(&ctx);
+                    }
+                }
+                Err(e) => {
+                    o.url_input = o.base_url.clone();
+                    o.error = Some(e);
+                    o.probed = false;
+                }
+            }
+        }
+        ui.add_space(4.0);
+        let mut allow = allow_remote;
+        if ui
+            .checkbox(
+                &mut allow,
+                t!("Allow a non-localhost Ollama server (LAN or remote)"),
+            )
+            .on_hover_text(t!(
+                "Off by default: the model runs on this PC and nothing is sent online."
+            ))
+            .changed()
+        {
+            crate::ai_security::set_ollama_allow_remote(allow);
+            o.models.clear();
+            o.caps = None;
+            o.probe_rx = None;
+            o.probed = false;
+            o.error = None;
+        }
+        if !allow {
+            ui.label(
+                RichText::new(t!(
+                    "Only localhost, 127.0.0.1 and [::1] are accepted while this is off."
+                ))
+                .size(11.5)
+                .color(p.weak),
+            );
+        } else if !o.base_url.contains("localhost") {
+            ui.label(
+                RichText::new(t!(
+                    "⚠ A remote server receives your questions and your roster: allow it only on a machine you trust."
+                ))
+                .size(11.5)
+                .color(p.warn),
+            );
+        }
+        ui.add_space(6.0);
+        if o.probe_rx.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(t!("Contacting Ollama…")).size(12.5).color(p.weak));
+            });
+        } else if let Some(err) = o.error.as_deref() {
+            badge(ui, format!("✖ {}", truncate(err, 110)), p.bad);
+            ui.label(
+                RichText::new(t!(
+                    "Is Ollama installed and its server running? The guide below has the steps."
+                ))
+                .size(11.5)
+                .color(p.weak),
+            );
+        } else if o.probed {
+            badge(ui, tf!("✔ Connected · {} models", o.models.len()), p.good);
+        }
+        filter_heading(ui, t!("Model"));
+        if o.models.is_empty() {
+            ui.label(
+                RichText::new(if o.probed {
+                    t!("No models installed yet: pull one in a terminal (ollama pull qwen3:8b), then Test again.")
+                } else {
+                    t!("Test the server to list the models installed on it.")
+                })
+                .size(12.0)
+                .color(p.weak),
+            );
+        } else {
+            let rows: Vec<(String, String)> = o
+                .models
+                .iter()
+                .map(|m| (m.name.clone(), m.detail()))
+                .collect();
+            let current = (!o.model.is_empty()).then(|| o.model.clone());
+            let items = move || {
+                rows.into_iter()
+                    .map(|(name, detail)| (Some(name.clone()), name, detail))
+                    .collect()
+            };
+            let picked = crate::ui_util::search_combo(
+                ui,
+                "ollama_model",
+                o.model.clone(),
+                240.0,
+                items,
+                current.as_ref(),
+            );
+            if let Some(m) = picked {
+                if m != o.model {
+                    o.model = m;
+                    crate::settings::set("ollama_model", json!(o.model));
+                    o.caps = None;
+                    // A different model can't continue OpenCode's session.
+                    s.oc.session = None;
+                    o.probe_caps(&ctx);
+                }
+            }
+        }
+        if o.caps_rx.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new(t!("Checking what this model can do…"))
+                        .size(12.0)
+                        .color(p.weak),
+                );
+            });
+        } else if let Some(caps) = &o.caps {
+            if caps.tools {
+                badge(ui, t!("🔧 Tool calling: it can run UmaYu's tools"), p.good);
+            } else {
+                badge(
+                    ui,
+                    t!("⚠ No tool calling: it can answer, but not with UmaYu's tools"),
+                    p.warn,
+                );
+                ui.label(
+                    RichText::new(t!(
+                        "A model without tool calling can't look up your roster or run the simulator."
+                    ))
+                    .size(11.5)
+                    .color(p.weak),
+                );
+            }
+        }
+        filter_heading(ui, t!("Context window"));
+        let before = o.num_ctx;
+        let choices: Vec<(u32, String, &str)> = crate::ask_opencode::OLLAMA_NUM_CTX_CHOICES
+            .iter()
+            .map(|(label, tokens)| (*tokens, (*label).to_string(), ""))
+            .collect();
+        crate::ui_util::segmented(ui, &mut o.num_ctx, &choices);
+        if o.num_ctx != before {
+            crate::settings::set("ollama_num_ctx", json!(o.num_ctx));
+            s.oc.session = None;
+        }
+        ui.label(
+            RichText::new(if o.num_ctx == 0 {
+                t!("Auto: whatever the model was built with. A bigger window needs more memory.")
+            } else {
+                t!("A bigger window holds more of your plans and data, and needs more memory.")
+            })
+            .size(11.5)
+            .color(p.weak),
+        );
+        ui.add_space(10.0);
+        egui::CollapsingHeader::new(t!("📖 Guide: Connect Ollama to UmaYu"))
+            .show(ui, ollama_guide);
+        if opencode_session_db_action(ui, busy) {
+            report_session_db_reset(s, ui.ctx());
+        }
     }
 
     pub(crate) fn claude_api_settings(ui: &mut egui::Ui, s: &mut AskState) {
@@ -2105,13 +2895,36 @@ impl App {
         );
 
         filter_heading(ui, t!("API key"));
-        let key_label = s.auth_label();
-        let has_key = key_label != "no key set yet";
+        // The badge names where the key really is, never the key itself.
+        let source = if std::env::var("ANTHROPIC_API_KEY").is_ok_and(|k| !k.trim().is_empty()) {
+            crate::ai_security::KeySource::Environment
+        } else {
+            s.key_source.clone()
+        };
+        let has_key = s.saved_key.is_some() || !matches!(source, crate::ai_security::KeySource::None);
         badge(
             ui,
-            format!("{} {}", if has_key { "✔" } else { "✖" }, t!(key_label)),
-            if has_key { p.accent } else { pal(ui).warn },
+            format!(
+                "{} {}",
+                if has_key { "✔" } else { "✖" },
+                t!(source.describe())
+            ),
+            if has_key { p.good } else { p.warn },
         );
+        if let Some(hint) = s.key_hint() {
+            ui.label(
+                RichText::new(tf!("Key in the vault: {}", hint))
+                    .size(11.5)
+                    .color(p.weak),
+            );
+        }
+        if let Some(error) = &s.key_error {
+            ui.label(
+                RichText::new(tf!("The vault refused the saved key: {}", error))
+                    .size(11.5)
+                    .color(p.warn),
+            );
+        }
         ui.add_space(4.0);
         ui.add(
             egui::TextEdit::singleline(&mut s.key_input)
@@ -2119,27 +2932,165 @@ impl App {
                 .hint_text("sk-ant-…")
                 .desired_width(f32::INFINITY),
         );
-        ui.tick(&mut s.remember, t!("Remember on this PC"));
-        if s.remember && !s.key_input.trim().is_empty() && ui.button(t!("💾 Save key")).clicked()
-        {
-            let ok = crate::settings::set("api_key", json!(s.key_input.trim()));
-            if ok {
-                s.saved_key = Some(s.key_input.trim().to_string());
+        ui.horizontal(|ui| {
+            if ui.button(t!("💾 Save key")).clicked() && !s.key_input.trim().is_empty() {
+                match crate::ai_security::validate_claude_api_key(&s.key_input) {
+                    Ok(key) => {
+                        let stored = crate::ai_security::store_key(&key);
+                        match stored {
+                            // The typed copy has done its job: it does not stay in the widget.
+                            Ok(()) => {
+                                s.saved_key = Some(key);
+                                s.key_source = crate::ai_security::KeySource::Vault;
+                                s.key_error = None;
+                                s.status = Some((t!("Key saved to the Windows Credential Vault.").into(), false));
+                            }
+                            Err(e) => {
+                                // No plaintext fallback: a vault that refuses the key is reported,
+                                // never worked around by writing the key to a file.
+                                s.key_error = Some(e.clone());
+                                s.status = Some((tf!("Couldn't save the key: {}", e), true));
+                            }
+                        }
+                        crate::ai_security::SecretString::zeroize_string(&mut s.key_input);
+                    }
+                    Err(problem) => {
+                        s.status = Some((tf!("That isn't a usable key: {}", problem), true));
+                    }
+                }
             }
-            s.status = Some((
-                if ok {
-                    t!("Key saved.").into()
+            if (s.saved_key.is_some() || crate::ai_security::vault_has_key())
+                && ui.small_btn(t!("Forget saved key")).clicked()
+            {
+                match crate::ai_security::forget_key() {
+                    Ok(()) => {
+                        s.saved_key = None;
+                        s.key_source = crate::ai_security::KeySource::None;
+                        s.status = Some((t!("Key removed from the vault.").into(), false));
+                    }
+                    Err(e) => s.status = Some((e, true)),
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            let busy = s.verify_rx.is_some();
+            if ui
+                .add_enabled(!busy, egui::Button::new(t!("🔌 Verify key & TLS")))
+                .on_hover_text(t!(
+                    "Asks the API which models this key may use: it checks the key and the TLS connection without spending chat tokens."
+                ))
+                .clicked()
+            {
+                start_key_verification(ui.ctx(), s);
+            }
+            if busy {
+                ui.spinner();
+            }
+            if ui
+                .button(t!("🔒 Lock & clear session"))
+                .on_hover_text(t!("Forget the key held in RAM and empty this conversation."))
+                .clicked()
+            {
+                s.clear();
+                s.wipe_secrets();
+                s.status = Some((t!("Key and conversation cleared.").into(), false));
+            }
+        });
+        // The socket is reported even when the key was refused: that is what proves the
+        // connection itself is hardened (TLS 1.3, no redirect, revocation checked).
+        if let Some(tls) = &s.last_tls {
+            ui.label(
+                RichText::new(tf!("Connection: {}", tls.summary(t!(tls.route()))))
+                    .size(12.0)
+                    .color(p.good),
+            );
+            if !tls.cipher_suite.is_empty() {
+                ui.label(
+                    RichText::new(tf!("Cipher suite: {}", tls.cipher_suite))
+                        .size(11.5)
+                        .color(p.weak),
+                );
+            }
+        }
+        if let Some((note, failed)) = &s.verify_note {
+            ui.label(
+                RichText::new(note.as_str())
+                    .size(12.0)
+                    .color(if *failed { p.bad } else { p.good }),
+            );
+        }
+        ui.label(
+            RichText::new(t!(
+                "Get a key at console.anthropic.com. It is encrypted with Windows DPAPI for this user and kept in Windows Credential Manager; UmaYu never writes it to a file."
+            ))
+            .size(11.5)
+            .color(p.weak),
+        );
+
+        filter_heading(ui, t!("Connection security"));
+        let mut revocation = crate::ai_security::strict_revocation();
+        if ui
+            .tick(
+                &mut revocation,
+                t!("Check the certificate's revocation status (OCSP/CRL)"),
+            )
+            .on_hover_text(t!(
+                "Refuses a certificate that has been revoked, and one whose revocation status cannot be checked."
+            ))
+            .changed()
+        {
+            crate::ai_security::set_strict_revocation(revocation);
+        }
+        let mut bypass = crate::ai_security::bypass_proxy();
+        if ui
+            .tick(
+                &mut bypass,
+                t!("Direct TLS connection (bypass the Windows proxy)"),
+            )
+            .on_hover_text(t!(
+                "Connects straight to api.anthropic.com instead of through the system proxy. Turn it on when you do not trust what sits between this PC and the internet."
+            ))
+            .changed()
+        {
+            crate::ai_security::set_bypass_proxy(bypass);
+        }
+
+        filter_heading(ui, t!("Spending guard"));
+        let cap = crate::ai_security::session_token_cap();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(t!("Session token cap:")).size(12.5).color(p.weak));
+            for (value, label) in crate::ai_security::TOKEN_CAP_CHOICES {
+                let on = cap == value;
+                let text = if value == 0 {
+                    t!("Off").to_string()
                 } else {
-                    t!("Couldn't save the key.").into()
-                },
-                !ok,
-            ));
+                    label.to_string()
+                };
+                if ui.selectable_label(on, text).clicked() {
+                    crate::ai_security::set_session_token_cap(value);
+                }
+            }
+        });
+        ui.label(
+            RichText::new(t!(
+                "Stops a runaway reply or tool loop before it drains the key's balance. Raising it, or starting a new conversation, resets the count."
+            ))
+            .size(11.5)
+            .color(p.weak),
+        );
+        let mut ant = crate::ai_security::allow_ant_cli();
+        if ui
+            .tick(
+                &mut ant,
+                t!("Allow the ant CLI fallback for an OAuth token"),
+            )
+            .on_hover_text(t!(
+                "UmaYu can run the Anthropic ant CLI to borrow its logged-in access token. Off by default: nothing else runs behind your back."
+            ))
+            .changed()
+        {
+            crate::ai_security::set_allow_ant_cli(ant);
         }
-        if s.saved_key.is_some() && ui.small_btn(t!("Forget saved key")).clicked() {
-            crate::settings::set("api_key", Value::Null);
-            s.saved_key = None;
-        }
-        ui.label(RichText::new(t!("Get a key at console.anthropic.com. Saved keys are stored in plain text under %APPDATA%\\UmaYu.")).size(11.5).color(p.weak));
     }
 
     /// Settings → AI assistant: which writes may happen without the approval card.
@@ -2169,6 +3120,195 @@ impl App {
         ui.label(
             RichText::new(t!("Roster changes always ask."))
                 .size(11.5)
+                .color(p.weak),
+        );
+    }
+}
+
+/// Runs `GET /v1/models` over the hardened transport on a worker thread: it proves the key works
+/// and reports what TLS the socket negotiated, without spending chat tokens.
+pub(crate) fn start_key_verification(ctx: &egui::Context, s: &mut AskState) {
+    if s.verify_rx.is_some() {
+        return;
+    }
+    let Some(auth) = pick_auth(s) else {
+        s.status = Some((
+            t!("No API key to verify. Save one first.").into(),
+            true,
+        ));
+        return;
+    };
+    let (tx, rx) = channel();
+    let wake = ctx.clone();
+    std::thread::spawn(move || {
+        let secret = match auth {
+            Auth::ApiKey(key) => crate::ai_security::AuthKind::ApiKey(key),
+            Auth::Bearer(token) => crate::ai_security::AuthKind::Bearer(token),
+        };
+        let request = crate::ai_security::Request {
+            path: crate::ai_security::PATH_MODELS,
+            body: None,
+            auth: secret,
+            betas: Vec::new(),
+        };
+        let cancel = crate::ai_security::WinHttpCancelHandle::default();
+        let outcome = match crate::ai_security::stream(request, &cancel, |_| {}) {
+            Ok((response, body)) if response.ok() => {
+                let count = serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .and_then(|v| v["data"].as_array().map(Vec::len));
+                let detail = match count {
+                    Some(n) => tf!(
+                        "✔ Verified · {} · {} models available",
+                        response.tls.summary(t!(response.tls.route())),
+                        n
+                    ),
+                    None => tf!("✔ Verified · {}", response.tls.summary(t!(response.tls.route()))),
+                };
+                Ok((response.tls, detail))
+            }
+            Ok((response, body)) => {
+                let message = serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .and_then(|v| v["error"]["message"].as_str().map(String::from))
+                    .unwrap_or_else(|| t!("the key was refused").into());
+                // The refusal still carried a handshake: keep it for the status badges.
+                Err((response.tls, tf!("✖ {} ({})", message, response.status)))
+            }
+            Err(e) => Err((
+                crate::ai_security::TlsInfo::default(),
+                format!("✖ {e}"),
+            )),
+        };
+        let _ = tx.send(outcome);
+        wake.request_repaint();
+    });
+    s.verify_rx = Some(rx);
+    s.verify_note = Some((t!("Checking the key and the connection…").into(), false));
+    s.status = Some((t!("Checking the key and the connection…").into(), false));
+}
+
+/// The secret this tab would use right now, without touching the transcript.
+fn pick_auth(s: &AskState) -> Option<Auth> {
+    if let Ok(k) = std::env::var("ANTHROPIC_API_KEY")
+        && !k.trim().is_empty()
+    {
+        return Some(Auth::ApiKey(crate::ai_security::SecretString::new(
+            k.trim(),
+        )));
+    }
+    if let Ok(key) = crate::ai_security::validate_claude_api_key(&s.key_input) {
+        return Some(Auth::ApiKey(key));
+    }
+    s.saved_key.clone().map(Auth::ApiKey)
+}
+
+/// The maintenance action both AI backends share in Settings → AI assistant. Returns whether the
+/// user asked for a reset; `report_session_db_reset` then runs it and reports the result.
+fn opencode_session_db_action(ui: &mut egui::Ui, busy: bool) -> bool {
+    let p = pal(ui);
+    filter_heading(ui, t!("Maintenance"));
+    let mut reset = false;
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(!busy, egui::Button::new(t!("🧹 Reset OpenCode session DB")))
+            .on_hover_text(t!(
+                "UmaYu keeps its own OpenCode session database, separate from any OpenCode you use elsewhere. Resetting it clears this chat's history on OpenCode's side and fixes a database error after an OpenCode upgrade."
+            ))
+            .clicked()
+        {
+            reset = true;
+        }
+        if busy {
+            ui.label(
+                RichText::new(t!("A question is being answered."))
+                    .size(11.5)
+                    .color(p.weak),
+            );
+        }
+    });
+    ui.label(
+        RichText::new(t!(
+            "Only UmaYu's own database is cleared; an OpenCode installed elsewhere on this PC keeps its own."
+        ))
+        .size(11.5)
+        .color(p.weak),
+    );
+    reset
+}
+
+/// Reset UmaYu's own OpenCode session database on a background thread and show the result in the
+/// status line once it lands.
+fn report_session_db_reset(s: &mut AskState, ctx: &egui::Context) {
+    s.oc.session = None;
+    if s.oc.reset_rx.is_some() {
+        return;
+    }
+    let wake = ctx.clone();
+    s.oc.reset_rx = Some(reset_session_db_async(move || wake.request_repaint()));
+    s.status = Some((t!("Resetting OpenCode's session database…").to_string(), false));
+}
+
+/// The in-app Ollama guide: install it, pull a model, point UmaYu at it, and the usual snags.
+fn ollama_guide(ui: &mut egui::Ui) {
+    let p = pal(ui);
+    ui.label(
+        RichText::new(t!(
+            "Ollama is a free, open-source app that runs AI models on your own PC. Once its server is running, UmaYu can use those models offline."
+        ))
+        .size(12.0)
+        .color(p.weak),
+    );
+    ui.add_space(6.0);
+    ui.label(semibold(t!("1. Install Ollama"), 13.0));
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(t!("Download the Windows installer from"))
+                .size(12.0)
+                .color(p.weak),
+        );
+        crate::ui_util::web_link(ui, "ollama.com/download", "https://ollama.com/download");
+    });
+    ui.label(semibold(t!("2. Pull a model"), 13.0));
+    crate::settings_page::command_line(ui, "ollama pull qwen3:8b");
+    ui.label(
+        RichText::new(t!(
+            "The Windows app starts the server itself; ollama serve starts it by hand. To give the models a bigger window, set this before starting it:"
+        ))
+        .size(12.0)
+        .color(p.weak),
+    );
+    crate::settings_page::command_line(ui, "$env:OLLAMA_CONTEXT_LENGTH=\"32768\"");
+    ui.label(semibold(t!("3. Point UmaYu at it"), 13.0));
+    ui.label(
+        RichText::new(t!(
+            "Keep the server URL above, click Test & Refresh models, pick a model, then ask on the Ask tab."
+        ))
+        .size(12.0)
+        .color(p.weak),
+    );
+    ui.label(semibold(t!("Models by graphics-card memory"), 13.0));
+    for (vram, models) in OLLAMA_GUIDE_MODELS {
+        ui.label(RichText::new(format!("{vram}: {models}")).size(12.0).color(p.weak));
+    }
+    ui.label(
+        RichText::new(t!(
+            "The model must support tool calling. Smaller models are weaker than Claude and get fine numbers wrong."
+        ))
+        .size(11.5)
+        .color(p.weak),
+    );
+    ui.label(semibold(t!("If something goes wrong"), 13.0));
+    for line in [
+        "Cannot reach Ollama: start it (ollama serve) and check the URL above.",
+        "No models listed: pull one with ollama pull, then Test again.",
+        "Answers without your data: pick a larger model that supports tool calling.",
+        "Very slow: use a smaller model or a smaller context window.",
+        "A database error after an OpenCode upgrade: click Reset OpenCode session DB above. UmaYu keeps its own session database, so the OpenCode you use elsewhere is unaffected.",
+    ] {
+        ui.label(
+            RichText::new(format!("• {}", t!(line)))
+                .size(12.0)
                 .color(p.weak),
         );
     }

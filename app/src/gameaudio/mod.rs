@@ -26,7 +26,7 @@ pub use export::{
     resolve_export_base_dir,
 };
 pub use gamedir::{GameInstallation, GameRegion};
-pub use master::MasterData;
+pub use master::{CharaBodyInfo, DressData, MasterData};
 pub use meta::ManifestEntry;
 pub use mixer::{
     AudioEngine, CueInfo, DecodedAudio, LivePerformance, LivePerformerAudio,
@@ -35,7 +35,7 @@ pub use mixer::{
     render_live_mix_pcm16,
 };
 pub use texture::{
-    DecodedImage, TextureKey, TextureManager, TextureSlot, find_chara_icon_entry,
+    DecodedImage, JacketSlot, TextureKey, TextureManager, TextureSlot, find_chara_icon_entry,
     find_jacket_entry, find_packaged_uma_art,
 };
 pub use unity::{
@@ -45,11 +45,50 @@ pub use unity::{
 };
 pub use wav::{save_wav_file, write_wav_pcm16};
 
+/// SQL `WHERE` filter applied when loading `meta` manifest entries for Game Audio,
+/// Winning Live 3D asset preflight, and transitive stage/prop/shader dependencies.
+pub(crate) const MANIFEST_SQL_FILTER: &str = "\
+n LIKE 'sound/%' \
+OR n LIKE 'live/musicscores/%' \
+OR n LIKE '%jacket%' \
+OR n LIKE '%chr_icon%' \
+OR n = 'livesettings' \
+OR n LIKE '3d/chara/%' \
+OR n LIKE 'outgame/dress%' \
+OR n LIKE 'live/%' \
+OR n LIKE '3d/motion/live/%' \
+OR n LIKE 'cutt/cutt_son%' \
+OR n LIKE '3d/env/live/%' \
+OR n LIKE 'sourceresources/3d/%' \
+OR n = 'shader' \
+OR n LIKE '3d/animator/%' \
+OR n LIKE 'atlas/common/%' \
+OR n LIKE 'assets/_gallop/%'";
+
 /// Version preference for Jukebox playback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum JukeboxVersion {
     Short,
     GameSize,
+}
+
+/// What the mixer is currently playing, as a structured identity rather than a title
+/// string: the Music tab highlights the exact list row, cue card and version button
+/// this describes, and it survives auto-advance of the jukebox queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlaybackSource {
+    /// Nothing is loaded.
+    #[default]
+    None,
+    /// A manifest asset (`Files` sub-tab) at `cue_index`.
+    File { entry_id: i64, cue_index: usize },
+    /// A Jukebox song, with the version actually decoded (after Short ↔ Game-size fallback).
+    Jukebox {
+        music_id: i32,
+        version: JukeboxVersion,
+    },
+    /// A Live performance's oke track.
+    Live { music_id: i32 },
 }
 
 /// Status of the game audio data loading pipeline.
@@ -501,6 +540,9 @@ pub struct GameAudioState {
     pub output_device: String,
     pub output_devices: Vec<String>,
     pub volume: f32,
+    /// Whether the built-in mixer is muted; the saved volume is untouched, so unmuting
+    /// restores it exactly (`M` in Lite 2D).
+    pub muted: bool,
     pub live_vocal_default_volume: f32,
     pub high_volume_warning_acknowledged: bool,
     pub export_dir: String,
@@ -514,9 +556,13 @@ pub struct GameAudioState {
     pub engine: Option<AudioEngine>,
     pub current_live_score: Option<LiveScore>,
     pub loading_live_id: Option<i32>,
+    /// Structured identity of what the mixer is playing; the Music tab reads it to
+    /// highlight the playing row, cue card and version button.
+    pub current_source: PlaybackSource,
     pub is_exporting: bool,
     pub toast_msg: Option<String>,
     pub last_error: Option<String>,
+    pub readiness_version: u64,
     tx: Sender<GameAudioMsg>,
     rx: Receiver<GameAudioMsg>,
 }
@@ -534,10 +580,10 @@ impl GameAudioState {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let global_path = crate::settings::get("game_path")
-            .and_then(|v| v.as_str().map(String::from))
+            .and_then(|v| v.as_str().map(gamedir::normalize_path_str))
             .unwrap_or_default();
         let jp_path = crate::settings::get("gameaudio_jp_path")
-            .and_then(|v| v.as_str().map(String::from))
+            .and_then(|v| v.as_str().map(gamedir::normalize_path_str))
             .unwrap_or_default();
         let active_region_str = crate::settings::get("gameaudio_active_region")
             .and_then(|v| v.as_str().map(String::from))
@@ -592,6 +638,7 @@ impl GameAudioState {
             output_device,
             output_devices: mixer::output_device_names(),
             volume,
+            muted: false,
             live_vocal_default_volume,
             high_volume_warning_acknowledged,
             export_dir,
@@ -609,9 +656,11 @@ impl GameAudioState {
             engine,
             current_live_score: None,
             loading_live_id: None,
+            current_source: PlaybackSource::None,
             is_exporting: false,
             toast_msg: None,
             last_error: None,
+            readiness_version: 0,
             tx,
             rx,
         };
@@ -638,6 +687,9 @@ impl GameAudioState {
 
     /// Synchronizes top-level convenience views with the currently active catalog.
     pub fn sync_active_views(&mut self) {
+        let gamelive_enabled = crate::settings::get("gamelive_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let active = match self.active_region {
             GameRegion::Global => &self.global,
             GameRegion::Jp => &self.jp,
@@ -648,7 +700,7 @@ impl GameAudioState {
         self.cuesheet_index = active.cuesheet_index.clone();
         self.master = active.master.clone();
         self.readiness = active.readiness.clone();
-        self.status = if !self.enabled {
+        self.status = if !self.enabled && !gamelive_enabled {
             GameAudioStatus::Disabled
         } else {
             active.status.clone()
@@ -692,6 +744,8 @@ impl GameAudioState {
             serde_json::Value::String(region.key().to_string()),
         );
         self.sync_active_views();
+        // The loaded track belonged to the previous region's catalog, so its identity is stale.
+        self.current_source = PlaybackSource::None;
     }
 
     /// Builds fast O(1) asset name and cuesheet lookup indices for the active catalog.
@@ -708,7 +762,7 @@ impl GameAudioState {
             Some(self.output_device.as_str())
         };
         let eng = AudioEngine::new_with_device(dev);
-        eng.set_volume(self.volume);
+        eng.set_volume(self.effective_volume());
         eng
     }
 
@@ -746,6 +800,7 @@ impl GameAudioState {
             self.global.clear();
             self.jp.clear();
             self.engine = None;
+            self.current_source = PlaybackSource::None;
         }
         self.sync_active_views();
     }
@@ -832,20 +887,23 @@ impl GameAudioState {
 
     /// Updates persistent directory path for a specific game region and persists it to settings.
     pub fn set_region_path(&mut self, region: GameRegion, path: String) {
-        let trimmed = path.trim().to_string();
-        let is_enabled = self.enabled;
+        let normalized = gamedir::normalize_path_str(&path);
+        let is_enabled = self.enabled
+            || crate::settings::get("gamelive_enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
         let cat = self.catalog_mut(region);
-        cat.game_path = trimmed.clone();
+        cat.game_path = normalized.clone();
         cat.readiness = AudioReadinessCache::default();
         match region {
             GameRegion::Global => {
-                crate::settings::set("game_path", serde_json::Value::String(trimmed));
+                crate::settings::set("game_path", serde_json::Value::String(normalized));
             }
             GameRegion::Jp => {
-                if trimmed.is_empty() {
+                if normalized.is_empty() {
                     crate::settings::set("gameaudio_jp_path", serde_json::Value::Null);
                 } else {
-                    crate::settings::set("gameaudio_jp_path", serde_json::Value::String(trimmed));
+                    crate::settings::set("gameaudio_jp_path", serde_json::Value::String(normalized));
                 }
             }
         }
@@ -926,13 +984,11 @@ impl GameAudioState {
             let meta_file = path.join("meta");
             let master_file = path.join("master").join("master.mdb");
 
-            // Filter for audio assets, music scores, jacket icons and chara icons to keep loading fast and memory light
+            // Filter for audio assets, music scores, jacket icons, chara icons, and live stage/costume/motion/CUTT/shader metadata
             let manifest_res = meta::load_manifest(
                 &meta_file,
                 custom_key.as_deref(),
-                Some(
-                    "n LIKE 'sound/%' OR n LIKE 'live/musicscores/%' OR n LIKE '%jacket%' OR n LIKE '%chr_icon%'",
-                ),
+                Some(MANIFEST_SQL_FILTER),
             );
 
             let master_res = master::load_master_data(&master_file);
@@ -952,10 +1008,15 @@ impl GameAudioState {
         if self.engine.is_none() {
             self.engine = Some(self.create_engine());
         }
+        // A bare file path carries no manifest identity, so no row can be highlighted.
+        self.current_source = PlaybackSource::None;
 
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let res = decode_audio_file(&file_path, cue_index);
+            let mut res = decode_audio_file(&file_path, cue_index);
+            if let Ok(audio) = &mut res {
+                audio.normalize_loudness();
+            }
             let _ = tx.send(GameAudioMsg::AudioDecoded {
                 track: res,
                 autoplay: true,
@@ -985,16 +1046,19 @@ impl GameAudioState {
         self.active_catalog().find_cuesheet_entry(cuesheet_name)
     }
 
-    /// Decodes a manifest asset entry with an optional custom title and starts playback.
+    /// Decodes a manifest asset entry with an optional custom title and starts playback,
+    /// recording `source` as what the mixer is now playing.
     pub fn play_manifest_cue_with_title(
         &mut self,
         entry: &ManifestEntry,
         cue_index: usize,
         custom_title: Option<String>,
+        source: PlaybackSource,
     ) {
         if self.engine.is_none() {
             self.engine = Some(self.create_engine());
         }
+        self.current_source = source;
 
         let game_dir = PathBuf::from(&self.game_path);
         let entry_clone = entry.clone();
@@ -1016,6 +1080,7 @@ impl GameAudioState {
                 if let Some(t) = custom_title {
                     audio.title = t;
                 }
+                audio.normalize_loudness();
             }
             let _ = tx.send(GameAudioMsg::AudioDecoded {
                 track: res,
@@ -1024,17 +1089,25 @@ impl GameAudioState {
         });
     }
 
-    /// Decodes a manifest asset entry (preparing companion AWB if needed) and starts playback.
+    /// Decodes a manifest asset entry (preparing companion AWB if needed) and starts playback,
+    /// recording the exact cue of that entry as the current playback source.
     pub fn play_manifest_cue(&mut self, entry: &ManifestEntry, cue_index: usize) {
-        self.play_manifest_cue_with_title(entry, cue_index, None);
+        let source = PlaybackSource::File {
+            entry_id: entry.id,
+            cue_index,
+        };
+        self.play_manifest_cue_with_title(entry, cue_index, None, source);
     }
 
     /// Plays a Jukebox music track with short/game-size fallback logic.
+    ///
+    /// Returns the version that was actually decoded (after fallback), or `None` when neither
+    /// version exists on disk — in which case the current playback source is left untouched.
     pub fn play_jukebox_song(
         &mut self,
         song: &master::JukeboxMusicData,
         preferred: JukeboxVersion,
-    ) {
+    ) -> Option<JukeboxVersion> {
         let game_dir = PathBuf::from(&self.game_path);
 
         let short_entry = song
@@ -1057,48 +1130,47 @@ impl GameAudioState {
             .map(|e| e.exists_on_disk(&game_dir))
             .unwrap_or(false);
 
-        match preferred {
-            JukeboxVersion::Short => {
-                if short_ready {
-                    if let Some(entry) = short_entry {
-                        let title = format!("{} (Short)", song.title);
-                        self.play_manifest_cue_with_title(&entry, 0, Some(title));
-                    }
-                } else if game_ready {
-                    if let Some(entry) = game_entry {
-                        self.toast_msg = Some(
-                            t!("Short version not downloaded. Playing Game-size version instead.")
-                                .to_string(),
-                        );
-                        let title = format!("{} (Game-size)", song.title);
-                        self.play_manifest_cue_with_title(&entry, 0, Some(title));
-                    }
-                } else {
-                    self.toast_msg =
-                        Some(t!("Audio file is not downloaded in game yet.").to_string());
-                }
+        let (entry, actual_version, fallback_notice) = match preferred {
+            JukeboxVersion::Short if short_ready => (short_entry, JukeboxVersion::Short, None),
+            JukeboxVersion::Short if game_ready => (
+                game_entry,
+                JukeboxVersion::GameSize,
+                Some(t!("Short version not downloaded. Playing Game-size version instead.")),
+            ),
+            JukeboxVersion::GameSize if game_ready => {
+                (game_entry, JukeboxVersion::GameSize, None)
             }
-            JukeboxVersion::GameSize => {
-                if game_ready {
-                    if let Some(entry) = game_entry {
-                        let title = format!("{} (Game-size)", song.title);
-                        self.play_manifest_cue_with_title(&entry, 0, Some(title));
-                    }
-                } else if short_ready {
-                    if let Some(entry) = short_entry {
-                        self.toast_msg = Some(
-                            t!("Game-size version not downloaded. Playing Short version instead.")
-                                .to_string(),
-                        );
-                        let title = format!("{} (Short)", song.title);
-                        self.play_manifest_cue_with_title(&entry, 0, Some(title));
-                    }
-                } else {
-                    self.toast_msg =
-                        Some(t!("Audio file is not downloaded in game yet.").to_string());
-                }
+            JukeboxVersion::GameSize if short_ready => (
+                short_entry,
+                JukeboxVersion::Short,
+                Some(t!("Game-size version not downloaded. Playing Short version instead.")),
+            ),
+            _ => {
+                self.toast_msg =
+                    Some(t!("Audio file is not downloaded in game yet.").to_string());
+                return None;
             }
+        };
+
+        let Some(entry) = entry else {
+            self.toast_msg = Some(t!("Audio file is not downloaded in game yet.").to_string());
+            return None;
+        };
+
+        if let Some(notice) = fallback_notice {
+            self.toast_msg = Some(notice.to_string());
         }
+        let suffix = match actual_version {
+            JukeboxVersion::Short => t!("(Short)"),
+            JukeboxVersion::GameSize => t!("(Game-size)"),
+        };
+        let title = format!("{} {suffix}", song.title);
+        let source = PlaybackSource::Jukebox {
+            music_id: song.music_id,
+            version: actual_version,
+        };
+        self.play_manifest_cue_with_title(&entry, 0, Some(title), source);
+        Some(actual_version)
     }
 
     /// Exports a Jukebox song version to a WAV file.
@@ -1224,6 +1296,7 @@ impl GameAudioState {
     /// Stops playback and rewinds to 0.
     pub fn stop(&mut self) {
         self.loading_live_id = None;
+        self.current_source = PlaybackSource::None;
         if let Some(engine) = &self.engine {
             engine.stop();
         }
@@ -1242,8 +1315,36 @@ impl GameAudioState {
         self.volume = clamped;
         crate::settings::set("gameaudio_volume", serde_json::json!(clamped));
         if let Some(engine) = &self.engine {
-            engine.set_volume(clamped);
+            engine.set_volume(self.effective_volume());
         }
+    }
+
+    /// The gain handed to the mixer: the saved volume, or silence while muted, so unmuting
+    /// restores the exact volume the user had.
+    fn effective_volume(&self) -> f32 {
+        if self.muted {
+            0.0
+        } else {
+            self.volume
+        }
+    }
+
+    /// Mutes or unmutes the built-in mixer without touching the saved volume (`M` in Lite 2D).
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        if let Some(engine) = &self.engine {
+            engine.set_volume(self.effective_volume());
+        }
+    }
+
+    /// Flips the built-in mixer's mute (`M` in Lite 2D).
+    pub fn toggle_muted(&mut self) {
+        self.set_muted(!self.muted);
+    }
+
+    /// Whether the built-in mixer is muted.
+    pub fn muted(&self) -> bool {
+        self.muted
     }
 
     /// Adjusts default vocal volume in range [0.0, 1.0] and persists to settings.
@@ -1264,6 +1365,14 @@ impl GameAudioState {
             "gameaudio_high_volume_warning_acknowledged",
             serde_json::json!(true),
         );
+    }
+
+    /// Plays the short procedural chime that marks a track switch, layered by the mixer so no
+    /// second audio device is opened.
+    pub fn trigger_transition_chime(&self) {
+        if let Some(engine) = &self.engine {
+            engine.trigger_transition_chime();
+        }
     }
 
     /// Toggles seamless track looping.
@@ -1297,12 +1406,9 @@ impl GameAudioState {
             .unwrap_or(0.0)
     }
 
-    /// Returns current volume setting [0.0, 3.0].
+    /// Returns current volume setting [0.0, 3.0] (the saved volume; a mute does not change it).
     pub fn volume(&self) -> f32 {
-        self.engine
-            .as_ref()
-            .map(|e| e.status().volume())
-            .unwrap_or(self.volume)
+        self.volume
     }
 
     /// Returns active track title if one is loaded.
@@ -1310,11 +1416,27 @@ impl GameAudioState {
         self.engine.as_ref().and_then(|e| e.status().track_title())
     }
 
+    /// What the mixer is playing right now, as a structured identity the Music tab can match
+    /// against its own lists (Jukebox song + real version, or a manifest entry + cue).
+    pub fn current_source(&self) -> PlaybackSource {
+        self.current_source
+    }
+
     /// Returns whether seamless looping is currently enabled.
     pub fn is_loop(&self) -> bool {
         self.engine
             .as_ref()
             .map(|e| e.status().is_loop())
+            .unwrap_or(false)
+    }
+
+    /// Takes the track-ended flag: returns true exactly once when playback
+    /// finished without looping, so the jukebox queue can advance to the
+    /// next song.
+    pub fn take_track_ended(&self) -> bool {
+        self.engine
+            .as_ref()
+            .map(|e| e.status().take_track_ended())
             .unwrap_or(false)
     }
 
@@ -1391,6 +1513,7 @@ impl GameAudioState {
                     let cat = self.catalog_mut(region);
                     if cat.scan_generation == generation {
                         cat.readiness = cache;
+                        self.readiness_version = self.readiness_version.wrapping_add(1);
                         self.sync_active_views();
                     }
                 }
@@ -1665,6 +1788,7 @@ impl GameAudioState {
         autoplay: bool,
     ) {
         self.loading_live_id = Some(music_id);
+        self.current_source = PlaybackSource::Live { music_id };
         if self.engine.is_none() {
             self.engine = Some(self.create_engine());
         }
@@ -1901,6 +2025,7 @@ mod tests {
             kind: 0,
             state,
             priority: 0,
+            encryption_key: 0,
         }
     }
 

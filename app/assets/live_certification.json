@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "songs": [
+    {
+      "music_id": 1156,
+      "status": "partial",
+      "data_version": "2026-11",
+      "checkpoints": 33,
+      "baseline": "accepted_1156_2026_11",
+      "known_issues": [
+        "Re-accepted after the deterministic body-height change: camera XZ/FOV match accepted_1156_phase1 exactly, camera Y is a constant 0.0639 m lower, and the three-run spread is 0.0000 m",
+        "Stage lighting runs brighter and less saturated than the reference video"
+      ]
+    },
+    {
+      "music_id": 1195,
+      "status": "partial",
+      "data_version": "2026-11",
+      "checkpoints": 26,
+      "baseline": "accepted_1195_2026_11",
+      "known_issues": [
+        "Accepted baseline is the deterministic G3 capture (three-run spread 0.0000 m); the authored camera-switcher selection matches the reference shot types at t=10/55.57/83.33 s and the residual differences are costume/lineup and stage lighting",
+        "Diffusion windows still over-clip slightly: t=100 clipped highlights 8.6% vs 7.7% reference, luma 91.2 vs 102.6 and saturation 163.2 vs 101.4"
+      ]
+    },
+    {
+      "music_id": 1181,
+      "status": "partial",
+      "data_version": "2026-11",
+      "checkpoints": 34,
+      "baseline": "accepted_1181_round4",
+      "known_issues": [
+        "Flat untextured quads remain at t=0 and t=90 s: F3 traced them to shop stage geometry (pfb_env_live10151_shop000 / stage000_shop), not monitor material binding",
+        "Reference is a hybrid 2D/3D promotional video, so frame parity cannot be evaluated; scene-level FX match"
+      ]
+    }
+  ]
+}

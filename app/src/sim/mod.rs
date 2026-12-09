@@ -15,8 +15,14 @@ pub mod builder;
 pub mod conditions;
 pub mod course;
 pub mod data;
+// Consumed by the Race 3D session in `crate::race3d` (Phase 2C), not by the 2D tabs yet.
+#[allow(dead_code)]
+pub mod field;
 pub mod hp;
 pub mod hpcalc;
+// Consumed by `crate::race3d` for the 3D field (Phase 2C), not by the 2D tabs yet.
+#[allow(dead_code)]
+pub mod npc;
 pub mod params;
 pub mod region;
 pub mod rng;

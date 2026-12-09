@@ -8,11 +8,11 @@ repository = "https://github.com/Nyakij/UmaYu"
 publish = false
 
 [dependencies]
-eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "clipboard"] }
 egui_commonmark = { version = "0.26.0", default-features = false, features = ["pulldown_cmark"] }
 egui_extras = { version = "0.37.0", default-features = false, features = ["file", "image"] }
 flate2 = "1.1.10"
-image = { version = "0.25.10", default-features = false, features = ["webp", "png"] }
+image = { version = "0.25.10", default-features = false, features = ["webp", "png", "jpeg"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
@@ -32,8 +32,9 @@ texture2ddecoder = "0.1.2"
 # Native folder dialog picker for directory selection without blocking UI thread.
 # MIT / Apache-2.0 dual license.
 rfd = { version = "0.17.2", default-features = false }
-
-
+# System tray icon with a native menu (show/hide, playback, quit) while the window is hidden.
+# MIT / Apache-2.0 dual license, maintained by the Tauri/winit team.
+tray-icon = "0.25"
 
 [profile.release]
 opt-level = 3

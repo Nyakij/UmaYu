@@ -37,6 +37,35 @@ pub struct ManifestEntry {
     pub state: i32,
     /// Priority (`p`).
     pub priority: i32,
+    /// Per-bundle XOR encryption key (`e`); `0` when unencrypted.
+    #[serde(default)]
+    pub encryption_key: i64,
+}
+
+/// Base 11-byte key used to derive the 88-byte XOR stream for encrypted UnityFS bundles (`e != 0`).
+pub const BUNDLE_XOR_BASE_KEY: [u8; 11] = [
+    0x53, 0x2B, 0x46, 0x31, 0xE4, 0xA7, 0xB9, 0x47, 0x3E, 0x7C, 0xFB,
+];
+
+/// Decrypts an encrypted UnityFS asset bundle buffer in-place when `encryption_key != 0`.
+///
+/// The first 256 header bytes remain unencrypted; bytes from offset 256 onward are XORed
+/// with an 88-byte key derived from the 11-byte base key and the 8-byte little-endian `encryption_key`.
+pub fn decrypt_bundle_in_place(data: &mut [u8], encryption_key: i64) {
+    if encryption_key == 0 || data.len() <= 256 {
+        return;
+    }
+    let key_bytes = encryption_key.to_le_bytes();
+    let mut derived = [0u8; 88];
+    for i in 0..11 {
+        let base_b = BUNDLE_XOR_BASE_KEY[i];
+        for j in 0..8 {
+            derived[i * 8 + j] = base_b ^ key_bytes[j];
+        }
+    }
+    for (idx, byte) in data.iter_mut().enumerate().skip(256) {
+        *byte ^= derived[idx % 88];
+    }
 }
 
 impl ManifestEntry {
@@ -267,13 +296,18 @@ fn load_plain_manifest(
     )
     .map_err(|e| format!("Failed to open plain meta: {e}"))?;
 
-    let sql = match filter_sql {
-        Some(f) => format!("SELECT i, n, d, g, l, c, h, k, s, p FROM a WHERE {f}"),
-        None => "SELECT i, n, d, g, l, c, h, k, s, p FROM a".to_string(),
+    let sql_with_e = match filter_sql {
+        Some(f) => format!("SELECT i, n, d, g, l, c, h, k, s, p, e FROM a WHERE {f}"),
+        None => "SELECT i, n, d, g, l, c, h, k, s, p, e FROM a".to_string(),
+    };
+    let sql_no_e = match filter_sql {
+        Some(f) => format!("SELECT i, n, d, g, l, c, h, k, s, p, 0 FROM a WHERE {f}"),
+        None => "SELECT i, n, d, g, l, c, h, k, s, p, 0 FROM a".to_string(),
     };
 
     let mut stmt = conn
-        .prepare(&sql)
+        .prepare(&sql_with_e)
+        .or_else(|_| conn.prepare(&sql_no_e))
         .map_err(|e| format!("Failed to prepare query on plain meta: {e}"))?;
 
     let rows = stmt
@@ -289,6 +323,7 @@ fn load_plain_manifest(
                 kind: row.get(7)?,
                 state: row.get(8)?,
                 priority: row.get(9)?,
+                encryption_key: row.get(10).unwrap_or(0),
             })
         })
         .map_err(|e| format!("Query error on plain meta: {e}"))?;
@@ -337,11 +372,17 @@ fn load_encrypted_manifest(
         .map_err(|e| format!("Invalid path: {e}"))?;
     let pragma_cipher = CString::new("PRAGMA cipher = 'chacha20';").unwrap();
 
-    let query_sql = match filter_sql {
-        Some(f) => format!("SELECT i, n, d, g, l, c, h, k, s, p FROM a WHERE {f};"),
-        None => "SELECT i, n, d, g, l, c, h, k, s, p FROM a;".to_string(),
+    let query_sql_with_e = match filter_sql {
+        Some(f) => format!("SELECT i, n, d, g, l, c, h, k, s, p, e FROM a WHERE {f};"),
+        None => "SELECT i, n, d, g, l, c, h, k, s, p, e FROM a;".to_string(),
     };
-    let query_c = CString::new(query_sql).map_err(|e| format!("Invalid query: {e}"))?;
+    let query_sql_no_e = match filter_sql {
+        Some(f) => format!("SELECT i, n, d, g, l, c, h, k, s, p, 0 FROM a WHERE {f};"),
+        None => "SELECT i, n, d, g, l, c, h, k, s, p, 0 FROM a;".to_string(),
+    };
+    let query_c_with_e =
+        CString::new(query_sql_with_e).map_err(|e| format!("Invalid query: {e}"))?;
+    let query_c_no_e = CString::new(query_sql_no_e).map_err(|e| format!("Invalid query: {e}"))?;
 
     for key_bytes in &key_candidates {
         let mut db: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -367,10 +408,29 @@ fn load_encrypted_manifest(
             );
         }
 
-        // Test if decryption succeeds by preparing the query
+        // Test if decryption succeeds by preparing the query (preferring `e` column, falling back if absent)
         let mut stmt: *mut std::ffi::c_void = std::ptr::null_mut();
-        let rc =
-            unsafe { (mc.prepare_v2)(db, query_c.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) };
+        let mut rc = unsafe {
+            (mc.prepare_v2)(
+                db,
+                query_c_with_e.as_ptr(),
+                -1,
+                &mut stmt,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 || stmt.is_null() {
+            stmt = std::ptr::null_mut();
+            rc = unsafe {
+                (mc.prepare_v2)(
+                    db,
+                    query_c_no_e.as_ptr(),
+                    -1,
+                    &mut stmt,
+                    std::ptr::null_mut(),
+                )
+            };
+        }
 
         if rc == 0 && !stmt.is_null() {
             let mut entries = Vec::new();
@@ -407,6 +467,7 @@ fn load_encrypted_manifest(
                 let kind = unsafe { (mc.col_int)(stmt, 7) };
                 let state = unsafe { (mc.col_int)(stmt, 8) };
                 let priority = unsafe { (mc.col_int)(stmt, 9) };
+                let encryption_key = unsafe { (mc.col_int64)(stmt, 10) };
 
                 entries.push(ManifestEntry {
                     id,
@@ -419,6 +480,7 @@ fn load_encrypted_manifest(
                     kind,
                     state,
                     priority,
+                    encryption_key,
                 });
             }
 

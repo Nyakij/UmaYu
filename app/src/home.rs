@@ -1,6 +1,6 @@
 //! What Home shows that takes work to find: the next Champions Meeting's community meta, your best
-//! trainees and cards for it, your plan's progress, the next three weeks of events, recent plans
-//! and results, badges and tips. Built once per change (`HomeCache::key`), never per frame.
+//! trainees and cards for it, your plan's progress, the month of events ahead, recent plans and
+//! results, badges and tips. Built once per change (`HomeCache::key`), never per frame.
 
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
@@ -9,6 +9,31 @@ use crate::App;
 use crate::knowledge::{EventPreset, Style};
 use crate::live::{Announcement, Kind};
 use crate::tab_planner::{PLAN_MARKER, Plan, Purpose};
+
+/// Width of one calendar day column of "Coming up", in points.
+pub(crate) const DAY_COL_W: f32 = 124.0;
+
+/// The rolling window spans two months, and grows in the same step (the timeline's edges page it
+/// forward and back by one chunk).
+pub(crate) const WINDOW_CHUNK_DAYS: i64 = 60;
+
+/// Days either side of today the window starts with.
+const INITIAL_PAST_DAYS: i64 = WINDOW_CHUNK_DAYS / 2;
+const INITIAL_FUTURE_DAYS: i64 = WINDOW_CHUNK_DAYS / 2;
+
+/// How much of a prepended chunk stays in view: the rail is shifted this far short of its old
+/// position, so the new days peek in at the left instead of the viewport jumping to them.
+pub(crate) const PEEK_PX: f32 = 56.0;
+
+/// The shortest a chunk that needs no network shows its loading state, so an expansion that is
+/// satisfied from data already in hand still reads as a step rather than a jump.
+pub(crate) const MIN_CHUNK_TRANSITION_MS: u64 = 350;
+
+/// How many leading words two titles must share to count as the same event.
+const STEM_WORDS: usize = 5;
+
+/// How many milestone ticks an event bar shows before its list is truncated.
+const MAX_MILESTONES: usize = 4;
 
 /// What kind of event a timeline bar is; each has a fixed series colour.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -53,6 +78,18 @@ impl Cat {
             Cat::Heroes => 6,
         }
     }
+
+    /// The glyph its fallback banner shows when there is no artwork to draw.
+    pub fn icon(self) -> &'static str {
+        match self {
+            Cat::Cm => "🏆",
+            Cat::Legend => "🏇",
+            Cat::Heroes => "🎖",
+            Cat::Event => "📖",
+            Cat::Scouts => "🎴",
+            Cat::Campaign => "🎉",
+        }
+    }
 }
 
 /// One bar on the "Coming up" timeline.
@@ -67,6 +104,135 @@ pub(crate) struct TimelineItem {
     pub detail: String,
     /// Umalator's guess, not announced.
     pub estimated: bool,
+    /// The official announcement's banner image (HTTPS), when there is one.
+    pub image: Option<String>,
+    /// The announcement's title as written, for hovers.
+    pub full_title: String,
+    /// Multi-period schedules (a Legend Race's two availability windows), soonest first.
+    pub periods: Vec<(i64, i64)>,
+    /// The event's own milestones — a CM's League Selection, Round 1 and end, a Legend Race's
+    /// parts — as (label, when), soonest first.
+    pub milestones: Vec<(String, i64)>,
+}
+
+/// Where an event sits relative to now, from its exact start and end.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TimelineStatus {
+    /// Its end is behind us.
+    Ended,
+    /// It runs right now.
+    Live,
+    /// It starts ahead.
+    Upcoming,
+}
+
+impl TimelineStatus {
+    /// "Ended", "Live now" or "Upcoming".
+    pub fn label(self) -> &'static str {
+        match self {
+            TimelineStatus::Ended => t!("Ended"),
+            TimelineStatus::Live => t!("Live now"),
+            TimelineStatus::Upcoming => t!("Upcoming"),
+        }
+    }
+}
+
+impl TimelineItem {
+    /// Whether the event has ended, runs now, or is still ahead of `now`.
+    pub fn status(&self, now: i64) -> TimelineStatus {
+        if self.end <= now {
+            TimelineStatus::Ended
+        } else if self.start <= now {
+            TimelineStatus::Live
+        } else {
+            TimelineStatus::Upcoming
+        }
+    }
+}
+
+/// One event's place on the day-by-day canvas: the swimlane it was packed into and the exact span
+/// its start and end cover.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TimelineBar {
+    /// Index into the timeline.
+    pub idx: usize,
+    /// The swimlane it sits in, 0 at the top.
+    pub lane: usize,
+    /// Left edge, at its exact start.
+    pub x0: f32,
+    /// Right edge, at its exact end.
+    pub x1: f32,
+    /// Right edge of the drawn card: `x1`, widened so a short event stays legible.
+    pub card_x1: f32,
+}
+
+/// Packs `indices` onto a day-by-day canvas: each event runs from its exact start to its exact
+/// end, and overlapping ones stack into the shallowest swimlane that is free at that time, so no
+/// bar ever covers another.
+pub(crate) fn pack_swimlanes(
+    items: &[TimelineItem],
+    indices: &[usize],
+    window_start: i64,
+    day_col_w: f32,
+    min_bar_w: f32,
+) -> Vec<TimelineBar> {
+    let x_of = |t: i64| ((t - window_start) as f64 / 86_400.0 * f64::from(day_col_w)) as f32;
+    let mut order: Vec<usize> = indices.to_vec();
+    order.sort_by_key(|k| {
+        items
+            .get(*k)
+            .map_or((0, 0, 0), |i| (i.start, i.end, i.cat.slot()))
+    });
+    let mut lane_ends: Vec<f32> = Vec::new();
+    let mut out = Vec::with_capacity(order.len());
+    for k in order {
+        let Some(item) = items.get(k) else {
+            continue;
+        };
+        let x0 = x_of(item.start).max(0.0);
+        let x1 = x_of(item.end).max(x0 + 1.0);
+        let lane = match (0..lane_ends.len()).find(|l| lane_ends[*l] <= x0) {
+            Some(l) => l,
+            None => {
+                lane_ends.push(0.0);
+                lane_ends.len() - 1
+            }
+        };
+        lane_ends[lane] = x1.max(x0 + min_bar_w);
+        out.push(TimelineBar {
+            idx: k,
+            lane,
+            x0,
+            x1,
+            card_x1: x1.max(x0 + min_bar_w),
+        });
+    }
+    out
+}
+
+/// The layout "Coming up" is drawn in: columns of dates left to right, or date sections stacked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum TimelineLayout {
+    /// Date columns side by side on a horizontal axis rail.
+    #[default]
+    Horizontal,
+    /// Date sections stacked top to bottom, cards wrapped a few per row.
+    Vertical,
+}
+
+/// One date column of "Coming up": the local day its events start on, and those events.
+#[derive(Clone, Debug)]
+pub(crate) struct DateColumn {
+    /// The local (year, month, day) of the column.
+    pub local_ymd: (i64, u32, u32),
+    /// Days since 1970-01-01 of that local date, for gaps and comparisons.
+    pub day_serial: i64,
+    /// Weekday, 0 = Sunday.
+    pub weekday: u32,
+    /// Days since the previous column, when this is not the first one.
+    pub gap_days_from_prev: Option<i64>,
+    /// Indices into the timeline, in start order.
+    pub items: Vec<usize>,
 }
 
 /// The community meta for the next CM: its top style, the ranking and the recommended stats.
@@ -120,6 +286,21 @@ pub(crate) struct HomeCache {
     pub tips: Vec<(String, String, String)>,
 }
 
+/// One 2-month expansion of "Coming up"'s window that is in flight.
+pub(crate) struct ChunkLoadJob {
+    /// Older pages being fetched from umamusume.com. A future expansion needs no network, so it
+    /// holds only the settle delay.
+    pub rx: Option<std::sync::mpsc::Receiver<Result<crate::live::NewsChunk, String>>>,
+    /// When it started, so a cache-satisfied expansion still honours
+    /// [`MIN_CHUNK_TRANSITION_MS`].
+    pub started_at: std::time::Instant,
+    /// The window bound it adopts when it lands: `window_start` for a past chunk, `window_end`
+    /// for a future one.
+    pub target: i64,
+    /// Whole days it adds, which is how far the rail shifts to stay anchored.
+    pub added_days: i64,
+}
+
 #[derive(Default)]
 pub(crate) struct HomeState {
     pub cache: Option<HomeCache>,
@@ -128,6 +309,60 @@ pub(crate) struct HomeState {
     pub tip_offset: usize,
     /// When Home first showed this session, for the count-up.
     pub shown_at: Option<f64>,
+    /// "Coming up": the category pill that filters the timeline (and, in vertical mode, one date
+    /// section's events) — `None` = all.
+    pub timeline_filter: Option<Cat>,
+    /// "Coming up": the quick search over titles, categories and details.
+    pub timeline_search: String,
+    /// Date columns left to right, or date sections stacked.
+    pub timeline_layout: TimelineLayout,
+    /// Cards whose inline `Info` drawer is open, keyed by `(article, name, start)`.
+    pub timeline_expanded: std::collections::HashSet<String>,
+    /// A one-shot horizontal scroll target, set by `📅 Today` and `◀`/`▶` and taken next frame.
+    pub timeline_scroll_x: Option<f32>,
+    /// The horizontal scroll position the last frame ended at, so `◀`/`▶` can step from it.
+    pub timeline_offset: f32,
+    /// A one-shot request to bring the `Today` marker into view.
+    pub timeline_jump_today: bool,
+    /// The first UTC second of the day-by-day window, at a local midnight; `0` until pinned.
+    pub timeline_window_start: i64,
+    /// The end of that window (exclusive), at a local midnight.
+    pub timeline_window_end: i64,
+    /// The 2-month expansion in flight at each end of the window.
+    pub loading_past: Option<ChunkLoadJob>,
+    pub loading_future: Option<ChunkLoadJob>,
+    /// An end stops expanding once there is provably nothing older or newer to show.
+    pub past_exhausted: bool,
+    pub future_exhausted: bool,
+    /// The widest scroll offset the canvas had last frame, so `▶` can tell it sits at the end.
+    pub timeline_max_offset: f32,
+    /// Whole days prepended at the left whose width the rail has not been shifted by yet.
+    pub timeline_anchor_days: i64,
+    /// Set while the middle button is held after a press that began over the rail, so a pan keeps
+    /// following the pointer once it leaves the rail.
+    pub timeline_panning: bool,
+    /// One-shot requests raised by the canvas' edge pills, wheel overscroll and `◀`/`▶`.
+    pub timeline_want_past: bool,
+    pub timeline_want_future: bool,
+}
+
+/// The UTC second the local civil day of `t` starts on, in this computer's time zone.
+pub(crate) fn local_day_start(t: i64) -> i64 {
+    let (_, _, _, h, mi, _) = crate::live::local(t);
+    t - (i64::from(h) * 3600 + i64::from(mi) * 60 + t.rem_euclid(60))
+}
+
+impl HomeState {
+    /// Pins the rolling window to the two months around today, once: its edges are only moved by
+    /// the timeline's own pagination.
+    pub(crate) fn ensure_timeline_window(&mut self, now: i64) {
+        if self.timeline_window_start != 0 && self.timeline_window_end != 0 {
+            return;
+        }
+        let day_start = local_day_start(now);
+        self.timeline_window_start = day_start - INITIAL_PAST_DAYS * 86_400;
+        self.timeline_window_end = day_start + (INITIAL_FUTURE_DAYS + 1) * 86_400;
+    }
 }
 
 /// "The story event Happy New Future! A Sentimental Sunrise is coming soon!" → "Happy New Future! A Sentimental Sunrise".
@@ -168,7 +403,63 @@ fn clean_title(title: &str) -> String {
         .to_string()
 }
 
-/// What kind of event an announcement is, if it belongs on the timeline.
+/// The name's words, lowercased and stripped of punctuation, for comparing two titles.
+fn title_words(name: &str) -> Vec<String> {
+    name.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether two titles name the same thing: their leading words agree, so a teaser ("… is coming
+/// soon!") and the announcement that follows it are not two cards.
+fn same_stem(a: &str, b: &str) -> bool {
+    let (a, b) = (title_words(a), title_words(b));
+    let n = a.len().min(b.len()).min(STEM_WORDS);
+    n >= 3 && a[..n] == b[..n]
+}
+
+/// Whether `o` already covers an event of kind `cat` with this window: the same start and end, or
+/// an overlapping window under the same title stem.
+fn same_event(o: &TimelineItem, cat: Cat, name: &str, start: i64, end: i64) -> bool {
+    o.cat == cat
+        && ((o.start == start && o.end == end)
+            || (o.start < end && start < o.end && same_stem(&o.name, name)))
+}
+
+/// Groups the timeline entries in `indices` into one column per local start day, soonest first.
+pub(crate) fn group_by_local_day(items: &[TimelineItem], indices: &[usize]) -> Vec<DateColumn> {
+    let mut days: Vec<(i64, (i64, u32, u32), Vec<usize>)> = Vec::new();
+    for &k in indices {
+        let Some(item) = items.get(k) else {
+            continue;
+        };
+        let (y, m, d, _, _, _) = crate::live::local(item.start);
+        let serial = crate::live::days_from_civil(y, m, d);
+        match days.iter_mut().find(|(s, ..)| *s == serial) {
+            Some((_, _, list)) => list.push(k),
+            None => days.push((serial, (y, m, d), vec![k])),
+        }
+    }
+    days.sort_by_key(|(serial, ..)| *serial);
+    let mut prev: Option<i64> = None;
+    let mut out = Vec::with_capacity(days.len());
+    for (day_serial, local_ymd, mut list) in days {
+        list.sort_by_key(|k| items.get(*k).map_or((0, 0), |i| (i.start, i.end)));
+        let gap_days_from_prev = prev.map(|p| day_serial - p);
+        prev = Some(day_serial);
+        out.push(DateColumn {
+            local_ymd,
+            day_serial,
+            weekday: (day_serial + 4).rem_euclid(7) as u32,
+            gap_days_from_prev,
+            items: list,
+        });
+    }
+    out
+}
+
 fn category(a: &Announcement) -> Option<Cat> {
     if a.id >= 100_000 || a.title.contains("has ended") || a.title.starts_with("Issue") {
         return None;
@@ -184,15 +475,15 @@ fn category(a: &Announcement) -> Option<Cat> {
     })
 }
 
-/// The next `days` of events: Champions Meetings from the merged schedule, then everything in the
-/// news with a date range.
-pub(crate) fn timeline(
+/// The events that overlap `[window_start, window_end)`: Champions Meetings from the merged
+/// schedule (announced or estimated, past ones included so the canvas can show what ended), then
+/// everything in the news with a date range.
+pub(crate) fn timeline_in_window(
     cms: &[&EventPreset],
     news: &[Announcement],
-    now: i64,
-    days: i64,
+    window_start: i64,
+    window_end: i64,
 ) -> Vec<TimelineItem> {
-    let horizon = now + days * 86_400;
     let mut out: Vec<TimelineItem> = Vec::new();
     for e in cms {
         let estimated = !e.announced;
@@ -206,7 +497,7 @@ pub(crate) fn timeline(
                 (d - 3 * 86_400, d + 6 * 86_400)
             }
         };
-        if end > now && start < horizon {
+        if end > window_start && start < window_end {
             let detail = format!(
                 "{} · {}{}",
                 e.course_name,
@@ -217,6 +508,32 @@ pub(crate) fn timeline(
                     ""
                 }
             );
+            // An announced CM carries its banner; otherwise use the announcement's, by article.
+            let image = e.image.clone().or_else(|| {
+                e.article
+                    .and_then(|id| news.iter().find(|a| a.id == id))
+                    .and_then(|a| a.image.clone())
+            });
+            let full_title = e
+                .article
+                .and_then(|id| news.iter().find(|a| a.id == id))
+                .map(|a| a.title.clone())
+                .unwrap_or_else(|| format!("CM: {}", e.name));
+            let mut periods: Vec<(i64, i64)> = Vec::new();
+            if let (Some(s), Some(en)) = (e.league_selection, e.ends) {
+                periods.push((s, en));
+            }
+            // The CM's own phases, so a card can show when each one starts.
+            let mut milestones: Vec<(String, i64)> = Vec::new();
+            if let Some(s) = e.league_selection {
+                milestones.push((t!("League Selection").to_string(), s));
+            }
+            if let Some(r) = e.round1 {
+                milestones.push((t!("Round 1").to_string(), r));
+            }
+            if let Some(en) = e.ends {
+                milestones.push((t!("Ends").to_string(), en));
+            }
             out.push(TimelineItem {
                 name: format!("CM: {}", e.name),
                 start,
@@ -225,18 +542,32 @@ pub(crate) fn timeline(
                 article: e.article,
                 detail,
                 estimated,
+                image,
+                full_title,
+                periods,
+                milestones,
             });
         }
     }
     for a in news {
         let Some(cat) = category(a) else { continue };
+        // Ranges that ended before the announcement was posted are its text referring back to an
+        // older campaign, not this event's own window; repeated ones are the same window twice.
+        let mut periods: Vec<(i64, i64)> = a
+            .periods
+            .iter()
+            .copied()
+            .filter(|(_, e)| *e >= a.posted)
+            .collect();
+        periods.sort_unstable();
+        periods.dedup();
         let (Some(start), Some(end)) = (
-            a.periods.iter().map(|p| p.0).min().or(a.starts),
-            a.periods.iter().map(|p| p.1).max(),
+            periods.iter().map(|p| p.0).min().or(a.starts),
+            periods.iter().map(|p| p.1).max(),
         ) else {
             continue;
         };
-        if end <= now || start >= horizon {
+        if end <= window_start || start >= window_end {
             continue;
         }
         let name = match (cat, &a.conditions) {
@@ -253,8 +584,45 @@ pub(crate) fn timeline(
             .as_ref()
             .map(|c| c.text.clone())
             .unwrap_or_default();
-        // "Coming soon" and "out now" announcements of the same thing.
-        if out.iter().any(|o| o.name == name && o.start == start) {
+        // A run with several windows gets a milestone per distinct start, so its bars can be read
+        // apart; more than `MAX_MILESTONES` starts is truncation, not detail.
+        let starts: Vec<i64> = {
+            let mut s: Vec<i64> = periods.iter().map(|p| p.0).collect();
+            s.dedup();
+            s
+        };
+        let milestones: Vec<(String, i64)> = if starts.len() > 1 {
+            starts
+                .iter()
+                .take(MAX_MILESTONES)
+                .enumerate()
+                .map(|(i, s)| (tf!("Part {}", i + 1), *s))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // "Coming soon" and "out now" announcements of the same thing: one card, and the one
+        // carrying official artwork wins, so the teaser does not hide the banner.
+        if let Some(dup) = out
+            .iter_mut()
+            .find(|o| same_event(o, cat, &name, start, end))
+        {
+            if dup.image.is_none() && a.image.is_some() {
+                dup.image = a.image.clone();
+                if dup.article.is_none() && dup.cat != Cat::Cm {
+                    dup.article = Some(a.id);
+                    dup.full_title = a.title.clone();
+                }
+            }
+            // The merge keeps the widest window and the fullest schedule of the two.
+            dup.start = dup.start.min(start);
+            dup.end = dup.end.max(end);
+            if periods.len() > dup.periods.len() {
+                dup.periods = periods;
+            }
+            if milestones.len() > dup.milestones.len() {
+                dup.milestones = milestones;
+            }
             continue;
         }
         out.push(TimelineItem {
@@ -265,10 +633,25 @@ pub(crate) fn timeline(
             article: Some(a.id),
             detail,
             estimated: false,
+            image: a.image.clone(),
+            full_title: a.title.clone(),
+            periods,
+            milestones,
         });
     }
     out.sort_by_key(|i| (i.start, i.end));
     out
+}
+
+/// The `days` after `now` only: the window the timeline used before it had an axis.
+#[cfg(test)]
+fn timeline(
+    cms: &[&EventPreset],
+    news: &[Announcement],
+    now: i64,
+    days: i64,
+) -> Vec<TimelineItem> {
+    timeline_in_window(cms, news, now, now + days * 86_400)
 }
 
 impl App {
@@ -284,7 +667,14 @@ impl App {
         self.roster.profile.hash(&mut h);
         self.planner.files.len().hash(&mut h);
         self.live.data.as_ref().map(|d| d.checked_at).hash(&mut h);
+        self.live
+            .data
+            .as_ref()
+            .map_or(0, |d| d.announcements.len())
+            .hash(&mut h);
         self.kb.umalator_presets.len().hash(&mut h);
+        self.home.timeline_window_start.hash(&mut h);
+        self.home.timeline_window_end.hash(&mut h);
         crate::ui_util::today().hash(&mut h);
         h.finish()
     }
@@ -296,6 +686,7 @@ impl App {
 
     /// Home's derived data, rebuilt only when what it depends on changed.
     pub(crate) fn home_cache(&mut self) -> HomeCache {
+        self.home.ensure_timeline_window(crate::live::now());
         let key = self.home_key();
         if let Some(c) = self.home.cache.as_ref().filter(|c| c.key == key) {
             return c.clone();
@@ -307,7 +698,6 @@ impl App {
 
     fn build_home(&mut self, key: u64) -> HomeCache {
         let today = crate::ui_util::today();
-        let now = crate::live::now();
         let mut c = HomeCache {
             key,
             ..Default::default()
@@ -477,15 +867,21 @@ impl App {
             }
         }
         c.recent_results.sort_by(|a, b| b.1.cmp(&a.1));
-        // The next three weeks.
+        // The window around today, past events included: the canvas draws what already ended.
         let news = self
             .live
             .data
             .as_ref()
             .map(|d| d.announcements.clone())
             .unwrap_or_default();
-        let cm_refs: Vec<&EventPreset> = cms.iter().collect();
-        c.timeline = timeline(&cm_refs, &news, now, 21);
+        let all_cms: Vec<&EventPreset> =
+            self.kb.umalator_presets.iter().filter(|e| e.is_cm()).collect();
+        c.timeline = timeline_in_window(
+            &all_cms,
+            &news,
+            self.home.timeline_window_start,
+            self.home.timeline_window_end,
+        );
         // The stable.
         let released_umas = self
             .kb

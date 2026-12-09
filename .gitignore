@@ -1,3 +1,9 @@
+# Local project & AI workspace
+/.commandcode/
+/.cortex/
+/APPsub_UmaYu/
+/.tmp_audit/
+
 # Your account: the app writes blank ones from app/templates on first run.
 # Never commit these; ⚙ → Save my data makes a profile file to keep or share instead.
 /account/
@@ -6,28 +12,49 @@
 /results/
 /profiles/
 /.zcode/
-/opencode.json.bk
 /Push_github/
-/UmaYu-push.bat
 /CHANGELOG.md
 
 # Build output, and the per-machine toolchain setup that app/setup-toolchain.ps1 writes
 /app/target/
 /app/.cargo/
 *.dll
-
+*.exe
+*.pdb
 
 # Downloaded on demand by the Ask tab
 /tools/opencode/
 
-# Generated
+# Generated, logs and runtime dumps
 /dist/
 /knowledge/digest/
-*.simulate.log
+*.log
+*.log.*
+*.dmp
 __pycache__/
+*.py[cod]
+.venv/
+venv/
 
-# Exported files (e.g. audio from Music tab)
-/exports/
+# Mimosa security-scan artifacts (root, app/ and nested evidence folders)
+.mimosa/
+
+# Secrets & credentials: keep them in app Settings or environment variables, never in git
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+*credentials*.json
+*credentials*.toml
+*credentials*.xml
+*secret*.json
+*secret*.toml
+
+# Exported files (e.g. audio from Music tab, subtitles from Live tab)
+exports/
 
 # Local only: development plans and the demo launcher
 /plan/
@@ -37,4 +64,14 @@ __pycache__/
 /UmaYu-reset.bat
 /UmaYu-setup.iss
 
-CHANGELOG.md
+# OS / editor / backup files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.bak
+*.bk
+*.tmp
+*.orig
+*.swp

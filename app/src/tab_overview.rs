@@ -1,6 +1,6 @@
 //! Home, the hub: a greeting with quick actions, the next Champions Meeting as a command centre,
-//! the next three weeks of events, where you left off, your stable at a glance, and a few daily
-//! picks. Its data comes from `home.rs`, rebuilt only when something changes.
+//! the month of events ahead, where you left off, your stable at a glance, and a few daily picks.
+//! Its data comes from `home.rs`, rebuilt only when something changes.
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, StrokeKind, pos2,
@@ -9,10 +9,10 @@ use eframe::egui::{
 
 use crate::charts;
 use crate::data::{CardType, Rarity, Uma};
-use crate::home::{Cat, HomeCache};
+use crate::home::{Cat, DateColumn, HomeCache, TimelineItem, TimelineLayout, TimelineStatus};
 use crate::knowledge::{Distance, EventPreset, Style, grade_rank};
 use crate::tab_planner::Plan;
-use crate::theme::{pal, size};
+use crate::theme::{Palette, pal, size};
 use crate::ui_util::UiExt;
 use crate::ui_util::{badge, semibold, today, type_color, type_icon};
 use crate::{App, CareerTab, CollectionTab, Jump, Tab};
@@ -24,6 +24,99 @@ const SEGMENTS: [(&str, f32); 4] = [
     ("SR, maxed", 0.38),
     ("SR", 0.2),
 ];
+
+/// The gap between cards in the vertical layout.
+const COLUMN_GAP: f32 = 12.0;
+/// Height of an event card's banner strip (a ~3.2:1 crop at the column width).
+const EVENT_BANNER_HEIGHT: f32 = 84.0;
+/// The day-by-day calendar: the month band, the day header under it, and how tall one swimlane of
+/// event bars is.
+const MONTH_BAND_H: f32 = 19.0;
+const DAY_HEADER_H: f32 = 28.0;
+const LANE_H: f32 = 52.0;
+const LANE_GAP: f32 = 8.0;
+/// A bar's inline details drawer: how tall it is when open, and one line of it.
+const EXPANDED_H: f32 = 84.0;
+const DRAWER_ROW_H: f32 = 15.0;
+/// The padding inside a bar, and the narrowest a bar is drawn so a short event stays legible.
+const BAR_PAD: f32 = 9.0;
+const MIN_EVENT_CARD_W: f32 = 172.0;
+/// Quick-search field width, and how far left of the viewport the `Today` line is parked.
+const TIMELINE_SEARCH_W: f32 = 220.0;
+const TODAY_LEAD: f32 = 0.35;
+/// The calendar rail is scrolled by the wheel at this multiplier, and faster while Shift is held.
+const WHEEL_HSCROLL_SPEED: f32 = 2.6;
+const WHEEL_HSCROLL_FAST: f32 = 4.8;
+/// Dragging with the middle button pans this much faster than the pointer moves.
+const MIDDLE_DRAG_SPEED: f32 = 2.5;
+/// How close to an end of the rail counts as sitting on it, which is what pages two more months.
+const EDGE_EPS: f32 = 1.0;
+/// The band at each end where the rail draws its paging pill: wide enough that parking the view at
+/// an end by wheel or scrollbar leaves the pill visible and clickable, rather than showing it for
+/// the single frame between reaching the end and the chunk it already started.
+const EDGE_PILL_BAND: f32 = crate::home::DAY_COL_W;
+/// An edge pill's height, and the gap above the strip it sits in.
+const EDGE_PILL_H: f32 = 22.0;
+const EDGE_STRIP_GAP: f32 = 10.0;
+/// The strip under the day headers the pill sits in, reserved whether or not it is drawn.
+const EDGE_PILL_STRIP: f32 = EDGE_PILL_H + EDGE_STRIP_GAP;
+/// A card's footer row height and the gap between its pieces.
+const FOOTER_H: f32 = 24.0;
+const FOOTER_GAP: f32 = 6.0;
+/// The narrowest a card may get in the vertical layout's wrapped rows.
+const SECTION_CARD_MIN: f32 = 262.0;
+
+/// How an edge pill of the calendar rail behaves: it pages the window, it is waiting on older
+/// pages, or it reports that there is nothing more at that end.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EdgePill {
+    Action,
+    Loading,
+    Note,
+}
+
+/// Draws one pill at a rail's end and returns its response. `anchor` is the pill's outer corner:
+/// its top-left when `right_aligned` is false, its top-right when it is.
+fn edge_pill(
+    ui: &egui::Ui,
+    anchor: egui::Pos2,
+    right_aligned: bool,
+    label: &str,
+    state: EdgePill,
+    p: Palette,
+) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(size::XS), p.text);
+    let width = galley.size().x + 18.0;
+    let left = if right_aligned { anchor.x - width } else { anchor.x };
+    let rect = Rect::from_min_size(pos2(left, anchor.y), vec2(width, EDGE_PILL_H));
+    let resp = ui.interact(
+        rect,
+        ui.scope_id().with(("timeline_edge", label)),
+        Sense::click(),
+    );
+    if state != EdgePill::Note {
+        let (fill, stroke) = match state {
+            EdgePill::Action => (p.raised, Stroke::new(1.0, p.border)),
+            _ => (p.surface, Stroke::new(1.0, p.border.gamma_multiply(0.6))),
+        };
+        ui.painter()
+            .rect(rect, CornerRadius::same(11), fill, stroke, StrokeKind::Inside);
+    }
+    let color = if state == EdgePill::Action {
+        p.text
+    } else {
+        p.weak
+    };
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, color);
+    if state == EdgePill::Action {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
 
 /// The widgets below the timeline, in pairs on wide windows.
 #[derive(Clone, Copy, PartialEq)]
@@ -153,10 +246,649 @@ fn widget_card(
     natural
 }
 
+/// A small clickable pill for the timeline's category filters: an optional series dot, the
+/// label, and whether it is the active filter.
+fn filter_pill(ui: &mut egui::Ui, label: &str, dot: Option<Color32>, on: bool) -> egui::Response {
+    let p = pal(ui);
+    let text = RichText::new(label.to_string())
+        .size(size::SM)
+        .color(if on { p.text } else { p.weak });
+    let galley = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    let dot_w = if dot.is_some() { 12.0 } else { 0.0 };
+    let desired = vec2(galley.size().x + 20.0 + dot_w, 26.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(13),
+            if on {
+                p.accent.gamma_multiply(if ui.visuals().dark_mode { 0.24 } else { 0.15 })
+            } else if resp.hovered() {
+                p.hover
+            } else {
+                p.raised
+            },
+            Stroke::new(1.0, if on { p.accent_strong } else { p.border }),
+            StrokeKind::Inside,
+        );
+        let mut x = rect.left() + 10.0;
+        if let Some(color) = dot {
+            painter.circle_filled(pos2(x + 4.0, rect.center().y), 4.0, color);
+            x += dot_w;
+        }
+        painter.galley(
+            pos2(x, rect.center().y - galley.size().y / 2.0),
+            galley,
+            p.text,
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Paints `tex` into `rect` cropped to fill it (no stretching, no letterboxing), through a
+/// textured rounded rect so the corners stay clean.
+fn paint_cover(ui: &egui::Ui, rect: Rect, tex: &egui::TextureHandle, radius: CornerRadius) {
+    let src = tex.size_vec2();
+    if src.x <= 0.0 || src.y <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let target = rect.width() / rect.height();
+    let source = src.x / src.y;
+    let uv = if source > target {
+        // Wider than the slot: keep the height, crop the sides.
+        let keep = target / source;
+        Rect::from_center_size(pos2(0.5, 0.5), vec2(keep, 1.0))
+    } else {
+        let keep = source / target;
+        Rect::from_center_size(pos2(0.5, 0.5), vec2(1.0, keep))
+    };
+    let shape = egui::epaint::RectShape::filled(rect, radius, Color32::WHITE)
+        .with_texture(tex.id(), uv);
+    ui.painter().add(egui::Shape::Rect(shape));
+}
+
+/// Paints a banner the way a card header wants it: filling the strip when the aspect is close,
+/// otherwise the whole artwork centered on a themed strip (so its title is never sliced off).
+fn paint_banner(
+    ui: &egui::Ui,
+    rect: Rect,
+    tex: &egui::TextureHandle,
+    radius: CornerRadius,
+    backdrop: Color32,
+) {
+    let src = tex.size_vec2();
+    if src.x <= 0.0 || src.y <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let target = rect.width() / rect.height();
+    let source = src.x / src.y;
+    if target <= source * 1.25 {
+        paint_cover(ui, rect, tex, radius);
+        return;
+    }
+    ui.painter().rect_filled(rect, radius, backdrop);
+    let scale = (rect.width() / src.x).min(rect.height() / src.y) * 0.96;
+    let size = src * scale;
+    let image = Rect::from_center_size(rect.center(), size);
+    paint_cover(ui, image, tex, CornerRadius::same(4));
+}
+
+/// The banner an event without cached artwork gets: a two-tone strip in its category colour with
+/// the category icon and name, so an estimated CM or an offline start still reads as a card.
+fn paint_fallback_banner(
+    ui: &egui::Ui,
+    rect: Rect,
+    item: &TimelineItem,
+    radius: CornerRadius,
+    dark: bool,
+) {
+    let p = pal(ui);
+    let color = charts::series(item.cat.slot(), dark);
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        radius,
+        color.gamma_multiply(if dark { 0.22 } else { 0.14 }),
+    );
+    let top = Rect::from_min_max(rect.left_top(), pos2(rect.right(), rect.center().y));
+    painter.rect_filled(
+        top,
+        CornerRadius {
+            nw: radius.nw,
+            ne: radius.ne,
+            sw: 0,
+            se: 0,
+        },
+        color.gamma_multiply(if dark { 0.30 } else { 0.20 }),
+    );
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, color.gamma_multiply(0.55)),
+        StrokeKind::Inside,
+    );
+    let icon_font = FontId::proportional(22.0);
+    painter.text(
+        rect.left_center() + vec2(14.0, 0.0),
+        Align2::LEFT_CENTER,
+        item.cat.icon(),
+        icon_font,
+        color,
+    );
+    painter.text(
+        rect.left_center() + vec2(44.0, 0.0),
+        Align2::LEFT_CENTER,
+        t!(item.cat.label()),
+        FontId::proportional(12.5),
+        p.text,
+    );
+}
+
+/// A card's identity across frames: its announcement, its name and when it starts.
+fn timeline_key(item: &TimelineItem) -> String {
+    format!(
+        "{}|{}|{}",
+        item.article.map_or_else(String::new, |id| id.to_string()),
+        item.name,
+        item.start
+    )
+}
+
+/// Whether a timeline entry matches the quick search: its title, category or details.
+fn timeline_matches(item: &TimelineItem, query: &str) -> bool {
+    let hit = |text: &str| text.to_lowercase().contains(query);
+    hit(&item.name)
+        || hit(&item.full_title)
+        || hit(&item.detail)
+        || hit(item.cat.label())
+        || hit(t!(item.cat.label()))
+}
+
+/// "Starts in 5 days" / "Ends in 3 h 20 min" / "Ended 2 days ago" for a timeline entry.
+fn timeline_timing(item: &TimelineItem, now: i64) -> String {
+    if item.estimated {
+        tf!("Starts {}", crate::live::fmt_until(item.start - now))
+    } else if item.end <= now {
+        tf!("Ended {}", crate::live::fmt_until(item.end - now))
+    } else if item.start <= now {
+        tf!("Ends {}", crate::live::fmt_until(item.end - now))
+    } else {
+        tf!("Starts {}", crate::live::fmt_until(item.start - now))
+    }
+}
+
+/// A card's date row hover: the exact local and UTC window, then the countdown.
+fn timeline_date_tooltip(item: &TimelineItem, now: i64) -> String {
+    format!(
+        "{} → {}\n{} → {} (UTC)\n{}",
+        crate::live::fmt_local(item.start),
+        crate::live::fmt_local(item.end),
+        crate::live::fmt_utc(item.start),
+        crate::live::fmt_utc(item.end),
+        timeline_timing(item, now)
+    )
+}
+
+/// "Tue, Dec 1" for a date column's header.
+fn column_title(col: &DateColumn) -> String {
+    let (y, m, d) = col.local_ymd;
+    crate::live::fmt_column_header(y, m, d, col.weekday)
+}
+
+/// "3 events" or "1 event", plus " · 5d later" when the column follows a gap.
+fn column_subtitle(col: &DateColumn) -> String {
+    let mut text = if col.items.len() == 1 {
+        t!("1 event").to_string()
+    } else {
+        tf!("{} events", col.items.len())
+    };
+    if let Some(days) = col.gap_days_from_prev
+        && days > 0
+    {
+        text.push_str(" · ");
+        text.push_str(&tf!("{}d later", days));
+    }
+    text
+}
+
+/// A calendar day's serial (days since 1970-01-01) in this computer's time zone.
+fn local_day_serial(t: i64) -> i64 {
+    let (y, m, d, ..) = crate::live::local(t);
+    crate::live::days_from_civil(y, m, d)
+}
+
+/// Where a moment sits on the day-by-day canvas.
+fn time_to_x(t: i64, window_start: i64, day_w: f32) -> f32 {
+    ((t - window_start) as f64 / 86_400.0 * f64::from(day_w)) as f32
+}
+
+/// The month band and the per-day ticks over the canvas: each month labelled once, each day
+/// column numbered, weekends shaded, today's column lifted, and every day's gridline carried down
+/// through all the swimlanes.
+fn paint_calendar_header(
+    painter: &egui::Painter,
+    canvas: Rect,
+    clip: Rect,
+    first_serial: i64,
+    days: usize,
+    day_w: f32,
+    today_serial: i64,
+    today_x: f32,
+    p: Palette,
+) {
+    let month_top = canvas.top();
+    let day_top = month_top + MONTH_BAND_H;
+    let mut i = 0;
+    while i < days {
+        let (y, m, _) = crate::live::civil_from_days(first_serial + i as i64);
+        let mut j = i + 1;
+        while j < days {
+            let (_, m2, _) = crate::live::civil_from_days(first_serial + j as i64);
+            if m2 != m {
+                break;
+            }
+            j += 1;
+        }
+        let x = canvas.left() + i as f32 * day_w;
+        let run_end = canvas.left() + j as f32 * day_w;
+        if i > 0 {
+            painter.line_segment(
+                [pos2(x, month_top), pos2(x, canvas.bottom())],
+                Stroke::new(1.0, p.border.gamma_multiply(0.7)),
+            );
+        }
+        // The label holds at the viewport's left edge while its month spans it, so the band always
+        // says which month is being read. It steps aside for the `Today` pill.
+        let label_x = x.max(clip.left()) + 6.0;
+        if run_end > clip.left() && x < clip.right() && (label_x - today_x).abs() > 90.0 {
+            painter.text(
+                pos2(label_x, month_top + 2.0),
+                Align2::LEFT_TOP,
+                crate::live::fmt_month_banner(y, m),
+                FontId::proportional(11.5),
+                p.weak,
+            );
+        }
+        i = j;
+    }
+    for i in 0..days {
+        let serial = first_serial + i as i64;
+        let (_, _, d) = crate::live::civil_from_days(serial);
+        let weekday = (serial + 4).rem_euclid(7) as u32;
+        let x = canvas.left() + i as f32 * day_w;
+        if weekday == 0 || weekday == 6 {
+            painter.rect_filled(
+                Rect::from_min_max(pos2(x, day_top), pos2(x + day_w, canvas.bottom())),
+                0,
+                p.hover.gamma_multiply(0.5),
+            );
+        }
+        if serial == today_serial {
+            painter.rect_filled(
+                Rect::from_min_max(pos2(x, month_top), pos2(x + day_w, canvas.bottom())),
+                0,
+                Color32::from_rgba_unmultiplied(
+                    p.accent_strong.r(),
+                    p.accent_strong.g(),
+                    p.accent_strong.b(),
+                    22,
+                ),
+            );
+        }
+        painter.line_segment(
+            [pos2(x, day_top), pos2(x, canvas.bottom())],
+            Stroke::new(1.0, p.border.gamma_multiply(0.35)),
+        );
+        let tick = crate::live::fmt_day_tick(weekday, d);
+        if serial == today_serial {
+            let galley =
+                painter.layout_no_wrap(tick, FontId::proportional(11.5), p.on_accent);
+            let pill = Rect::from_center_size(
+                pos2(x + day_w * 0.5, day_top + 12.0),
+                vec2(
+                    (galley.size().x + 14.0).min(day_w - 8.0),
+                    (galley.size().y + 6.0).min(DAY_HEADER_H - 6.0),
+                ),
+            );
+            painter.rect_filled(pill, CornerRadius::same(9), p.accent);
+            painter.galley(
+                pos2(
+                    pill.center().x - galley.size().x * 0.5,
+                    pill.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                p.on_accent,
+            );
+        } else {
+            painter.text(
+                pos2(x + day_w * 0.5, day_top + 5.0),
+                Align2::CENTER_TOP,
+                tick,
+                FontId::proportional(11.5),
+                p.text,
+            );
+        }
+    }
+    for y in [day_top, day_top + DAY_HEADER_H] {
+        painter.line_segment(
+            [pos2(canvas.left(), y), pos2(canvas.right(), y)],
+            Stroke::new(1.0, p.border),
+        );
+    }
+}
+
+/// Paints `text` on one line inside `rect`, elided with `…` when it does not fit, and returns the
+/// rect it covered so the caller can attach hover or click behaviour.
+fn paint_text_elided(
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> Rect {
+    if rect.width() <= 1.0 {
+        return rect;
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping {
+        max_width: rect.width(),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = painter.layout_job(job);
+    let pos = pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
+    painter.galley(pos, galley.clone(), color);
+    Rect::from_min_size(pos, galley.size())
+}
+
+/// One event bar of the day-by-day canvas, from its exact start to its exact end: its title, its
+/// exact times, where it stands (ended, live with its elapsed progress, or upcoming) and a tick per
+/// milestone. Its content is held inside the viewport when the bar is wider than it, and `reserved`
+/// is the width its buttons will take out of the second line.
+fn paint_timeline_bar(
+    painter: &egui::Painter,
+    item: &TimelineItem,
+    rect: Rect,
+    clip: Rect,
+    now: i64,
+    dark: bool,
+    p: Palette,
+    window_start: i64,
+    day_w: f32,
+    reserved: f32,
+    span_frac: f32,
+) {
+    let status = item.status(now);
+    let color = charts::series(item.cat.slot(), dark);
+    let radius = CornerRadius::same(8);
+    let ended = status == TimelineStatus::Ended;
+    painter.rect_filled(rect, radius, if ended { p.surface } else { p.raised });
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(
+            1.0,
+            if ended {
+                p.border.gamma_multiply(0.55)
+            } else {
+                p.border
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    // The category's colour down the leading edge: dim once it ended, the accent while it runs.
+    painter.rect_filled(
+        Rect::from_min_size(
+            rect.min + vec2(0.0, 3.0),
+            vec2(3.0, (rect.height() - 6.0).max(0.0)),
+        ),
+        CornerRadius::same(2),
+        match status {
+            TimelineStatus::Ended => color.gamma_multiply(0.4),
+            TimelineStatus::Live => p.accent,
+            TimelineStatus::Upcoming => color,
+        },
+    );
+    // A live bar fills up to now, so its progress is read at a glance.
+    if status == TimelineStatus::Live && item.end > item.start {
+        let frac =
+            ((now - item.start) as f32 / (item.end - item.start) as f32).clamp(0.0, 1.0);
+        painter.rect_filled(
+            Rect::from_min_size(
+                pos2(rect.left(), rect.bottom() - 3.0),
+                vec2(rect.width() * frac, 3.0),
+            ),
+            CornerRadius::same(2),
+            color,
+        );
+    }
+    // A bar narrower than its card is widened so it stays legible; its exact run is underlined.
+    if span_frac < 0.99 {
+        painter.line_segment(
+            [
+                pos2(rect.left() + 5.0, rect.bottom() - 1.5),
+                pos2(
+                    rect.left() + (rect.width() * span_frac).max(8.0) - 1.0,
+                    rect.bottom() - 1.5,
+                ),
+            ],
+            Stroke::new(2.0, color),
+        );
+    }
+    for (_, at) in &item.milestones {
+        let x = rect.left() + time_to_x(*at, window_start, day_w);
+        if x > rect.left() + 5.0 && x < rect.right() - 5.0 {
+            painter.line_segment(
+                [pos2(x, rect.bottom() - 9.0), pos2(x, rect.bottom() - 3.0)],
+                Stroke::new(1.5, p.accent.gamma_multiply(0.75)),
+            );
+        }
+    }
+    let vis = rect.intersect(clip);
+    if vis.width() < 40.0 {
+        return;
+    }
+    // Sticky content: the text, the chip and the buttons stay inside the viewport however long the
+    // bar is, so a two-month event is still readable from the middle of it.
+    let left = vis.left() + BAR_PAD;
+    let right = vis.right() - BAR_PAD;
+    if right <= left {
+        return;
+    }
+    let chip = match status {
+        TimelineStatus::Ended => (format!("✓ {}", t!("Ended")), p.weak),
+        TimelineStatus::Live => (format!("● {}", t!("Live now")), p.good),
+        TimelineStatus::Upcoming if item.estimated => (format!("≈ {}", t!("Estimated")), p.warn),
+        TimelineStatus::Upcoming => (timeline_timing(item, now), p.weak),
+    };
+    let galley = painter.layout_no_wrap(chip.0.clone(), FontId::proportional(10.0), chip.1);
+    let chip_w = galley.size().x + 12.0;
+    let mut chip_right = right;
+    if chip_w < right - left {
+        let pill = Rect::from_min_size(
+            pos2(right - chip_w, rect.top() + 5.0),
+            vec2(chip_w, 15.0),
+        );
+        painter.rect_filled(
+            pill,
+            CornerRadius::same(7),
+            Color32::from_rgba_unmultiplied(chip.1.r(), chip.1.g(), chip.1.b(), 30),
+        );
+        painter.galley(
+            pos2(
+                pill.center().x - galley.size().x * 0.5,
+                pill.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            chip.1,
+        );
+        chip_right = pill.left() - 6.0;
+    }
+    paint_text_elided(
+        painter,
+        Rect::from_min_max(pos2(left, rect.top() + 3.0), pos2(chip_right, rect.top() + 21.0)),
+        &item.name,
+        FontId::proportional(12.5),
+        if ended { p.weak } else { p.text },
+    );
+    let times = format!(
+        "{} – {}",
+        crate::live::fmt_short_date_time(item.start),
+        crate::live::fmt_short_date_time(item.end)
+    );
+    paint_text_elided(
+        painter,
+        Rect::from_min_max(
+            pos2(left, rect.top() + 23.0),
+            pos2((right - reserved - 4.0).max(left), rect.top() + 39.0),
+        ),
+        &times,
+        FontId::proportional(10.0),
+        p.weak,
+    );
+}
+
+/// The inline drawer under an open bar: its full title, its exact local and UTC window, its
+/// conditions and its milestones, in a block whose height is settled before anything is drawn so
+/// the swimlanes never shift under the pointer.
+fn paint_bar_drawer(
+    painter: &egui::Painter,
+    item: &TimelineItem,
+    rect: Rect,
+    clip: Rect,
+    now: i64,
+    p: Palette,
+) {
+    // The drawer is held inside the viewport like the bar's own text, so a bar that starts before
+    // the visible range still opens something readable.
+    let rect = rect.intersect(clip);
+    if rect.width() < 40.0 || rect.height() < 18.0 {
+        return;
+    }
+    painter.rect_filled(rect, CornerRadius::same(8), p.surface);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, p.border.gamma_multiply(0.85)),
+        StrokeKind::Inside,
+    );
+    let mut lines: Vec<(String, Color32)> = Vec::new();
+    if item.full_title != item.name {
+        lines.push((item.full_title.clone(), p.text));
+    }
+    lines.push((
+        format!(
+            "{} → {}",
+            crate::live::fmt_day_time(item.start),
+            crate::live::fmt_day_time(item.end)
+        ),
+        p.weak,
+    ));
+    lines.push((
+        format!(
+            "{} → {} (UTC)",
+            crate::live::fmt_utc(item.start),
+            crate::live::fmt_utc(item.end)
+        ),
+        p.weak,
+    ));
+    if !item.detail.is_empty() {
+        lines.push((item.detail.trim().to_string(), p.weak));
+    }
+    if !item.milestones.is_empty() {
+        let text = item
+            .milestones
+            .iter()
+            .map(|(label, at)| format!("{label}: {}", crate::live::fmt_short_date_time(*at)))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        lines.push((text, p.accent_strong));
+    }
+    lines.push((
+        format!(
+            "{} · {}",
+            item.status(now).label(),
+            timeline_timing(item, now)
+        ),
+        if item.status(now) == TimelineStatus::Live {
+            p.good
+        } else {
+            p.weak
+        },
+    ));
+    let inner = rect.shrink2(vec2(BAR_PAD, 5.0));
+    for (i, (text, color)) in lines.iter().enumerate().take(5) {
+        let top = inner.top() + i as f32 * DRAWER_ROW_H;
+        if top + DRAWER_ROW_H > inner.bottom() + 0.5 {
+            break;
+        }
+        paint_text_elided(
+            painter,
+            Rect::from_min_max(pos2(inner.left(), top), pos2(inner.right(), top + DRAWER_ROW_H)),
+            text,
+            FontId::proportional(11.0),
+            *color,
+        );
+    }
+}
+
+/// A small status chip in a banner's corner, on a scrim in the theme's background colour so the
+/// artwork underneath stays legible.
+fn paint_banner_chip(ui: &egui::Ui, banner: Rect, label: &str, color: Color32) {
+    let p = pal(ui);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(10.5), color);
+    let size = vec2(galley.size().x + 14.0, 17.0);
+    let pill = Rect::from_min_size(pos2(banner.right() - size.x - 6.0, banner.top() + 6.0), size);
+    let scrim = Color32::from_rgba_unmultiplied(p.bg.r(), p.bg.g(), p.bg.b(), 205);
+    ui.painter().rect_filled(pill, CornerRadius::same(8), scrim);
+    ui.painter()
+        .galley(pill.center() - galley.size() * 0.5, galley, color);
+}
+
+/// Paints `text` on one line inside `rect`, elided with `…` when it does not fit, and returns the
+/// rect it covered so the caller can attach hover or click behaviour.
+fn paint_line_elided(
+    ui: &egui::Ui,
+    rect: Rect,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> Rect {
+    paint_text_elided(ui.painter(), rect, text, font, color)
+}
+
+/// The width a card footer's button needs for `text`: its label plus the button's own padding and
+/// border, so the label never wraps.
+fn footer_button_width(ui: &egui::Ui, text: &str) -> f32 {
+    let pad = ui.spacing().button_padding.x * 2.0 + 4.0;
+    ui.painter()
+        .layout_no_wrap(
+            text.to_owned(),
+            FontId::proportional(size::XS),
+            pal(ui).text,
+        )
+        .size()
+        .x
+        + pad
+}
+
 impl App {
     pub(crate) fn overview(&mut self, ui: &mut egui::Ui) {
         let cache = self.home_cache();
         let now_t = ui.input(|i| i.time);
+        // The first frame parks the timeline on today, like the reference screenshot.
+        if self.home.shown_at.is_none() {
+            self.home.timeline_jump_today = true;
+        }
         let shown = *self.home.shown_at.get_or_insert(now_t);
         // Numbers count up once a session, over 0.9 s.
         let t = (((now_t - shown) / 0.9) as f32).clamp(0.0, 1.0);
@@ -822,15 +1554,22 @@ impl App {
         }
     }
 
-    /// The next three weeks as bars on a time axis: CMs, Legend Races, events, scouts and campaigns.
+    /// The month ahead as a horizontal date-column timeline (or stacked date sections): a toolbar,
+    /// category pills, then one column per start day with stacked banner cards (`home.rs` groups
+    /// the data). Returns the CM whose `📋 Plan` was pressed, applied by the caller.
     fn home_timeline(&mut self, ui: &mut egui::Ui, c: &HomeCache) {
         let p = pal(ui);
         let dark = ui.visuals().dark_mode;
+        // The window's edges page two more months in on demand: take what finished, start what the
+        // last frame's pills, wheel overscroll or steppers asked for.
+        self.timeline_chunk_poll(ui.ctx());
         let loading = self.live.rx.is_some() && self.live.data.is_none();
+        // A "📋 Plan" press, applied after the card is drawn (it changes tab and the draft plan).
+        let mut plan_cm: Option<EventPreset> = None;
         widget_card(
             ui,
             t!("Coming up"),
-            t!("The next three weeks from the game's news. Click a bar to read its announcement."),
+            t!("The two months around today, day by day: each event runs from its exact start to its exact end, an accent line marks the current time, and every card opens into its dates, conditions and announcement."),
             None,
             |ui| {
                 if loading {
@@ -839,7 +1578,7 @@ impl App {
                 }
                 if c.timeline.is_empty() {
                     let why = if self.live.data.is_some() {
-                        t!("Nothing announced for the next three weeks yet.")
+                        t!("Nothing announced for the month ahead yet.")
                     } else {
                         t!("The news hasn't been fetched yet (Settings → Data and updates).")
                     };
@@ -847,155 +1586,1252 @@ impl App {
                     return;
                 }
                 let now = crate::live::now();
-                let days = 21i64;
-                let w = ui.available_width();
-                let lane_h = 26.0;
-                let font = FontId::proportional(12.0);
-                // Pack bars into lanes, leaving room for labels that don't fit inside.
-                let x_of = |t: i64, left: f32, width: f32| {
-                    left + width * ((t - now) as f32 / (days * 86_400) as f32).clamp(0.0, 1.0)
-                };
-                let mut lanes: Vec<f32> = Vec::new();
-                let mut placed: Vec<(usize, usize)> = Vec::new();
-                for (k, item) in c.timeline.iter().enumerate() {
-                    let (a, b) = (x_of(item.start, 0.0, w), x_of(item.end, 0.0, w));
-                    let label_w = ui
-                        .painter()
-                        .layout_no_wrap(item.name.clone(), font.clone(), p.text)
-                        .size()
-                        .x
-                        + 14.0;
-                    let occupied_to = if b - a >= label_w { b } else { b + label_w };
-                    let lane = lanes
-                        .iter()
-                        .position(|end| *end + 6.0 <= a)
-                        .unwrap_or_else(|| {
-                            lanes.push(f32::NEG_INFINITY);
-                            lanes.len() - 1
-                        });
-                    lanes[lane] = occupied_to;
-                    placed.push((k, lane));
-                }
-                let (rect, resp) = ui.allocate_exact_size(
-                    vec2(w, 22.0 + lanes.len() as f32 * lane_h),
-                    Sense::click(),
-                );
-                let painter = ui.painter_at(rect);
-                let x = |t: i64| x_of(t, rect.left(), rect.width());
-                // Day ticks, labels every few days, and today.
-                const MONTHS: [&str; 12] = [
-                    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
-                    "Dec",
-                ];
-                for d in 0..=days {
-                    let tx = x(now + d * 86_400);
-                    painter.line_segment(
-                        [pos2(tx, rect.top() + 16.0), pos2(tx, rect.bottom())],
-                        Stroke::new(
-                            1.0,
-                            p.border.gamma_multiply(if d % 7 == 0 { 1.0 } else { 0.45 }),
-                        ),
-                    );
-                    if d % 3 == 0 && d < days {
-                        let (_, m, day, _, _, _) = crate::live::local(now + d * 86_400);
-                        let label = if d == 0 {
-                            t!("Today").to_string()
-                        } else if crate::lang::current() == crate::lang::Lang::Vi {
-                            format!("{day}/{m}")
-                        } else {
-                            format!("{} {day}", MONTHS[(m as usize).clamp(1, 12) - 1])
-                        };
-                        painter.text(
-                            pos2(tx + 3.0, rect.top()),
-                            Align2::LEFT_TOP,
-                            label,
-                            FontId::proportional(11.0),
-                            p.weak,
-                        );
-                    }
-                }
-                painter.line_segment(
-                    [
-                        pos2(rect.left() + 1.0, rect.top() + 14.0),
-                        pos2(rect.left() + 1.0, rect.bottom()),
-                    ],
-                    Stroke::new(2.0, p.accent),
-                );
-                let mut hovered = None;
-                for (k, lane) in &placed {
-                    let item = &c.timeline[*k];
-                    let top = rect.top() + 22.0 + *lane as f32 * lane_h;
-                    let bar = Rect::from_min_max(
-                        pos2(x(item.start).max(rect.left()), top),
-                        pos2(x(item.end).max(x(item.start) + 6.0), top + lane_h - 6.0),
-                    );
-                    let color = charts::series(item.cat.slot(), dark);
-                    let fill = if item.estimated {
-                        color.gamma_multiply(0.45)
-                    } else {
-                        color
-                    };
-                    let r = CornerRadius::same(4);
-                    painter.rect_filled(bar, r, fill);
-                    if item.estimated {
-                        painter.rect_stroke(bar, r, Stroke::new(1.0, color), StrokeKind::Inside);
-                    }
-                    let galley = painter.layout_no_wrap(item.name.clone(), font.clone(), p.text);
-                    if galley.size().x + 12.0 <= bar.width() {
-                        painter.text(
-                            pos2(bar.left() + 6.0, bar.center().y),
-                            Align2::LEFT_CENTER,
-                            &item.name,
-                            font.clone(),
-                            charts::ink_on(fill),
-                        );
-                    } else {
-                        painter.text(
-                            pos2(bar.right() + 6.0, bar.center().y),
-                            Align2::LEFT_CENTER,
-                            &item.name,
-                            font.clone(),
-                            p.text,
-                        );
-                    }
-                    if resp
-                        .hover_pos()
-                        .is_some_and(|h| bar.expand2(vec2(0.0, 3.0)).contains(h))
-                    {
-                        painter.rect_stroke(bar, r, Stroke::new(1.5, p.text), StrokeKind::Outside);
-                        hovered = Some(*k);
-                    }
-                }
-                if let Some(k) = hovered {
-                    let item = &c.timeline[k];
-                    let mut text = format!(
-                        "{}\n{} → {}",
-                        item.name,
-                        crate::live::fmt_local(item.start),
-                        crate::live::fmt_local(item.end)
-                    );
-                    if !item.detail.is_empty() {
-                        text += &format!("\n{}", item.detail);
-                    }
-                    if item.article.is_some() {
-                        text += &format!("\n{}", t!("Click to read the announcement."));
-                    }
-                    let clicked = resp.clicked();
-                    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(text);
-                    if clicked && let Some(id) = item.article {
-                        crate::ui_util::open_url(&crate::live::article_url(id));
-                    }
-                }
+                let (y, m, d, _, _, _) = crate::live::local(now);
+                let today_serial = crate::live::days_from_civil(y, m, d);
+                self.timeline_clock_bar(ui, now);
+                ui.add_space(8.0);
+                let shown = self.timeline_shown(c);
+                let columns = crate::home::group_by_local_day(&c.timeline, &shown);
+                let viewport = ui.available_width();
+                self.timeline_toolbar(ui, shown.len(), c.timeline.len());
                 ui.add_space(6.0);
-                let present: Vec<(Color32, &str)> = Cat::ALL
-                    .into_iter()
-                    .filter(|cat| c.timeline.iter().any(|i| i.cat == *cat))
-                    .map(|cat| (charts::series(cat.slot(), dark), t!(cat.label())))
-                    .collect();
-                charts::legend(ui, &present);
+                self.timeline_filter_row(ui, c, dark);
+                ui.add_space(8.0);
+                if shown.is_empty() {
+                    ui.label(
+                        RichText::new(t!("No matching events."))
+                            .size(size::SM)
+                            .color(p.weak),
+                    );
+                    return;
+                }
+                let (window_start, window_end) = (
+                    self.home.timeline_window_start,
+                    self.home.timeline_window_end,
+                );
+                plan_cm = match self.home.timeline_layout {
+                    TimelineLayout::Horizontal => self.timeline_canvas(
+                        ui,
+                        c,
+                        &shown,
+                        now,
+                        window_start,
+                        window_end,
+                        viewport,
+                    ),
+                    TimelineLayout::Vertical => {
+                        self.timeline_sections(ui, c, &columns, today_serial, now, dark)
+                    }
+                };
             },
         );
+        if let Some(cm) = plan_cm {
+            self.plan_for_cm(&cm);
+        }
+    }
+
+    /// Advances "Coming up"'s 2-month pagination: starts the chunks its edges asked for, takes the
+    /// ones that finished, and keeps the rail anchored when earlier days are prepended.
+    fn timeline_chunk_poll(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.home.timeline_want_past) {
+            self.timeline_start_past(ctx);
+        }
+        if std::mem::take(&mut self.home.timeline_want_future) {
+            self.timeline_start_future();
+        }
+        self.timeline_poll_past(ctx);
+        self.timeline_poll_future(ctx);
+    }
+
+    /// Starts paging the official feed back by two more months. The window itself only grows once
+    /// the batch lands, so nothing jumps while the pages are in flight, and a feed that has already
+    /// run out ends the range instead of asking for a page that cannot exist.
+    fn timeline_start_past(&mut self, ctx: &egui::Context) {
+        if self.home.loading_past.is_some() || self.home.past_exhausted {
+            return;
+        }
+        let Some(d) = self.live.data.as_ref() else {
+            self.home.past_exhausted = true;
+            return;
+        };
+        if d.news_exhausted {
+            self.home.past_exhausted = true;
+            return;
+        }
+        // A cache written before pagination existed holds whole pages from offset 0, so its item
+        // count is the offset the next page starts at.
+        let offset = d.news_offset.max(d.announcements.len());
+        let added = crate::home::WINDOW_CHUNK_DAYS;
+        let target = self.home.timeline_window_start - added * 86_400;
+        let rx = crate::live::spawn_fetch_older_news(offset, target, Some(ctx.clone()));
+        self.home.loading_past = Some(crate::home::ChunkLoadJob {
+            rx: Some(rx),
+            started_at: std::time::Instant::now(),
+            target,
+            added_days: added,
+        });
+        ctx.request_repaint_after(std::time::Duration::from_millis(120));
+    }
+
+    /// Takes the older pages once the worker hands them over, then prepends the two months.
+    fn timeline_poll_past(&mut self, ctx: &egui::Context) {
+        let Some(job) = self.home.loading_past.take() else {
+            return;
+        };
+        let Some(received) = job.rx.as_ref().map(|rx| rx.try_recv()) else {
+            return;
+        };
+        match received {
+            Ok(Ok(chunk)) => {
+                self.merge_older_news(&chunk);
+                self.home.timeline_window_start = job.target;
+                self.home.timeline_anchor_days += job.added_days;
+                self.home_dirty();
+                ctx.request_repaint();
+            }
+            Ok(Err(e)) => {
+                use crate::ui_util::ToastKind;
+                self.toast(tf!("Couldn't load earlier events: {}", e), ToastKind::Warn);
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.home.loading_past = Some(job);
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                // The worker died without an answer: the feed is the only thing that could have
+                // filled the new months, so this end is done.
+                self.home.past_exhausted = true;
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Grows the window two months further right. A schedule that has gone stale is quietly
+    /// checked again first, so the new months are not blank for want of a refresh.
+    fn timeline_start_future(&mut self) {
+        if self.home.loading_future.is_some() || self.home.future_exhausted {
+            return;
+        }
+        let chunk = crate::home::WINDOW_CHUNK_DAYS * 86_400;
+        let latest = self.timeline_known_end();
+        if latest <= 0 || self.home.timeline_window_end >= latest + chunk {
+            self.home.future_exhausted = true;
+            return;
+        }
+        let stale = self
+            .live
+            .data
+            .as_ref()
+            .is_none_or(|d| crate::live::now() - d.checked_at > crate::live::STALE_SECS);
+        if stale {
+            self.refresh_live(false);
+        }
+        self.home.loading_future = Some(crate::home::ChunkLoadJob {
+            rx: None,
+            started_at: std::time::Instant::now(),
+            target: self.home.timeline_window_end + chunk,
+            added_days: crate::home::WINDOW_CHUNK_DAYS,
+        });
+    }
+
+    /// Adopts the future chunk once its settle delay has passed, so even a window that grows from
+    /// data already in hand reads as a step rather than a jump.
+    fn timeline_poll_future(&mut self, ctx: &egui::Context) {
+        let Some(job) = self.home.loading_future.take() else {
+            return;
+        };
+        let settle = std::time::Duration::from_millis(crate::home::MIN_CHUNK_TRANSITION_MS);
+        if job.started_at.elapsed() < settle {
+            self.home.loading_future = Some(job);
+            ctx.request_repaint_after(settle);
+            return;
+        }
+        self.home.timeline_window_end = job.target;
+        self.home_dirty();
+        ctx.request_repaint();
+    }
+
+    /// The furthest moment any known event reaches: the end of the latest Champions Meeting or the
+    /// last announcement's window. `0` when nothing is known at all.
+    fn timeline_known_end(&self) -> i64 {
+        let mut latest = 0;
+        for e in &self.kb.umalator_presets {
+            let end = e
+                .ends
+                .or(e.round1)
+                .or_else(|| crate::live::date_epoch(&e.date).map(|d| d + 6 * 86_400));
+            if let Some(end) = end {
+                latest = latest.max(end);
+            }
+        }
+        if let Some(d) = &self.live.data {
+            for a in &d.announcements {
+                if let Some(end) = a.ends {
+                    latest = latest.max(end);
+                }
+                for (_, end) in &a.periods {
+                    latest = latest.max(*end);
+                }
+            }
+        }
+        latest
+    }
+
+    /// One end of the stacked layout: the pill that pages two more months in, or the state of the
+    /// chunk being loaded, or the note that nothing further exists.
+    fn timeline_edge_row(&mut self, ui: &mut egui::Ui, past: bool) {
+        let p = pal(ui);
+        let loading = if past {
+            self.home.loading_past.is_some()
+        } else {
+            self.home.loading_future.is_some()
+        };
+        let exhausted = if past {
+            self.home.past_exhausted
+        } else {
+            self.home.future_exhausted
+        };
+        let (action, note) = if past {
+            (
+                t!("← Previous 2 months"),
+                t!("Reached the earliest recorded news"),
+            )
+        } else {
+            (
+                t!("Next 2 months →"),
+                t!("No further events announced or estimated yet"),
+            )
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            if loading {
+                ui.label(
+                    RichText::new(t!("⏳ Loading the next two months…"))
+                        .size(size::XS)
+                        .color(p.weak),
+                );
+            } else if exhausted {
+                ui.label(RichText::new(note).size(size::XS).color(p.weak));
+            } else if ui.button(action).clicked() {
+                if past {
+                    self.home.timeline_want_past = true;
+                } else {
+                    self.home.timeline_want_future = true;
+                }
+                ui.ctx().request_repaint();
+            }
+        });
+        ui.add_space(6.0);
+    }
+
+    /// The timeline entries that pass the category pill and the quick search, in start order.
+    fn timeline_shown(&self, c: &HomeCache) -> Vec<usize> {
+        let filter = self.home.timeline_filter;
+        let query = self.home.timeline_search.trim().to_lowercase();
+        c.timeline
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| filter.is_none_or(|f| i.cat == f))
+            .filter(|(_, i)| query.is_empty() || timeline_matches(i, &query))
+            .map(|(k, _)| k)
+            .collect()
+    }
+
+    /// The live clock strip over the calendar: this computer's date and time with its UTC offset,
+    /// the Global server's UTC clock beside it, and what the three card states look like.
+    fn timeline_clock_bar(&self, ui: &mut egui::Ui, now: i64) {
+        let p = pal(ui);
+        let (local, utc) = crate::live::fmt_live_clock_strip(now);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+            badge(ui, format!("🕒 {local}"), p.accent_strong);
+            badge(ui, tf!("Server: {} UTC", utc), p.weak);
+            ui.label(
+                RichText::new(format!(
+                    "{} · {} · {}",
+                    t!("Ended"),
+                    t!("● Live"),
+                    t!("Upcoming")
+                ))
+                .size(size::XS)
+                .color(p.weak),
+            );
+        });
+        // The clock and the `Today` line only need to move every half minute, not every frame.
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(30));
+    }
+
+    /// The "Coming up" toolbar: the event count, the quick search, the layout switch, `📅 Today`
+    /// and the `◀`/`▶` column steppers.
+    fn timeline_toolbar(&mut self, ui: &mut egui::Ui, shown: usize, total: usize) {
+        let p = pal(ui);
+        let mut jump = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            badge(ui, tf!("{} / {} events", shown, total), p.accent_strong);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.home.timeline_search)
+                    .hint_text(t!("Search events…"))
+                    .desired_width(TIMELINE_SEARCH_W)
+                    .margin(vec2(8.0, 5.0)),
+            );
+            if !self.home.timeline_search.is_empty()
+                && ui
+                    .small_button("✕")
+                    .on_hover_text(t!("Clear the search"))
+                    .clicked()
+            {
+                self.home.timeline_search.clear();
+            }
+            crate::ui_util::segmented(
+                ui,
+                &mut self.home.timeline_layout,
+                &[
+                    (TimelineLayout::Horizontal, t!("Horizontal").to_string(), ""),
+                    (TimelineLayout::Vertical, t!("Vertical").to_string(), ""),
+                ],
+            );
+            if ui
+                .button(t!("📅 Today"))
+                .on_hover_text(t!("Jump to today's date"))
+                .clicked()
+            {
+                jump = true;
+            }
+            if self.home.timeline_layout == TimelineLayout::Horizontal {
+                let stride = crate::home::DAY_COL_W;
+                if ui
+                    .button("◀")
+                    .on_hover_text(t!("Earlier dates"))
+                    .clicked()
+                {
+                    if self.home.timeline_offset <= EDGE_EPS {
+                        self.home.timeline_want_past = true;
+                    } else {
+                        self.home.timeline_scroll_x =
+                            Some((self.home.timeline_offset - stride).max(0.0));
+                    }
+                }
+                if ui
+                    .button("▶")
+                    .on_hover_text(t!("Later dates"))
+                    .clicked()
+                {
+                    let max = self.home.timeline_max_offset;
+                    if max > 0.0 && self.home.timeline_offset >= max - EDGE_EPS {
+                        self.home.timeline_want_future = true;
+                    } else {
+                        self.home.timeline_scroll_x = Some(self.home.timeline_offset + stride);
+                    }
+                }
+            }
+        });
+        if jump {
+            self.home.timeline_jump_today = true;
+        }
+    }
+
+    /// "All (N)" and one pill per kind present, with its series colour and count.
+    fn timeline_filter_row(&mut self, ui: &mut egui::Ui, c: &HomeCache, dark: bool) {
+        let mut picked = self.home.timeline_filter;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            let all = picked.is_none();
+            if filter_pill(ui, &tf!("All ({})", c.timeline.len()), None, all).clicked() {
+                picked = None;
+            }
+            for cat in Cat::ALL {
+                let n = c.timeline.iter().filter(|i| i.cat == cat).count();
+                if n == 0 {
+                    continue;
+                }
+                let on = picked == Some(cat);
+                let color = charts::series(cat.slot(), dark);
+                let label = format!("{} ({n})", t!(cat.label()));
+                if filter_pill(ui, &label, Some(color), on).clicked() {
+                    picked = if on { None } else { Some(cat) };
+                }
+            }
+        });
+        self.home.timeline_filter = picked;
+    }
+
+    /// The horizontal day-by-day calendar: a month band and one column per civil day in the window,
+    /// then every event drawn from its exact start time to its exact end time in a swimlane, with
+    /// the accent `Today` line cutting the header and all the rows at the current time of day.
+    /// Returns the CM whose `📋 Plan` was pressed.
+    fn timeline_canvas(
+        &mut self,
+        ui: &mut egui::Ui,
+        c: &HomeCache,
+        shown: &[usize],
+        now: i64,
+        window_start: i64,
+        window_end: i64,
+        viewport: f32,
+    ) -> Option<EventPreset> {
+        let p = pal(ui);
+        let dark = ui.visuals().dark_mode;
+        let day_w = crate::home::DAY_COL_W;
+        let days = ((window_end - window_start) / 86_400).max(1) as usize;
+        let content_w = days as f32 * day_w;
+        let first_serial = local_day_serial(window_start);
+        let today_serial = local_day_serial(now);
+        let bars = crate::home::pack_swimlanes(
+            &c.timeline,
+            shown,
+            window_start,
+            day_w,
+            MIN_EVENT_CARD_W,
+        );
+        let lanes = bars.iter().map(|b| b.lane + 1).max().unwrap_or(0);
+        // Every open drawer is measured in before anything is drawn, so the swimlanes keep their
+        // places while the pointer moves over them.
+        let mut drawer_slot = vec![None; bars.len()];
+        let mut lane_drawers = vec![0usize; lanes];
+        for (i, b) in bars.iter().enumerate() {
+            let open = c.timeline.get(b.idx).is_some_and(|item| {
+                self.home
+                    .timeline_expanded
+                    .contains(&timeline_key(item))
+            });
+            if open {
+                drawer_slot[i] = Some(lane_drawers[b.lane]);
+                lane_drawers[b.lane] += 1;
+            }
+        }
+        let mut lane_tops = Vec::with_capacity(lanes);
+        let mut height = MONTH_BAND_H + DAY_HEADER_H + EDGE_PILL_STRIP;
+        for (lane, drawers) in lane_drawers.iter().enumerate() {
+            lane_tops.push(height);
+            height += LANE_H + *drawers as f32 * (EXPANDED_H + LANE_GAP);
+            if lane + 1 < lanes {
+                height += LANE_GAP;
+            }
+        }
+        // A rail end shows a pill or a note in a strip of its own under the day headers: the left
+        // end of the first lane is where a long bar's sticky title sits, so a pill there would
+        // print on top of that text. The strip is always reserved, so lanes never move when it
+        // fills in.
+        let edge_left = self.home.timeline_offset <= EDGE_PILL_BAND;
+        let edge_right = self.home.timeline_offset
+            >= (content_w - viewport).max(0.0) - EDGE_PILL_BAND;
+        let total_h = height.max(MONTH_BAND_H + DAY_HEADER_H + LANE_H);
+        let max_offset = (content_w - viewport).max(0.0);
+        self.home.timeline_max_offset = max_offset;
+        // A prepended chunk widened the rail on the left: shift the viewport by that width, less a
+        // sliver of the new days, so the events under the pointer stay under it.
+        if self.home.timeline_anchor_days != 0 {
+            let added = self.home.timeline_anchor_days as f32 * day_w;
+            let peek = crate::home::PEEK_PX.min(added);
+            self.home.timeline_scroll_x =
+                Some((self.home.timeline_offset + added - peek).clamp(0.0, max_offset));
+            self.home.timeline_anchor_days = 0;
+        }
+        if self.home.timeline_jump_today {
+            self.home.timeline_jump_today = false;
+            let today_x = time_to_x(now, window_start, day_w);
+            self.home.timeline_scroll_x =
+                Some((today_x - viewport * TODAY_LEAD).clamp(0.0, max_offset));
+        }
+        let mut scroll = egui::ScrollArea::horizontal()
+            .id_salt("home_coming_up_hscroll")
+            .auto_shrink([false, true]);
+        if let Some(x) = self.home.timeline_scroll_x.take() {
+            scroll = scroll.horizontal_scroll_offset(x.clamp(0.0, max_offset));
+        }
+        let mut plan = None;
+        let mut toggle: Option<usize> = None;
+        // Where the rail was scrolled to last frame: the viewport of sticky content is the window
+        // of content between this and one viewport further right.
+        let scrolled = self.home.timeline_offset;
+        // Wheel and middle-drag travel collected this frame, applied as a scroll target next frame.
+        let mut pan_px = 0.0f32;
+        let mut want_past = false;
+        let mut want_future = false;
+        let out = scroll.show(ui, |ui| {
+            ui.set_width(content_w);
+            let (canvas, _) = ui.allocate_exact_size(vec2(content_w, total_h), Sense::hover());
+            let painter = ui.painter_at(canvas);
+            let clip = Rect::from_min_max(
+                pos2(canvas.left() + scrolled, canvas.top()),
+                pos2(canvas.left() + scrolled + viewport, canvas.bottom()),
+            );
+            // The rail takes the wheel and a middle-button drag in its own viewport: a notch moves
+            // it sideways quickly, and the page below never moves with the same input. The middle
+            // button is read straight from the pointer state: a drag-sensing widget would lose the
+            // press to the scroll area's own drag-to-scroll handler.
+            let (middle_down, pointer_delta) =
+                ui.input(|i| (i.pointer.button_down(egui::PointerButton::Middle), i.pointer.delta()));
+            let over_rail = ui.rect_contains_pointer(clip);
+            if middle_down && over_rail {
+                self.home.timeline_panning = true;
+            } else if !middle_down {
+                self.home.timeline_panning = false;
+            }
+            if self.home.timeline_panning && middle_down && pointer_delta.x != 0.0 {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                pan_px -= pointer_delta.x * MIDDLE_DRAG_SPEED;
+            }
+            // Only a rail that can actually move takes the wheel; when the window fits, the page
+            // below keeps scrolling normally.
+            if max_offset > 0.0 && over_rail {
+                let (dy, dx, shift) = ui.input(|i| {
+                    (
+                        i.smooth_scroll_delta.y,
+                        i.smooth_scroll_delta.x,
+                        i.modifiers.shift,
+                    )
+                });
+                let wheel = if shift { dx } else { dy };
+                if wheel != 0.0 {
+                    let speed = if shift {
+                        WHEEL_HSCROLL_FAST
+                    } else {
+                        WHEEL_HSCROLL_SPEED
+                    };
+                    pan_px -= wheel * speed;
+                }
+                ui.input_mut(|i| {
+                    i.smooth_scroll_delta = egui::Vec2::ZERO;
+                });
+            }
+            let today_x = canvas.left() + time_to_x(now, window_start, day_w);
+            paint_calendar_header(
+                &painter,
+                canvas,
+                clip,
+                first_serial,
+                days,
+                day_w,
+                today_serial,
+                today_x,
+                p,
+            );
+            for (i, b) in bars.iter().enumerate() {
+                let Some(item) = c.timeline.get(b.idx) else {
+                    continue;
+                };
+                let lane_top = canvas.top() + lane_tops[b.lane];
+                let card = Rect::from_min_max(
+                    pos2(canvas.left() + b.x0, lane_top + 1.0),
+                    pos2(canvas.left() + b.card_x1, lane_top + LANE_H),
+                );
+                if card.right() < clip.left() - 40.0 || card.left() > clip.right() + 40.0 {
+                    continue;
+                }
+                // The buttons the bar carries are measured first, so its time line gives way.
+                let has_info = !item.detail.is_empty()
+                    || item.periods.len() > 1
+                    || item.full_title != item.name
+                    || !item.milestones.is_empty();
+                let mut reserved = 0.0;
+                if item.cat == Cat::Cm {
+                    reserved += footer_button_width(ui, t!("📋 Plan")) + FOOTER_GAP;
+                }
+                if has_info {
+                    reserved += footer_button_width(ui, t!("Info ⌄")) + FOOTER_GAP;
+                }
+                paint_timeline_bar(
+                    &painter,
+                    item,
+                    card,
+                    clip,
+                    now,
+                    dark,
+                    p,
+                    window_start,
+                    day_w,
+                    reserved,
+                    (b.x1 - b.x0) / (b.card_x1 - b.x0).max(1.0),
+                );
+                if let Some(slot) = drawer_slot[i] {
+                    let top = card.bottom() + 2.0 + slot as f32 * (EXPANDED_H + LANE_GAP);
+                    paint_bar_drawer(
+                        &painter,
+                        item,
+                        Rect::from_min_max(
+                            pos2(card.left(), top),
+                            pos2(
+                                card.right().max(card.left() + MIN_EVENT_CARD_W * 1.6),
+                                top + EXPANDED_H,
+                            ),
+                        ),
+                        clip,
+                        now,
+                        p,
+                    );
+                }
+                let resp = ui
+                    .interact(card, ui.scope_id().with(("tl_bar", b.idx)), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_ui(|ui| self.timeline_preview(ui, item, now));
+                if resp.clicked()
+                    && let Some(id) = item.article
+                {
+                    crate::ui_util::open_url(&crate::live::article_url(id));
+                }
+                let mut right = card.right().min(clip.right()) - 4.0;
+                let left_limit = card.left().max(clip.left());
+                if item.cat == Cat::Cm {
+                    let label = t!("📋 Plan");
+                    let w = footer_button_width(ui, label);
+                    let rect =
+                        Rect::from_min_size(pos2(right - w, card.top() + 22.0), vec2(w, 18.0));
+                    if rect.left() >= left_limit
+                        && ui
+                            .put(
+                                rect,
+                                egui::Button::new(
+                                    RichText::new(label).size(size::XS).color(p.accent_strong),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    p.accent_strong.gamma_multiply(0.7),
+                                ))
+                                .corner_radius(CornerRadius::same(6))
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                            )
+                            .on_hover_text(t!(
+                                "Start a new plan with this course and its conditions filled in"
+                            ))
+                            .clicked()
+                    {
+                        plan = self.cm_for_item(item);
+                    }
+                    right -= w + FOOTER_GAP;
+                }
+                if has_info {
+                    let label = if drawer_slot[i].is_some() {
+                        tf!("Info ⌃")
+                    } else {
+                        tf!("Info ⌄")
+                    };
+                    let w = footer_button_width(ui, &label);
+                    let rect =
+                        Rect::from_min_size(pos2(right - w, card.top() + 22.0), vec2(w, 18.0));
+                    if rect.left() >= left_limit
+                        && ui
+                            .put(
+                                rect,
+                                egui::Button::new(RichText::new(label).size(size::XS).color(p.weak))
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        toggle = Some(b.idx);
+                    }
+                }
+            }
+            // The rail's ends: a pill that pages two more months in, the state of the chunk being
+            // loaded, or the honest note that there is nothing further.
+            let edge_y = canvas.top() + MONTH_BAND_H + DAY_HEADER_H + EDGE_STRIP_GAP * 0.5;
+            if edge_left {
+                let (label, state) = if self.home.loading_past.is_some() {
+                    (t!("⏳ Loading previous 2 months…").to_string(), EdgePill::Loading)
+                } else if self.home.past_exhausted {
+                    (
+                        t!("Reached the earliest recorded news").to_string(),
+                        EdgePill::Note,
+                    )
+                } else {
+                    (t!("← Previous 2 months").to_string(), EdgePill::Action)
+                };
+                let pill = edge_pill(ui, pos2(clip.left() + 10.0, edge_y), false, &label, state, p);
+                let pill = if state == EdgePill::Action {
+                    pill.on_hover_text(t!("Load the two months before this window"))
+                } else {
+                    pill
+                };
+                if pill.clicked() {
+                    want_past = true;
+                }
+            }
+            if edge_right {
+                let (label, state) = if self.home.loading_future.is_some() {
+                    (t!("⏳ Loading next 2 months…").to_string(), EdgePill::Loading)
+                } else if self.home.future_exhausted {
+                    (
+                        t!("No further events announced or estimated yet").to_string(),
+                        EdgePill::Note,
+                    )
+                } else {
+                    (t!("Next 2 months →").to_string(), EdgePill::Action)
+                };
+                let pill = edge_pill(ui, pos2(clip.right() - 10.0, edge_y), true, &label, state, p);
+                let pill = if state == EdgePill::Action {
+                    pill.on_hover_text(t!("Load the two months after this window"))
+                } else {
+                    pill
+                };
+                if pill.clicked() {
+                    want_future = true;
+                }
+            }
+            // Last, so the line cuts through the header axis and every swimlane on top of them.
+            if today_x >= canvas.left() && today_x <= canvas.right() {
+                painter.line_segment(
+                    [pos2(today_x, canvas.top()), pos2(today_x, canvas.bottom())],
+                    Stroke::new(1.5, p.accent),
+                );
+                let label = tf!("Today · {}", crate::live::fmt_short_date_time(now));
+                let galley = painter.layout_no_wrap(
+                    label,
+                    FontId::proportional(10.5),
+                    p.on_accent,
+                );
+                let half = galley.size().x * 0.5;
+                let cx = today_x.clamp(
+                    (canvas.left() + half + 6.0).max(clip.left() + half + 6.0),
+                    (canvas.right() - half - 6.0).min(clip.right() - half - 6.0),
+                );
+                let pill = Rect::from_center_size(
+                    pos2(cx, canvas.top() + MONTH_BAND_H * 0.5),
+                    vec2(galley.size().x + 16.0, 16.0),
+                );
+                painter.rect_filled(pill, CornerRadius::same(8), p.accent);
+                painter.galley(pill.center() - galley.size() * 0.5, galley, p.on_accent);
+            }
+        });
+        self.home.timeline_offset = out.state.clamped_offset().x;
+        if pan_px != 0.0 {
+            let target = (self.home.timeline_offset + pan_px).clamp(0.0, max_offset);
+            self.home.timeline_scroll_x = Some(target);
+            // Rolling past an end is what asks for the next two months.
+            if target <= EDGE_EPS && pan_px < 0.0 {
+                want_past = true;
+            }
+            if target >= max_offset - EDGE_EPS && pan_px > 0.0 {
+                want_future = true;
+            }
+            ui.ctx().request_repaint();
+        }
+        self.home.timeline_want_past |= want_past;
+        self.home.timeline_want_future |= want_future;
+        if let Some(k) = toggle {
+            let key = timeline_key(&c.timeline[k]);
+            if self.home.timeline_expanded.contains(&key) {
+                self.home.timeline_expanded.remove(&key);
+            } else {
+                self.home.timeline_expanded.insert(key);
+            }
+        }
+        plan
+    }
+
+    /// The vertical layout: one section per date (its header bar, then its cards wrapped across the
+    /// window), with the chronological `Today` divider where the past and the future meet, so
+    /// nothing has to be scrolled sideways.
+    fn timeline_sections(
+        &mut self,
+        ui: &mut egui::Ui,
+        c: &HomeCache,
+        columns: &[DateColumn],
+        today_serial: i64,
+        now: i64,
+        dark: bool,
+    ) -> Option<EventPreset> {
+        let p = pal(ui);
+        let mut plan = None;
+        let mut divider_drawn = false;
+        let width = ui.available_width();
+        let per_row = (((width + COLUMN_GAP) / (SECTION_CARD_MIN + COLUMN_GAP)).floor() as usize).max(1);
+        let card_w = ((width - COLUMN_GAP * (per_row.saturating_sub(1)) as f32) / per_row as f32)
+            .min(width)
+            .max(1.0);
+        self.timeline_edge_row(ui, true);
+        for col in columns {
+            let is_today = col.day_serial == today_serial;
+            if !divider_drawn && col.day_serial >= today_serial {
+                divider_drawn = true;
+                self.timeline_today_divider(ui, now);
+            }
+            let header = ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                let dot = if is_today { p.accent } else { p.weak };
+                ui.label(RichText::new("●").size(size::XS).color(dot));
+                ui.label(semibold(&column_title(col), size::BODY));
+                ui.label(
+                    RichText::new(column_subtitle(col))
+                        .size(size::XS)
+                        .color(p.weak),
+                );
+                if is_today {
+                    badge(ui, t!("Today"), p.accent_strong);
+                }
+            });
+            if is_today && self.home.timeline_jump_today {
+                self.home.timeline_jump_today = false;
+                header.response.scroll_to_me(Some(egui::Align::Center));
+            }
+            ui.add_space(6.0);
+            for chunk in col.items.chunks(per_row) {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = COLUMN_GAP;
+                    for k in chunk {
+                        if let Some(cm) = self.timeline_event_card(ui, c, *k, now, dark, card_w) {
+                            plan = Some(cm);
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+            }
+            ui.add_space(4.0);
+        }
+        self.timeline_edge_row(ui, false);
+        self.home.timeline_jump_today = false;
+        plan
+    }
+
+    /// The stacked layout's chronological divider: a rule across the card column labelled with
+    /// today's date and time and the server clock, between what ended and what is still ahead.
+    fn timeline_today_divider(&mut self, ui: &mut egui::Ui, now: i64) {
+        let p = pal(ui);
+        let (_, utc) = crate::live::fmt_live_clock_strip(now);
+        let label = format!(
+            "● {} · {} (Server: {} UTC)",
+            t!("Today"),
+            crate::live::fmt_short_date_time(now),
+            utc
+        );
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+        let painter = ui.painter();
+        let galley = painter.layout_no_wrap(label, FontId::proportional(11.5), p.accent_strong);
+        let y = rect.center().y;
+        let half = galley.size().x * 0.5;
+        let gap = 10.0;
+        let cx = rect.center().x;
+        painter.line_segment(
+            [pos2(rect.left(), y), pos2((cx - half - gap).max(rect.left()), y)],
+            Stroke::new(1.5, p.accent),
+        );
+        painter.line_segment(
+            [
+                pos2((cx + half + gap).min(rect.right()), y),
+                pos2(rect.right(), y),
+            ],
+            Stroke::new(1.5, p.accent),
+        );
+        painter.galley(pos2(cx - half, y - galley.size().y * 0.5), galley, p.accent_strong);
+        if self.home.timeline_jump_today {
+            self.home.timeline_jump_today = false;
+            resp.scroll_to_me(Some(egui::Align::Center));
+        }
+        ui.add_space(4.0);
+    }
+
+    /// The hover menu of a card's banner: the artwork thumbnail when it is cached, then the
+    /// details.
+    fn timeline_preview(&mut self, ui: &mut egui::Ui, item: &TimelineItem, now: i64) {
+        let p = pal(ui);
+        ui.set_max_width(320.0);
+        if let Some(url) = item.image.clone()
+            && let crate::event_banners::BannerSlot::Ready(tex) = self.event_banners.slot(&url)
+        {
+            ui.add(
+                egui::Image::new(&tex)
+                    .fit_to_exact_size(vec2(300.0, 73.0))
+                    .corner_radius(CornerRadius::same(6)),
+            );
+            ui.add_space(4.0);
+        }
+        ui.label(semibold(&item.full_title, size::SM));
+        ui.label(
+            RichText::new(format!(
+                "{} → {}",
+                crate::live::fmt_local(item.start),
+                crate::live::fmt_local(item.end)
+            ))
+            .size(size::XS)
+            .color(p.weak),
+        );
+        if item.end <= now {
+            ui.label(
+                RichText::new(tf!("Ended {}", crate::live::fmt_until(item.end - now)))
+                    .size(size::XS)
+                    .color(p.weak),
+            );
+        } else if item.start <= now {
+            ui.label(
+                RichText::new(tf!("Ends {}", crate::live::fmt_until(item.end - now)))
+                    .size(size::XS)
+                    .color(p.good),
+            );
+        } else {
+            ui.label(
+                RichText::new(tf!("Starts {}", crate::live::fmt_until(item.start - now)))
+                    .size(size::XS)
+                    .color(p.weak),
+            );
+        }
+        if !item.detail.is_empty() {
+            ui.label(RichText::new(item.detail.trim()).size(size::XS).color(p.weak));
+        }
+        if item.article.is_some() {
+            ui.label(
+                RichText::new(t!("Click to read the announcement."))
+                    .size(size::XS)
+                    .color(p.weak),
+            );
+        }
+    }
+
+    /// One event card, shared by both layouts: banner strip with a live/estimated chip, category
+    /// eyebrow, wrapped title, calendar date range, a progress bar while it runs, an inline
+    /// expandable details drawer, and the announcement / `Info` / `📋 Plan` footer. Returns the CM
+    /// to start a plan for when its button was pressed.
+    fn timeline_event_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        c: &HomeCache,
+        k: usize,
+        now: i64,
+        dark: bool,
+        card_width: f32,
+    ) -> Option<EventPreset> {
+        let p = pal(ui);
+        let item = &c.timeline[k];
+        let key = timeline_key(item);
+        let expanded = self.home.timeline_expanded.contains(&key);
+        let live = now >= item.start && now < item.end;
+        let ended = item.end <= now;
+        let has_info = !item.detail.is_empty() || item.periods.len() > 1
+            || item.full_title != item.name
+            || !item.milestones.is_empty();
+        let mut plan = None;
+        let mut toggle = false;
+        let frame = egui::Frame::new()
+            .fill(if ended { p.surface } else { p.raised })
+            .stroke(Stroke::new(
+                1.0,
+                if ended {
+                    p.border.gamma_multiply(0.6)
+                } else {
+                    p.border
+                },
+            ))
+            .corner_radius(CornerRadius::same(10));
+        let outer = frame.show(ui, |ui| {
+            ui.set_width(card_width);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let top_only = CornerRadius {
+                    nw: 10,
+                    ne: 10,
+                    sw: 0,
+                    se: 0,
+                };
+                let (banner, resp) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), EVENT_BANNER_HEIGHT),
+                    Sense::click(),
+                );
+                match item
+                    .image
+                    .as_deref()
+                    .map(|url| self.event_banners.slot(url))
+                {
+                    Some(crate::event_banners::BannerSlot::Ready(tex)) => {
+                        paint_banner(ui, banner, &tex, top_only, p.hover);
+                    }
+                    Some(crate::event_banners::BannerSlot::Loading) => {
+                        let color = charts::series(item.cat.slot(), dark);
+                        ui.painter().rect_filled(banner, top_only, p.hover);
+                        egui::Spinner::new().size(18.0).color(color).paint_at(
+                            ui,
+                            Rect::from_center_size(banner.center(), vec2(20.0, 20.0)),
+                        );
+                    }
+                    _ => paint_fallback_banner(ui, banner, item, top_only, dark),
+                }
+                // Only what the card cannot say twice: it runs now, it already ended, or its date
+                // is a guess.
+                let chip = if item.estimated {
+                    Some((t!("≈ Est."), p.warn))
+                } else if live {
+                    Some((t!("● Live"), p.good))
+                } else if ended {
+                    Some((t!("✓ Ended"), p.weak))
+                } else {
+                    None
+                };
+                if let Some((label, color)) = chip {
+                    paint_banner_chip(ui, banner, label, color);
+                }
+                if resp.clicked()
+                    && let Some(id) = item.article
+                {
+                    crate::ui_util::open_url(&crate::live::article_url(id));
+                }
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_ui(|ui| self.timeline_preview(ui, item, now));
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width((card_width - 20.0).max(1.0));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(5.0, 3.0);
+                            let color = charts::series(item.cat.slot(), dark);
+                            ui.label(RichText::new(item.cat.icon()).size(size::XS).color(color));
+                            ui.label(
+                                semibold(t!(item.cat.label()), size::XS).color(color),
+                            );
+                            let mut meta = String::new();
+                            if item.estimated {
+                                meta.push_str(" · ");
+                                meta.push_str(t!("Estimated"));
+                            }
+                            if item.periods.len() > 1 {
+                                meta.push_str(" · ");
+                                meta.push_str(&tf!("{} parts", item.periods.len()));
+                            }
+                            if !meta.is_empty() {
+                                ui.label(RichText::new(meta).size(size::XS).color(p.weak));
+                            }
+                        });
+                        let title_text = semibold(item.name.as_str(), size::BODY);
+                        let title = ui.add(
+                            egui::Label::new(if ended {
+                                title_text.color(p.weak)
+                            } else {
+                                title_text
+                            })
+                            .wrap(),
+                        );
+                        if item.full_title != item.name {
+                            title.on_hover_text(&item.full_title);
+                        }
+                        let dates = format!(
+                            "📅 {} – {}",
+                            crate::live::fmt_day_time(item.start),
+                            crate::live::fmt_day_time(item.end)
+                        );
+                        ui.add(egui::Label::new(
+                            RichText::new(dates).size(size::XS).color(p.weak),
+                        ))
+                        .on_hover_text(timeline_date_tooltip(item, now));
+                        if live && item.end > item.start {
+                            let frac = ((now - item.start) as f32
+                                / (item.end - item.start) as f32)
+                                .clamp(0.0, 1.0);
+                            ui.add_space(5.0);
+                            let (track, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 3.5),
+                                Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                track,
+                                CornerRadius::same(2),
+                                p.border.gamma_multiply(0.8),
+                            );
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(
+                                    track.min,
+                                    vec2(track.width() * frac, track.height()),
+                                ),
+                                CornerRadius::same(2),
+                                charts::series(item.cat.slot(), dark),
+                            );
+                        }
+                        if expanded {
+                            ui.add_space(5.0);
+                            if item.full_title != item.name {
+                                ui.add(egui::Label::new(
+                                    RichText::new(&item.full_title)
+                                        .size(size::XS)
+                                        .color(p.weak),
+                                ).wrap());
+                            }
+                            ui.add(egui::Label::new(
+                                RichText::new(timeline_timing(item, now))
+                                    .size(size::XS)
+                                    .color(if live { p.good } else { p.weak }),
+                            ).wrap());
+                            if !item.detail.is_empty() {
+                                ui.add(egui::Label::new(
+                                    RichText::new(item.detail.trim())
+                                        .size(size::XS)
+                                        .color(p.weak),
+                                ).wrap());
+                            }
+                            if item.periods.len() > 1 {
+                                ui.add_space(3.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                                    for (i, (s, e)) in item.periods.iter().enumerate() {
+                                        badge(
+                                            ui,
+                                            tf!(
+                                                "Part {}: {} – {}",
+                                                i + 1,
+                                                crate::live::fmt_short_calendar_date(*s),
+                                                crate::live::fmt_short_calendar_date(*e)
+                                            ),
+                                            p.weak,
+                                        );
+                                    }
+                                });
+                            }
+                            if !item.milestones.is_empty() {
+                                ui.add_space(3.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                                    for (label, at) in &item.milestones {
+                                        badge(
+                                            ui,
+                                            format!(
+                                                "{}: {}",
+                                                label,
+                                                crate::live::fmt_short_date_time(*at)
+                                            ),
+                                            p.accent_strong,
+                                        );
+                                    }
+                                });
+                            }
+                        }
+                        ui.add_space(6.0);
+                        // Laid out from measured geometry, not nested layouts: a nested
+                        // right-to-left row claims the whole remaining height, which would
+                        // stretch the card.
+                        let (row, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), FOOTER_H),
+                            Sense::hover(),
+                        );
+                        let mut right = row.right();
+                        if item.cat == Cat::Cm {
+                            let w = footer_button_width(ui, t!("📋 Plan"));
+                            let rect = Rect::from_min_size(
+                                pos2(right - w, row.top()),
+                                vec2(w, FOOTER_H),
+                            );
+                            if ui
+                                .put(
+                                    rect,
+                                    egui::Button::new(
+                                        RichText::new(t!("📋 Plan"))
+                                            .size(size::XS)
+                                            .color(p.accent_strong),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        p.accent_strong.gamma_multiply(0.7),
+                                    ))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                )
+                                .on_hover_text(t!(
+                                    "Start a new plan with this course and its conditions filled in"
+                                ))
+                                .clicked()
+                            {
+                                plan = self.cm_for_item(item);
+                            }
+                            right -= w + FOOTER_GAP;
+                        }
+                        if has_info {
+                            let label = if expanded {
+                                tf!("Info ⌃")
+                            } else {
+                                tf!("Info ⌄")
+                            };
+                            let w = footer_button_width(ui, &label);
+                            let rect = Rect::from_min_size(
+                                pos2(right - w, row.top()),
+                                vec2(w, FOOTER_H),
+                            );
+                            if ui
+                                .put(
+                                    rect,
+                                    egui::Button::new(
+                                        RichText::new(label).size(size::XS).color(p.weak),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                toggle = true;
+                            }
+                            right -= w + FOOTER_GAP;
+                        }
+                        // Whatever is left of the row: the announcement link, or how soon it
+                        // starts, elided so a long countdown never reaches the buttons.
+                        let left = Rect::from_min_max(
+                            row.left_top(),
+                            pos2((right - FOOTER_GAP).max(row.left() + 1.0), row.bottom()),
+                        );
+                        if let Some(id) = item.article {
+                            let hit = paint_line_elided(
+                                ui,
+                                left,
+                                t!("Event details →"),
+                                FontId::proportional(size::XS),
+                                p.link,
+                            );
+                            if ui
+                                .interact(
+                                    hit,
+                                    ui.scope_id().with(("tl_link", k)),
+                                    Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                crate::ui_util::open_url(&crate::live::article_url(id));
+                            }
+                        } else {
+                            let text = timeline_timing(item, now);
+                            let hit = paint_line_elided(
+                                ui,
+                                left,
+                                &text,
+                                FontId::proportional(size::XS),
+                                p.weak,
+                            );
+                            ui.interact(
+                                hit,
+                                ui.scope_id().with(("tl_when", k)),
+                                Sense::hover(),
+                            )
+                            .on_hover_text(text);
+                        }
+                    });
+            });
+        });
+        if outer.response.contains_pointer() {
+            ui.painter().rect_stroke(
+                outer.response.rect,
+                CornerRadius::same(10),
+                Stroke::new(1.0, p.accent.gamma_multiply(0.75)),
+                StrokeKind::Inside,
+            );
+        }
+        if toggle && expanded {
+            self.home.timeline_expanded.remove(&key);
+        } else if toggle {
+            self.home.timeline_expanded.insert(key);
+        }
+        plan
+    }
+    /// The `EventPreset` a "CM: …" timeline item stands for.
+    fn cm_for_item(&self, item: &TimelineItem) -> Option<EventPreset> {
+        let name = item.name.strip_prefix("CM: ")?;
+        self.kb
+            .umalator_presets
+            .iter()
+            .find(|e| {
+                e.is_cm()
+                    && e.name == name
+                    && (item.article.is_none() || e.article == item.article)
+            })
+            .cloned()
     }
 
     fn home_continue(&mut self, ui: &mut egui::Ui, c: &HomeCache) {

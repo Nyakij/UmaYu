@@ -28,7 +28,7 @@
   </tr>
   <tr>
     <td width="50%"><img src="docs/readme/collection.png" alt="Collection: everything you own at your level, with effects at your limit break, the skills each card teaches, and every skill that can trigger on a course."></td>
-    <td width="50%"><img src="docs/readme/ask.png" alt="Ask: an assistant that works the app. It plans, picks and races a career in plain English, and asks before it saves. Free models built in."></td>
+    <td width="50%"><img src="docs/readme/ask.png" alt="Ask: an assistant that works the app. It plans, picks and races a career in plain English, and asks before it saves. Free models built in, or local models through Ollama."></td>
   </tr>
 </table>
 
@@ -46,8 +46,10 @@
 - 🧩 **Setup in minutes**: click what you own on art grids, paste a list, or load a profile file. ⚙ Settings → Profile → Save my data puts your whole account in one file.
 - 🔄 **Clean slate reset (`Start over`)**: ⚙ Settings → Profile → Start over empties the app back to a fresh first-run state, saving your current data to `profiles\backups` first so nothing is lost.
 - 📦 **Packaging menu (`UmaYu-package.bat`)**: interactive menu at the project root to package UmaYu into either a standalone release ZIP (`dist\UmaYu-<date>.zip`) or a Windows Installer setup (`dist\UmaYu-<date>-Setup.exe`) via Inno Setup without bundling private data.
+- 🎬 **Winning Live Viewer (Beta, optional)**: customize and watch 3D winning concerts using your local game installation (Global or JP). Features dual-mode playback: high-fidelity Unity Live 3D mode via external companion fork ([build guide](docs/umayu_live_build.md)) with full choreography, camera timelines, facial emotions, lipsync, dynamic stage lights and effects (cyalume, monitor, laser), or built-in Lite 2D/3D fallback modes. Includes 2D stage diagram, synced multi-track vocals & lyrics, customizable lineups and costumes, and lossless PNG screenshots. Runs 100% offline with zero asset redistribution.
 - 🎵 **Game Audio & Music tab (optional)**: connect to your local game installation (Global or JP) in Settings → Game audio to browse game sounds, listen to Jukebox songs (Short & Game-size with automatic fallback), and stage multi-track Live concerts with synced karaoke lyrics, custom character lineups, and 16-bit WAV export to `exports/audio/`. Runs 100% locally and offline.
-- ⌨️ **Keyboard shortcuts**: Ctrl+1–5 for tabs (Ctrl+5 for Music when enabled), Ctrl+, for Settings, Ctrl+F to search, Ctrl+S to save the plan, F5 to reload, ? for help.
+- ⌨️ **Keyboard shortcuts**: Ctrl+1–6 for tabs (Ctrl+5 for Music, Ctrl+6 for Live when enabled), Ctrl+, for Settings, Ctrl+F to search, Ctrl+S to save the plan, F5 to reload, ? for help.
+- 🦙 **Local models with Ollama**: run the assistant's model on your own PC through [Ollama](https://ollama.com), fully offline, so questions and game data never leave the machine. Pick it in ⚙ Settings → AI assistant → Answered by, next to OpenCode's free models and your Claude key; the [guide](docs/guide.txt) covers the install and which model fits your graphics card.
 - 🤖 **MCP server**: the assistant's tools work in Claude Code and Claude Desktop too ([below](#-use-it-with-claude-code)).
 
 </details>
@@ -125,6 +127,21 @@ UmaYu includes an optional, privacy-respecting audio player and multi-track live
   - Export single wave cues, complete ACB/AWB archives, jukebox tracks, and full multi-channel live mixes directly to standard 16-bit PCM RIFF WAV format.
   - All exported files are saved to the `exports/audio/` folder located directly next to the app executable.
 
+## 🎬 Winning Live Viewer Plug-in
+
+UmaYu includes an optional, privacy-respecting 3D concert viewer that reads assets directly from your local game installation (Global, Steam JP, or DMM JP):
+
+- **How to enable & Navigation:**
+  - Open **⚙ Settings** (top right or `Ctrl+,`) → **Game audio**, and tick **Enable Winning Live viewer (Beta)**.
+  - The plug-in is disabled by default, keeping UmaYu lightweight when not in use.
+  - Once enabled, an **🎬 Live (Beta)** tab appears in the top navigation bar (accessible anytime via **Ctrl+6**).
+- **100% Local & Clean-room Architecture:**
+  - Developed 100% clean-room in Rust and WGSL without copying third-party code or shaders.
+  - All asset reading, decryption, 3D model assembly, and motion playback run completely offline from your local game files with zero asset bundling or redistribution.
+- **Two Dedicated Sub-Tabs:**
+  - **🎭 Studio:** Full 3D concert stage viewport with real-time dance choreography, interactive camera director (Auto, Stage, Free orbit), synchronized multi-track vocals & lyrics, per-slot character and costume customizer, 2D stage formation diagram, and lossless PNG screenshot capture (`📸 Screenshot`).
+  - **📋 Songs:** Complete catalog table of winning concerts with song IDs, member counts, default outfits, stage IDs, and vocal track readiness.
+
 ## 🛠️ Build from source
 
 <details>
@@ -169,6 +186,7 @@ The [Release workflow](.github/workflows/release.yml) builds, tests and packages
 
 - **Game data:** [uma.guide](https://uma.guide): umas, cards, skills, races and events.
 - **Race simulator:** a port of [Moomoolator](https://umalator.app) ([TheCing/uma-tools](https://github.com/TheCing/uma-tools)), which builds on alpha123's Umalator and kachi-dev's VFalator.
+- **Winning Live reference:** [UmaViewer](https://github.com/katboi01/UmaViewer) by katboi01: design inspiration and foundation for the 3D Winning Live concert viewer. UmaYu communicates via loopback IPC with an external customized fork ([UmaYuLive](docs/umayu_live_build.md)) maintained outside the GPL repository, respecting UmaViewer's copyright boundaries while providing authentic choreography and camera timelines.
 - **Game audio reference:** [UmamusumeExplorer](https://github.com/MarshmallowAndroid/UmamusumeExplorer) by MarshmallowAndroid: inspiration and reference for the game audio concept.
 - **Audio & asset decoding:** [cridecoder](https://crates.io/crates/cridecoder) (CRIWARE ACB/AWB/HCA decoding), [cpal](https://crates.io/crates/cpal) (low-latency WASAPI output), [rusqlite](https://crates.io/crates/rusqlite) (SQLite manifest reading), and [lz4_flex](https://crates.io/crates/lz4_flex) (pure Rust UnityFS LZ4 block decompression).
 - **Meta picks:** the community "PvP Deck & Uma Recommendation" sheet by Lightning, Daptrius and Henry.

@@ -4,13 +4,13 @@
 //! `tool_use` (a file read or search, or one of UmaYu's tools), `text` (part of the answer),
 //! `step_finish` (token counts) and `error`. Follow-up questions pass `--session <id>` so OpenCode
 //! keeps the conversation. OpenCode reads knowledge/digest/owned.md for the roster,
-//! and gets UmaYu's agent tools from this exe run as an MCP server (`mcp_config`,
+//! and gets UmaYu's agent tools from this exe run as an MCP server (`opencode_config`,
 //! passed in `OPENCODE_CONFIG_CONTENT`).
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -19,6 +19,14 @@ use serde_json::Value;
 pub const READ_ONLY: &str = r#"{"edit":"deny","bash":"deny","webfetch":"deny","websearch":"deny","external_directory":"deny"}"#;
 
 pub const DEFAULT_MODEL: &str = "opencode/deepseek-v4.1-flash-free";
+
+/// The variable the MCP server reads its language from (`main.rs`), so the tools answer in the
+/// same language as the window while their names and schemas stay English.
+pub const LANG_ENV: &str = "UMALORD_LANG";
+
+/// The database files OpenCode keeps in its data folder; `-wal` and `-shm` belong to the same
+/// SQLite database and are useless (or harmful) without it.
+const DB_FILES: [&str; 3] = ["opencode.db", "opencode.db-wal", "opencode.db-shm"];
 
 /// OpenCode keeps sessions in a local SQLite database; two processes at once can fail with
 /// "database is locked". Every OpenCode process the app starts holds this lock while it runs.
@@ -49,7 +57,8 @@ pub fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// One readable line from OpenCode's stderr.
+/// One readable line from OpenCode's stderr, with anything credential-shaped redacted: a failing
+/// provider can echo the key it was handed.
 fn error_summary(stderr: &str) -> String {
     let text = strip_ansi(stderr);
     let lines: Vec<&str> = text
@@ -60,7 +69,7 @@ fn error_summary(stderr: &str) -> String {
     if lines.is_empty() {
         t!("OpenCode stopped with an error").to_string()
     } else {
-        lines.join(" ")
+        crate::ai_security::redact_secrets(&lines.join(" "))
     }
 }
 
@@ -79,6 +88,9 @@ pub fn model_note(model: &str) -> &'static str {
         }
         m if m.starts_with("nemotron") => "NVIDIA trial: use is logged",
         "muse-spark-1.3-contributor-free" => "used to train Meta models",
+        _ if m.starts_with("ollama/") => {
+            "local Ollama model — runs on your PC, nothing sent online"
+        }
         _ if model.starts_with("opencode/") => "no data policy listed",
         _ => "your own provider",
     }
@@ -101,6 +113,8 @@ pub struct ToolEvent {
 #[derive(Debug, PartialEq)]
 pub enum OcEvent {
     Session(String),
+    /// The isolated database was moved aside before a retry, so the next `Session` starts fresh.
+    SessionReset,
     Text(String),
     Tool(ToolEvent),
     Tokens(u64, u64),
@@ -127,7 +141,9 @@ pub fn find_exe(root: Option<&Path>) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn command(exe: &Path) -> Command {
+/// Shared hidden-console launcher for external tools: a plain argv list (no shell, no assembled
+/// command string), null stdin and the CREATE_NO_WINDOW flag on Windows.
+pub(crate) fn command(exe: &Path) -> Command {
     let mut cmd = Command::new(exe);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -136,43 +152,180 @@ fn command(exe: &Path) -> Command {
     cmd
 }
 
-/// Models OpenCode can use right now (`opencode models`), free ones first.
-pub fn list_models(exe: PathBuf) -> Receiver<Result<Vec<String>, String>> {
+/// UmaYu's own OpenCode runtime folder: `%APPDATA%\UmaYu\opencode`, next to `settings.json`, so
+/// every OpenCode process the app starts keeps its database inside the app's own data. Without
+/// `APPDATA` the temporary folder stands in.
+pub fn opencode_runtime_root() -> PathBuf {
+    crate::settings::path()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("opencode")
+}
+
+/// The `XDG_DATA_HOME` and `XDG_STATE_HOME` OpenCode must be given so its database, logs, repos
+/// and locks stay inside `base`: OpenCode appends its own `opencode` folder to each.
+pub fn isolated_xdg_paths(base: &Path) -> (PathBuf, PathBuf) {
+    (base.join("data"), base.join("state"))
+}
+
+/// OpenCode's database folder under the isolated data home (`<base>\data\opencode`).
+fn isolated_db_dir(base: &Path) -> PathBuf {
+    isolated_xdg_paths(base).0.join("opencode")
+}
+
+/// Environment variables an OpenCode child must never inherit: other providers' keys belong to
+/// the user's shell, not to a chat backend the app started.
+const SENSITIVE_ENV: [&str; 11] = [
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+];
+
+/// `command` pointed at UmaYu's own runtime data. A global OpenCode install shares
+/// `%USERPROFILE%\.local\share\opencode\opencode.db`, which a newer CLI migrates to a schema the
+/// bundled v1 build can't open ("Database is not empty and has no session table"); overriding
+/// `XDG_DATA_HOME` and `XDG_STATE_HOME` gives UmaYu a database of its own. `XDG_CACHE_HOME` is
+/// deliberately left alone so already-downloaded provider packages stay usable offline. Every
+/// provider key in the user's environment is stripped: the child is handed UmaYu's own
+/// configuration and has no business holding someone else's credentials.
+pub fn opencode_command(exe: &Path, base: &Path) -> Command {
+    let (data, state) = isolated_xdg_paths(base);
+    for dir in [&data, &state] {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    harden_runtime_dir(base);
+    let mut cmd = command(exe);
+    cmd.env("XDG_DATA_HOME", &data).env("XDG_STATE_HOME", &state);
+    for name in SENSITIVE_ENV {
+        cmd.env_remove(name);
+    }
+    cmd
+}
+
+/// Applies an owner-only ACL to UmaYu's OpenCode folder, once per process: the isolated database
+/// holds whole conversations, and another Windows account on a shared PC has no business reading
+/// them.
+fn harden_runtime_dir(base: &Path) {
+    use std::sync::{Mutex, OnceLock};
+    static DONE: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+    let done = DONE.get_or_init(|| Mutex::new(Vec::new()));
+    let mut seen = done.lock().unwrap_or_else(|p| p.into_inner());
+    if seen.iter().any(|p| p == base) || crate::win32::is_reparse_point(base) {
+        return;
+    }
+    if crate::win32::restrict_dir_to_current_user(base).is_ok() {
+        seen.push(base.to_path_buf());
+    }
+}
+
+/// Whether OpenCode's error text is its "the database on disk has an unexpected schema" failure,
+/// which a fresh database fixes.
+pub fn is_db_schema_error(text: &str) -> bool {
+    let lower = strip_ansi(text).to_ascii_lowercase();
+    lower.contains("has no session table") || lower.contains("database is not empty")
+}
+
+/// Clear UmaYu's own OpenCode database. With `backup`, the files are renamed to
+/// `*.broken-<unix secs>` so nothing is lost; otherwise they are deleted. Returns whether any
+/// file was touched. It only ever works inside `base`: the user's global OpenCode data is never
+/// read, modified or removed.
+pub fn reset_isolated_db(base: &Path, backup: bool) -> Result<bool, String> {
+    let dir = isolated_db_dir(base);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut touched = false;
+    for name in DB_FILES {
+        let path = dir.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        if backup {
+            let target = path.with_file_name(format!("{name}.broken-{stamp}"));
+            std::fs::rename(&path, &target)
+                .map_err(|e| tf!("couldn't move {} aside: {}", path.display(), e))?;
+        } else {
+            std::fs::remove_file(&path)
+                .map_err(|e| tf!("couldn't delete {}: {}", path.display(), e))?;
+        }
+        touched = true;
+    }
+    Ok(touched)
+}
+
+/// Clear UmaYu's own OpenCode database while no OpenCode process is running. `backup` is false
+/// here: this is the user's explicit "reset" button, not an automatic recovery.
+pub fn reset_session_db() -> Result<bool, String> {
+    let _lock = run_lock();
+    reset_isolated_db(&opencode_runtime_root(), false)
+}
+
+/// Models OpenCode can use right now (`opencode models`), free ones first. It runs in the app
+/// folder so the project's own `opencode.json` providers (the local Ollama one) are listed too.
+pub fn list_models(exe: PathBuf, root: PathBuf) -> Receiver<Result<Vec<String>, String>> {
+    let base = opencode_runtime_root();
+    list_models_at(exe, root, base)
+}
+
+/// `list_models` over a given runtime folder, so tests can use a temp directory.
+pub fn list_models_at(
+    exe: PathBuf,
+    root: PathBuf,
+    base: PathBuf,
+) -> Receiver<Result<Vec<String>, String>> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
-        let list = || {
-            let _lock = run_lock();
-            command(&exe)
-                .arg("models")
-                .output()
-                .map_err(|e| e.to_string())
-                .and_then(|out| {
-                    let mut models: Vec<String> = String::from_utf8_lossy(&out.stdout)
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| l.contains('/') && !l.contains(' '))
-                        .map(String::from)
-                        .collect();
-                    models.sort_by_key(|m| (!is_free(m), m.clone()));
-                    if models.is_empty() {
-                        Err(error_summary(&String::from_utf8_lossy(&out.stderr)))
-                    } else {
-                        Ok(models)
-                    }
-                })
-        };
-        let mut result = list();
         // Another OpenCode (say, one the user runs) may hold the database; try again shortly.
-        for _ in 0..3 {
-            if !result.as_ref().is_err_and(|e| e.contains("locked")) {
+        let mut result = run_models(&exe, &root, &base);
+        for attempt in 0..4 {
+            // A database left by an older or newer OpenCode is moved aside once, then retried.
+            if result.as_ref().is_err_and(|e| is_db_schema_error(e))
+                && reset_isolated_db(&base, true).unwrap_or(false)
+            {
+                result = run_models(&exe, &root, &base);
+            }
+            if !result.as_ref().is_err_and(|e| e.contains("locked")) || attempt == 3 {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(1500));
-            result = list();
+            result = run_models(&exe, &root, &base);
         }
         let _ = tx.send(result);
     });
     rx
+}
+
+/// One `opencode models` run in UmaYu's own runtime folder.
+fn run_models(exe: &Path, root: &Path, base: &Path) -> Result<Vec<String>, String> {
+    let _lock = run_lock();
+    opencode_command(exe, base)
+        .arg("models")
+        .current_dir(root)
+        .output()
+        .map_err(|e| e.to_string())
+        .and_then(|out| {
+            let mut models: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.contains('/') && !l.contains(' '))
+                .map(String::from)
+                .collect();
+            models.sort_by_key(|m| (!is_free(m), m.clone()));
+            if models.is_empty() {
+                Err(error_summary(&String::from_utf8_lossy(&out.stderr)))
+            } else {
+                Ok(models)
+            }
+        })
 }
 
 /// Turn one line of `--format json` output into events.
@@ -233,11 +386,30 @@ pub fn parse_line(line: &str) -> Vec<OcEvent> {
     out
 }
 
-/// OpenCode's config for umaLord's tools: this exe as a local MCP server on the folder, with the
+/// The local Ollama model OpenCode should run.
+pub struct OllamaUse<'a> {
+    /// The server's base URL, as the user typed it (normalized here).
+    pub base_url: &'a str,
+    /// The bare Ollama tag, e.g. `qwen3:8b`.
+    pub model: &'a str,
+    /// The context window to ask for; `0` means the model's own default.
+    pub num_ctx: u32,
+}
+
+/// OpenCode's config for UmaYu's tools: this exe as a local MCP server on the folder, with the
 /// bridge folder the window watches for approvals (opencode.ai/docs/mcp-servers, checked
 /// 2026-10-18: `mcp.<name>` = `{type: "local", command, environment, timeout}`; inline config
-/// from `OPENCODE_CONFIG_CONTENT` overrides opencode.json).
-pub fn mcp_config(exe: &Path, root: &Path, bridge: Option<&Path>) -> String {
+/// from `OPENCODE_CONFIG_CONTENT` overrides opencode.json). `lang` reaches the MCP server through
+/// `LANG_ENV`, so its answers follow the window's language. With `ollama`, the same config also
+/// declares the local provider and points both `model` and `small_model` at it, so OpenCode's
+/// title and compaction helpers stay local instead of falling back to a cloud model.
+pub fn opencode_config(
+    exe: &Path,
+    root: &Path,
+    bridge: Option<&Path>,
+    ollama: Option<&OllamaUse>,
+    lang: crate::lang::Lang,
+) -> String {
     let mut env = serde_json::Map::new();
     if let Some(b) = bridge {
         env.insert(
@@ -245,7 +417,17 @@ pub fn mcp_config(exe: &Path, root: &Path, bridge: Option<&Path>) -> String {
             Value::String(b.display().to_string()),
         );
     }
-    serde_json::json!({
+    // The MCP server is a separate process: it only knows the window's language from here, and
+    // only this session's bridge token lets it sign the files the window will accept.
+    env.insert(LANG_ENV.into(), Value::String(lang.key().to_string()));
+    env.insert(
+        crate::ai_security::BRIDGE_TOKEN_ENV.into(),
+        Value::String(crate::ai_security::session_token().to_string()),
+    );
+    let mut config = serde_json::json!({
+        // The same read-only rules the app passes in OPENCODE_PERMISSION, inlined so a run that
+        // loses the environment variable keeps them.
+        "permission": serde_json::from_str::<Value>(READ_ONLY).unwrap_or_default(),
         "mcp": {"umalord": {
             "type": "local",
             "command": [exe.display().to_string(), "--mcp", root.display().to_string()],
@@ -254,8 +436,329 @@ pub fn mcp_config(exe: &Path, root: &Path, bridge: Option<&Path>) -> String {
             // Loading the game data takes a moment; the tool list itself doesn't wait for it.
             "timeout": 20000,
         }}
-    })
-    .to_string()
+    });
+    if let Some(o) = ollama {
+        let tag = ollama_tag(o.model);
+        let ctx = effective_num_ctx(o.num_ctx);
+        let id = format!("ollama/{tag}");
+        let mut models = serde_json::Map::new();
+        models.insert(
+            tag.to_string(),
+            serde_json::json!({
+                "name": tag,
+                "tool_call": true,
+                "limit": {"context": ctx, "output": OLLAMA_OUTPUT_TOKENS.min(ctx)},
+            }),
+        );
+        config["provider"] = serde_json::json!({"ollama": {
+            "npm": "@ai-sdk/openai-compatible",
+            "name": "Ollama (local)",
+            "options": {"baseURL": openai_base_url(o.base_url)},
+            "models": Value::Object(models),
+        }});
+        config["model"] = Value::String(id.clone());
+        config["small_model"] = Value::String(id);
+    }
+    config.to_string()
+}
+
+/// `opencode_config` with no local provider: the free OpenCode models.
+#[cfg(test)]
+pub fn mcp_config(exe: &Path, root: &Path, bridge: Option<&Path>, lang: crate::lang::Lang) -> String {
+    opencode_config(exe, root, bridge, None, lang)
+}
+
+/// The prompt `opencode run` receives: the app's response-language directive first, then the
+/// user's question exactly as they typed it. The directive travels with every turn instead of the
+/// session, so switching Settings → Appearance → Language changes the answer language at once,
+/// and `Turn::User` keeps the clean question for the chat.
+pub fn format_prompt_for_lang(question: &str, lang: crate::lang::Lang) -> String {
+    format!(
+        "[UmaYu App Language: {} — {}]\n\n{}",
+        crate::ask::response_language_label(lang),
+        crate::ask::ai_language_instruction(lang),
+        question
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Ollama (local models)
+
+/// Where Ollama's Windows installer leaves its server listening.
+pub const OLLAMA_DEFAULT_URL: &str = "http://localhost:11434";
+/// The context window asked for when Auto is picked and `/api/show` reports none.
+pub const OLLAMA_DEFAULT_NUM_CTX: u32 = 32768;
+/// Tokens the provider reserves for each answer.
+const OLLAMA_OUTPUT_TOKENS: u32 = 8192;
+/// The context-window picker: label and tokens (`0` = the model's own default).
+pub const OLLAMA_NUM_CTX_CHOICES: [(&str, u32); 4] =
+    [("Auto", 0), ("16K", 16_384), ("32K", 32_768), ("64K", 65_536)];
+const OLLAMA_NUM_CTX_MIN: u32 = 4096;
+const OLLAMA_NUM_CTX_MAX: u32 = 262_144;
+/// The server is local, so a slow answer means it isn't running rather than a slow network.
+const OLLAMA_PROBE_SECS: u32 = 5;
+
+/// Hosts that mean "this machine": a name, an address, or its IPv6 form.
+const LOOPBACK_HOSTS: [&str; 4] = ["localhost", "127.0.0.1", "[::1]", "::1"];
+
+/// Checks an Ollama server URL before anything probes it or hands it to OpenCode.
+///
+/// Returns the normalized base URL and whether it points at this machine. A URL with embedded
+/// credentials, whitespace or a control character, a query/fragment, a non-HTTP scheme, or a
+/// non-loopback host while `allow_remote` is off (the default) is refused: the "nothing is sent
+/// online" badge stays true unless the user has explicitly said otherwise.
+pub fn validate_ollama_url(raw: &str, allow_remote: bool) -> Result<(String, bool), String> {
+    let url = normalize_base_url(raw);
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(t!("The Ollama URL has a space or a hidden character in it.").into());
+    }
+    let (scheme, rest) = match url.split_once("://") {
+        Some((s, r)) => (s.to_ascii_lowercase(), r),
+        None => return Err(t!("The Ollama URL must start with http:// or https://.").into()),
+    };
+    if scheme != "http" && scheme != "https" {
+        return Err(t!("The Ollama URL must start with http:// or https://.").into());
+    }
+    if rest.is_empty() || rest.starts_with('/') {
+        return Err(t!("The Ollama URL has no server address in it.").into());
+    }
+    if rest.contains('@') {
+        return Err(
+            t!("The Ollama URL must not carry a user name or password; use the server address only.")
+                .into(),
+        );
+    }
+    if rest.contains('?') || rest.contains('#') {
+        return Err(t!("The Ollama URL must not have a query or a fragment.").into());
+    }
+    // The authority ends at the first slash; a bracketed IPv6 literal keeps its colons.
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let host = if authority.starts_with('[') {
+        match authority.find(']') {
+            Some(end) => authority[..=end].to_string(),
+            None => authority.to_string(),
+        }
+    } else {
+        authority.split(':').next().unwrap_or(authority).to_string()
+    };
+    let host = host.to_ascii_lowercase();
+    let local = LOOPBACK_HOSTS.contains(&host.trim_end_matches('.'));
+    if !local && !allow_remote {
+        return Err(t!(
+            "A server that isn't on this PC needs \"Allow a non-localhost Ollama server\" turned on in Settings → AI assistant."
+        )
+        .into());
+    }
+    Ok((url, local))
+}
+
+/// Whether a model's own data policy says its prompts may be logged or used for training.
+pub fn model_trains_on_data(model: &str) -> bool {
+    let note = model_note(model).to_ascii_lowercase();
+    ["may be used", "used to train", "logged", "improve the model"]
+        .iter()
+        .any(|needle| note.contains(needle))
+}
+
+/// The native API base: no trailing `/`, no `/v1`, because Ollama's own endpoints are `/api/…`.
+/// A pasted OpenAI-compatible URL is accepted and trimmed back, and an empty box means the default.
+pub fn normalize_base_url(input: &str) -> String {
+    let mut s = input.trim().trim_end_matches('/').to_string();
+    if s.len() > 3 && s.to_ascii_lowercase().ends_with("/v1") {
+        s.truncate(s.len() - 3);
+        s = s.trim_end_matches('/').to_string();
+    }
+    if s.is_empty() {
+        s = OLLAMA_DEFAULT_URL.to_string();
+    }
+    s
+}
+
+/// The OpenAI-compatible base OpenCode's `@ai-sdk/openai-compatible` provider appends its paths to.
+pub fn openai_base_url(base_url: &str) -> String {
+    format!("{}/v1", normalize_base_url(base_url))
+}
+
+/// The bare tag Ollama's own API and OpenCode's model list use, without OpenCode's `ollama/`.
+pub fn ollama_tag(model: &str) -> &str {
+    let m = model.trim();
+    m.strip_prefix("ollama/").unwrap_or(m)
+}
+
+/// A context window outside the usable range is clamped rather than rejected; `0` stays Auto.
+pub fn effective_num_ctx(num_ctx: u32) -> u32 {
+    match num_ctx {
+        0 => OLLAMA_DEFAULT_NUM_CTX,
+        n => n.clamp(OLLAMA_NUM_CTX_MIN, OLLAMA_NUM_CTX_MAX),
+    }
+}
+
+/// One installed model, as `/api/tags` describes it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OllamaModelInfo {
+    pub name: String,
+    pub size: u64,
+    pub parameters: String,
+    pub quantization: String,
+}
+
+impl OllamaModelInfo {
+    /// "7.6 GB · 8.2B · Q4_K_M", skipping whatever the server didn't report.
+    pub fn detail(&self) -> String {
+        let mut parts = Vec::new();
+        if self.size > 0 {
+            parts.push(format!("{:.1} GB", self.size as f64 / 1_073_741_824.0));
+        }
+        if !self.parameters.is_empty() {
+            parts.push(self.parameters.clone());
+        }
+        if !self.quantization.is_empty() {
+            parts.push(self.quantization.clone());
+        }
+        parts.join(" · ")
+    }
+}
+
+/// What `/api/show` says about a model: whether it can call tools, and its context window.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OllamaCapabilities {
+    pub tools: bool,
+    pub context_length: Option<u32>,
+}
+
+/// One probe of the local server.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OllamaProbeResult {
+    /// Installed models, alphabetically; empty when the server couldn't be reached.
+    pub models: Vec<OllamaModelInfo>,
+    /// The selected model's capabilities, when the probe asked about one.
+    pub capabilities: Option<OllamaCapabilities>,
+    /// Why the probe failed, if it did.
+    pub error: Option<String>,
+}
+
+/// Probe the local server on a background thread: its models, plus the selected model's
+/// capabilities when `model` is given. `wake` repaints the window when the answer lands.
+pub fn probe(
+    base_url: String,
+    model: Option<String>,
+    wake: impl Fn() + Send + 'static,
+) -> Receiver<OllamaProbeResult> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(probe_blocking(&base_url, model.as_deref()));
+        wake();
+    });
+    rx
+}
+
+fn probe_blocking(base_url: &str, model: Option<&str>) -> OllamaProbeResult {
+    let base = normalize_base_url(base_url);
+    let mut result = OllamaProbeResult::default();
+    match curl_json(&format!("{base}/api/tags"), None) {
+        Ok(v) => result.models = parse_tags(&v),
+        Err(e) => {
+            result.error = Some(e);
+            return result;
+        }
+    }
+    if let Some(tag) = model.map(ollama_tag).filter(|m| !m.is_empty()) {
+        let body = serde_json::json!({"model": tag}).to_string();
+        // An older server without /api/show still lists its models; no hint, but no error either.
+        if let Ok(v) = curl_json(&format!("{base}/api/show"), Some(&body)) {
+            result.capabilities = Some(parse_show(&v));
+        }
+    }
+    result
+}
+
+/// `GET /api/tags`, or `POST /api/show` with a JSON body, through Windows' curl.exe. Redirects are
+/// disabled and only HTTP(S) is allowed, so a hostile server on the LAN cannot bounce the probe
+/// somewhere else (or to `file://`).
+fn curl_json(url: &str, body: Option<&str>) -> Result<Value, String> {
+    let mut cmd = command(Path::new("curl.exe"));
+    let seconds = OLLAMA_PROBE_SECS.to_string();
+    cmd.args([
+        "--silent",
+        "--show-error",
+        "--fail",
+        "--proto",
+        "=http,https",
+        "--max-redirs",
+        "0",
+        "--connect-timeout",
+        "3",
+    ])
+    .arg("--max-time")
+    .arg(&seconds)
+    .args(["-H", "Content-Type: application/json"]);
+    if let Some(b) = body {
+        cmd.args(["-X", "POST", "-d"]).arg(b);
+    }
+    let out = cmd.arg(url).output().map_err(|e| {
+        tf!(
+            "couldn't run curl.exe, so Ollama can't be reached: {}",
+            e
+        )
+    })?;
+    if !out.status.success() {
+        let err = strip_ansi(&String::from_utf8_lossy(&out.stderr))
+            .trim()
+            .to_string();
+        return Err(if err.is_empty() {
+            t!("Ollama isn't running on this server URL").to_string()
+        } else {
+            err
+        });
+    }
+    serde_json::from_slice(&out.stdout)
+        .map_err(|e| tf!("Ollama sent something that isn't JSON: {}", e))
+}
+
+fn parse_tags(v: &Value) -> Vec<OllamaModelInfo> {
+    let mut models: Vec<OllamaModelInfo> = v["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let name = m["name"]
+                .as_str()
+                .or_else(|| m["model"].as_str())?
+                .trim()
+                .to_string();
+            let details = &m["details"];
+            Some(OllamaModelInfo {
+                size: m["size"].as_u64().unwrap_or(0),
+                parameters: details["parameter_size"].as_str().unwrap_or_default().to_string(),
+                quantization: details["quantization_level"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                name,
+            })
+        })
+        .collect();
+    models.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    models
+}
+
+fn parse_show(v: &Value) -> OllamaCapabilities {
+    let tools = v["capabilities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|c| c.as_str() == Some("tools"));
+    let context_length = v["model_info"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| k.ends_with(".context_length"))
+        .find_map(|(_, n)| n.as_u64())
+        .map(|n| n.min(u64::from(u32::MAX)) as u32);
+    OllamaCapabilities {
+        tools,
+        context_length,
+    }
 }
 
 /// Run one question. Events arrive on the returned channel, ending with `Done`.
@@ -273,65 +776,138 @@ pub fn ask(
 ) -> Receiver<OcEvent> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
-        let send = |tx: &Sender<OcEvent>, e: OcEvent| {
+        let send = |e: OcEvent| {
             let _ = tx.send(e);
             wake();
         };
-        let mut cmd = command(&exe);
-        cmd.current_dir(&root)
-            .env("OPENCODE_PERMISSION", READ_ONLY)
-            .args(["run", "--format", "json", "--model", &model, "--dir"])
-            .arg(&root);
-        if let Some(m) = &mcp {
-            cmd.env("OPENCODE_CONFIG_CONTENT", m);
-        }
-        if let Some(s) = &session {
-            cmd.args(["--session", s]);
-        }
-        cmd.arg("--").arg(&question);
-        let _lock = run_lock();
-        let mut proc = match cmd.spawn() {
-            Ok(p) => p,
-            Err(e) => {
-                return send(
-                    &tx,
-                    OcEvent::Done(Err(tf!("couldn't start OpenCode: {}", e))),
-                );
-            }
+        let base = opencode_runtime_root();
+        let first = run_opencode(
+            &exe,
+            &base,
+            &root,
+            &model,
+            session.as_deref(),
+            &question,
+            mcp.as_deref(),
+            &child,
+            &send,
+        );
+        // A database left by another OpenCode version is quarantined once and the run retried
+        // without `--session`, because the session it named belonged to the broken database.
+        let result = if !first.answer
+            && is_db_schema_error(&first.error)
+            && reset_isolated_db(&base, true).unwrap_or(false)
+        {
+            send(OcEvent::SessionReset);
+            run_opencode(
+                &exe,
+                &base,
+                &root,
+                &model,
+                None,
+                &question,
+                mcp.as_deref(),
+                &child,
+                &send,
+            )
+            .result
+        } else {
+            first.result
         };
-        let stdout = proc.stdout.take();
-        let mut stderr = proc.stderr.take();
-        let err_text = std::thread::spawn(move || {
-            let mut s = String::new();
-            if let Some(e) = stderr.as_mut() {
-                let _ = e.read_to_string(&mut s);
-            }
-            s
-        });
-        *child.lock().unwrap_or_else(|p| p.into_inner()) = Some(proc);
-        let mut saw_error = false;
-        if let Some(out) = stdout {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                for e in parse_line(&line) {
-                    saw_error |= matches!(e, OcEvent::Error(_));
-                    send(&tx, e);
-                }
-            }
-        }
-        let status = child
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-            .and_then(|mut p| p.wait().ok());
-        let err = err_text.join().unwrap_or_default();
-        let result = match status {
-            Some(s) if s.success() || saw_error => Ok(()),
-            Some(_) => Err(error_summary(&err)),
-            None => Err(t!("Stopped.").to_string()),
-        };
-        send(&tx, OcEvent::Done(result));
+        send(OcEvent::Done(result));
     });
     rx
+}
+
+/// One `opencode run` process, streamed as events. `answer` says whether any answer text
+/// arrived; `error` is every error line the run produced (event or stderr), for the retry check.
+struct RunOutcome {
+    answer: bool,
+    error: String,
+    result: Result<(), String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_opencode(
+    exe: &Path,
+    base: &Path,
+    root: &Path,
+    model: &str,
+    session: Option<&str>,
+    question: &str,
+    mcp: Option<&str>,
+    child: &Arc<Mutex<Option<Child>>>,
+    send: &dyn Fn(OcEvent),
+) -> RunOutcome {
+    let mut cmd = opencode_command(exe, base);
+    cmd.current_dir(root)
+        .env("OPENCODE_PERMISSION", READ_ONLY)
+        .args(["run", "--format", "json", "--model", model, "--dir"])
+        .arg(root);
+    if let Some(m) = mcp {
+        cmd.env("OPENCODE_CONFIG_CONTENT", m);
+    }
+    if let Some(s) = session {
+        cmd.args(["--session", s]);
+    }
+    cmd.arg("--").arg(question);
+    let _lock = run_lock();
+    let mut proc = match cmd.spawn() {
+        Ok(p) => p,
+        Err(e) => {
+            let error = tf!("couldn't start OpenCode: {}", e);
+            return RunOutcome {
+                answer: false,
+                error: error.clone(),
+                result: Err(error),
+            };
+        }
+    };
+    let stdout = proc.stdout.take();
+    let mut stderr = proc.stderr.take();
+    let err_text = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(e) = stderr.as_mut() {
+            let _ = e.read_to_string(&mut s);
+        }
+        s
+    });
+    *child.lock().unwrap_or_else(|p| p.into_inner()) = Some(proc);
+    let mut saw_error = false;
+    let mut answer = false;
+    let mut events_error = String::new();
+    if let Some(out) = stdout {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            for e in parse_line(&line) {
+                match &e {
+                    OcEvent::Error(msg) => {
+                        saw_error = true;
+                        events_error.push_str(msg);
+                        events_error.push(' ');
+                    }
+                    OcEvent::Text(_) => answer = true,
+                    _ => {}
+                }
+                send(e);
+            }
+        }
+    }
+    let status = child
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
+        .and_then(|mut p| p.wait().ok());
+    let err = err_text.join().unwrap_or_default();
+    let result = match status {
+        Some(s) if s.success() || saw_error => Ok(()),
+        Some(_) => Err(error_summary(&err)),
+        None => Err(t!("Stopped.").to_string()),
+    };
+    RunOutcome {
+        answer,
+        error: format!("{events_error}{err}"),
+        result,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -341,10 +917,21 @@ pub fn ask(
 /// To update: take the new release's `opencode-windows-x64.zip` URL, size and `digest` from
 /// https://api.github.com/repos/anomalyco/opencode/releases/latest.
 pub const RELEASE: &str = "v1.19.3";
-const ZIP_URL: &str =
+/// The open-source project, so the download card can name where the binary comes from.
+pub const REPO_SLUG: &str = "anomalyco/opencode";
+/// Its releases page, for users who would rather download and check the file themselves.
+pub const RELEASE_PAGE_URL: &str = "https://github.com/anomalyco/opencode/releases";
+/// The asset name inside the release.
+pub const ZIP_NAME: &str = "opencode-windows-x64.zip";
+pub const ZIP_URL: &str =
     "https://github.com/anomalyco/opencode/releases/download/v1.19.3/opencode-windows-x64.zip";
-const ZIP_SHA256: &str = "e4ce9117f55fc068414513789f8c7d1049f855d7518bb4e350b9170a3a20d8c3";
+pub const ZIP_SHA256: &str = "e4ce9117f55fc068414513789f8c7d1049f855d7518bb4e350b9170a3a20d8c3";
 pub const ZIP_SIZE: u64 = 62_204_138;
+
+/// The exact release page the app's pinned build comes from.
+pub fn release_tag_url() -> String {
+    format!("{RELEASE_PAGE_URL}/tag/{RELEASE}")
+}
 
 pub enum InstallEvent {
     /// Bytes downloaded so far.
@@ -382,9 +969,27 @@ pub fn install_blocking(dir: &Path, progress: impl Fn(u64)) -> Result<PathBuf, S
     let part = dir.join("opencode-download.zip.part");
     let _ = std::fs::remove_file(&part);
     let mut cmd = Command::new("curl.exe");
-    cmd.args(["-L", "--fail", "--silent", "--show-error", "-o"])
-        .arg(&part)
-        .arg(ZIP_URL);
+    // HTTPS only, TLS 1.2 or newer, and a bounded redirect chain: a redirected download cannot
+    // downgrade the transport or land on `file://`. The zip's exact size and SHA-256 are still
+    // checked before anything is extracted.
+    cmd.args([
+        "-L",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--tlsv1.2",
+        "--max-redirs",
+        "5",
+        "--connect-timeout",
+        "15",
+        "-o",
+    ])
+    .arg(&part)
+    .arg(ZIP_URL);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -525,6 +1130,7 @@ mod tests {
             Path::new("C:/u/umalord.exe"),
             Path::new("C:/u"),
             Some(Path::new("C:/a")),
+            crate::lang::Lang::En,
         ))
         .unwrap();
         assert_eq!(
@@ -548,5 +1154,177 @@ mod tests {
             model_note(DEFAULT_MODEL),
             "keeps nothing, not used for training"
         );
+        assert_eq!(
+            model_note("ollama/qwen3:8b"),
+            "local Ollama model — runs on your PC, nothing sent online"
+        );
+    }
+
+    /// The database-schema failure is recognised however OpenCode colours and wraps it.
+    #[test]
+    fn database_schema_errors_are_detected() {
+        assert!(is_db_schema_error(
+            "Error: Unexpected error\n\nDatabase is not empty and has no session table"
+        ));
+        assert!(is_db_schema_error(
+            "\u{1b}[91mError:\u{1b}[0m Unexpected error  
+\n database is not empty  "
+        ));
+        assert!(!is_db_schema_error("database is locked"));
+        assert!(!is_db_schema_error(""));
+    }
+
+    /// Isolation keeps data and state under the app's folder and adds OpenCode's own subfolder.
+    #[test]
+    fn isolation_points_at_the_apps_own_folders() {
+        let base = Path::new("C:/AppData/UmaYu/opencode");
+        let (data, state) = isolated_xdg_paths(base);
+        assert_eq!(data, Path::new("C:/AppData/UmaYu/opencode/data"));
+        assert_eq!(state, Path::new("C:/AppData/UmaYu/opencode/state"));
+        assert_eq!(isolated_db_dir(base), data.join("opencode"));
+        assert!(opencode_runtime_root().ends_with("opencode"));
+    }
+
+    /// Resetting only touches the database files, quarantines when asked, and leaves the rest.
+    #[test]
+    fn reset_isolated_db_only_touches_its_own_database() {
+        let base = std::env::temp_dir().join(format!("umayu-oc-reset-{}", std::process::id()));
+        let dir = isolated_db_dir(&base);
+        std::fs::create_dir_all(&dir).unwrap();
+        let keep = dir.join("log").join("opencode.log");
+        std::fs::create_dir_all(keep.parent().unwrap()).unwrap();
+        std::fs::write(&keep, "kept").unwrap();
+        for name in DB_FILES {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        assert!(reset_isolated_db(&base, false).unwrap());
+        for name in DB_FILES {
+            assert!(!dir.join(name).exists(), "{name} should be gone");
+        }
+        assert_eq!(std::fs::read_to_string(&keep).unwrap(), "kept");
+        assert!(!reset_isolated_db(&base, false).unwrap());
+
+        std::fs::write(dir.join("opencode.db"), "x").unwrap();
+        assert!(reset_isolated_db(&base, true).unwrap());
+        assert!(!dir.join("opencode.db").exists());
+        let quarantined = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("opencode.db.broken-"))
+            .count();
+        assert_eq!(quarantined, 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The local provider joins the MCP config and both model fields point at it.
+    #[test]
+    fn ollama_provider_is_added_to_the_config() {
+        let cfg: Value = serde_json::from_str(&opencode_config(
+            Path::new("C:/u/umayu.exe"),
+            Path::new("C:/u"),
+            None,
+            Some(&OllamaUse {
+                base_url: "http://localhost:11434/v1/",
+                model: "qwen3:8b",
+                num_ctx: 0,
+            }),
+            crate::lang::Lang::En,
+        ))
+        .unwrap();
+        assert_eq!(cfg["model"], "ollama/qwen3:8b");
+        assert_eq!(cfg["small_model"], "ollama/qwen3:8b");
+        assert_eq!(cfg["provider"]["ollama"]["npm"], "@ai-sdk/openai-compatible");
+        assert_eq!(
+            cfg["provider"]["ollama"]["options"]["baseURL"],
+            "http://localhost:11434/v1"
+        );
+        let model = &cfg["provider"]["ollama"]["models"]["qwen3:8b"];
+        assert_eq!(model["tool_call"], true);
+        assert_eq!(model["limit"]["context"], 32768);
+        assert_eq!(cfg["permission"]["edit"], "deny");
+        assert!(cfg["mcp"]["umalord"]["command"].is_array());
+        assert_eq!(cfg["mcp"]["umalord"]["environment"][LANG_ENV], "en");
+        // Without the local provider, the config is the plain MCP one again.
+        let plain: Value = serde_json::from_str(&mcp_config(
+            Path::new("C:/u/umayu.exe"),
+            Path::new("C:/u"),
+            None,
+            crate::lang::Lang::En,
+        ))
+        .unwrap();
+        assert!(plain.get("provider").is_none() && plain.get("model").is_none());
+    }
+
+    #[test]
+    fn ollama_urls_and_context_are_normalized() {
+        assert_eq!(
+            normalize_base_url("  http://localhost:11434/v1/ "),
+            "http://localhost:11434"
+        );
+        assert_eq!(
+            normalize_base_url("http://localhost:11434/"),
+            "http://localhost:11434"
+        );
+        assert_eq!(normalize_base_url(""), OLLAMA_DEFAULT_URL);
+        assert_eq!(openai_base_url("http://box:11434"), "http://box:11434/v1");
+        assert_eq!(ollama_tag("ollama/qwen3:8b"), "qwen3:8b");
+        assert_eq!(ollama_tag(" qwen3:8b "), "qwen3:8b");
+        assert_eq!(effective_num_ctx(0), OLLAMA_DEFAULT_NUM_CTX);
+        assert_eq!(effective_num_ctx(1000), 4096);
+        assert_eq!(effective_num_ctx(65_536), 65_536);
+    }
+
+    /// `/api/tags` and `/api/show` answers as the server sends them.
+    #[test]
+    fn ollama_probe_parses_models_and_capabilities() {
+        let tags = serde_json::json!({"models": [
+            {"name": "qwen3:14b", "size": 9_000_000_000_u64,
+             "details": {"parameter_size": "14.8B", "quantization_level": "Q4_K_M"}},
+            {"name": "qwen3:8b", "size": 8_000_000_000_u64, "details": {}},
+        ]});
+        let models = parse_tags(&tags);
+        assert_eq!(
+            models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["qwen3:14b", "qwen3:8b"]
+        );
+        assert!(models[0].detail().contains("14.8B"));
+        let show = serde_json::json!({
+            "capabilities": ["completion", "tools"],
+            "model_info": {"qwen3.context_length": 40960_u64},
+        });
+        let caps = parse_show(&show);
+        assert!(caps.tools);
+        assert_eq!(caps.context_length, Some(40960));
+        let no_tools = parse_show(&serde_json::json!({"capabilities": ["completion"]}));
+        assert!(!no_tools.tools);
+        assert_eq!(no_tools.context_length, None);
+    }
+
+    /// The language directive rides on the wire prompt and leaves the question itself untouched.
+    #[test]
+    fn prompt_carries_the_response_language() {
+        let vi = format_prompt_for_lang("Giải thích skill này", crate::lang::Lang::Vi);
+        assert!(vi.starts_with("[UmaYu App Language: Vietnamese (Tiếng Việt) — "));
+        assert!(vi.ends_with("\n\nGiải thích skill này"));
+        assert!(vi.contains("dữ liệu"));
+        let en = format_prompt_for_lang("Explain this skill", crate::lang::Lang::En);
+        assert!(en.starts_with("[UmaYu App Language: English — "));
+        assert!(en.ends_with("\n\nExplain this skill"));
+        assert_eq!(
+            format_prompt_for_lang("", crate::lang::Lang::Vi)
+                .matches("App Language")
+                .count(),
+            1
+        );
+        // The MCP server is told the same language.
+        let cfg: Value = serde_json::from_str(&opencode_config(
+            Path::new("C:/u/umayu.exe"),
+            Path::new("C:/u"),
+            None,
+            None,
+            crate::lang::Lang::Vi,
+        ))
+        .unwrap();
+        assert_eq!(cfg["mcp"]["umalord"]["environment"][LANG_ENV], "vi");
     }
 }

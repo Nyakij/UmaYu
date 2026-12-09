@@ -894,7 +894,7 @@ mod tests {
             ("glossary", json!({"term": "spark"})),
             (
                 "new_plan",
-                json!({"goal": "Champions Meeting", "cm": "next", "trainee": "Oguri Cap [Starlight Beat]"}),
+                json!({"goal": "Champions Meeting", "cm": "21", "trainee": "Oguri Cap [Starlight Beat]"}),
             ),
             ("recommend_trainees", json!({"top_n": 3})),
             (
@@ -1070,8 +1070,8 @@ mod tests {
                 "no glyph for the tier mark {sym}"
             );
         }
-        // The check can tell: the compass drew as an empty box.
-        assert!(!ctx.fonts_mut(|f| f.has_glyphs(&font, "🧭")));
+        // The check can tell: a Private Use Area codepoint has no glyph in any installed font.
+        assert!(!ctx.fonts_mut(|f| f.has_glyphs(&font, "\u{10FFFD}")));
     }
 
     #[test]

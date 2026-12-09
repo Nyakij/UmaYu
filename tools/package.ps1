@@ -34,6 +34,8 @@ $requiredInputs = @(
     (Join-Path $root 'LICENSE'),
     (Join-Path $root 'sources.md'),
     (Join-Path $root 'docs\guide.txt'),
+    (Join-Path $root 'opencode.json'),
+    (Join-Path $root 'AGENTS.md'),
     (Join-Path $root 'knowledge'),
     (Join-Path $root 'tools'),
     (Join-Path $root 'app\Cargo.toml'),
@@ -56,7 +58,9 @@ if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force $stage | Out-Null
 
 Copy-Item $exe $stage
-foreach ($f in 'LICENSE', 'sources.md') { Copy-Item (Join-Path $root $f) $stage }
+# opencode.json and AGENTS.md are OpenCode's project config and rules: the Ask tab's assistant reads
+# them at run time, so every build ships them next to the exe.
+foreach ($f in 'LICENSE', 'sources.md', 'opencode.json', 'AGENTS.md') { Copy-Item (Join-Path $root $f) $stage }
 # The user guide sits at the zip's root as README.txt, where people look first.
 Copy-Item (Join-Path $root 'docs\guide.txt') (Join-Path $stage 'README.txt')
 foreach ($d in 'knowledge', 'tools') { Copy-Item (Join-Path $root $d) (Join-Path $stage $d) -Recurse }

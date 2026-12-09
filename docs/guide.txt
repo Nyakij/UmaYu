@@ -12,6 +12,8 @@ Run it
 2. Double-click umayu.exe.
    The app isn't signed, so Windows may say "Windows protected your PC". Click
    "More info", then "Run anyway".
+   If the app is already running (even hidden in the system tray), opening it again
+   brings the running window back to the front instead of starting a second copy.
 
 Needs Windows 10 or 11, 64-bit.
 
@@ -134,6 +136,34 @@ the steps to plan a career, and the game words the app uses.
     - Stamina: HP left at the finish, and what a full spurt needs.
     - Runs: your last 10 runs (pin one to compare against), each uma's numbers, and
       Copy summary / Save chart as PNG / Save to plan.
+  - In Compare mode, ▶ Run asks how to watch the race: "2D (in-app)" or "3D (UmaYuLive)". 2D is
+    exactly what this window showed before. Turn the question off with Settings > Game audio >
+    Unity Live window > "Race 3D choice at Run"; Run then always simulates in this window, and
+    2D stays one click.
+  - 3D opens a second UmaYuLive window and replays that same race there: the track opening,
+    the entry board, the gate, the race, the finish and the result board, with the game's own
+    race music. Unity renders only what the app simulated, so nothing is raced twice: with the
+    default field of 2 the 3D result is the 2D Compare's race, and above 2 the generated rivals
+    are simulated as part of that same field.
+  - In the popup, "Field size" is how many umas line up: 2 keeps Uma 1 against Uma 2, and
+    3-18 adds generated rivals drawn from umas that fit the course. "Pre-race" picks the entry
+    board or the paddock; the paddock falls back to the entry board when this install has no
+    paddock and the race tells you so. 3D uses more memory than 2D, because it is a second
+    window.
+  - The Race 3D controls follow Settings > Game audio > Unity Live window > "Live control
+    dock": as a dock they hug the bottom edge of the race window, as a pop-up they are a small
+    floating window. They carry ⏸/▶, ⏮, a seek bar in mm:ss, speed 0.25x-4x, camera Auto /
+    Chase / Wide / Free, music on/off and ⏹ stop. The second row shows the build progress while
+    the course loads, then the traces loaded, how many umas have finished, a "⚠ N missing"
+    badge for game assets this install does not have (hover it for the list), and the start
+    choice: "Automatic after the pre-race moment" starts the race when the board's countdown
+    ends, "Wait for Play" keeps the pre-race moment up until you press Play.
+  - Leaving Career > Race sim while a 3D race is running asks "Keep racing" or "Stop the race".
+    Keeping it leaves the race playing in its own window, steered by the controls above.
+  - 3D needs the UmaYuLive executable and the game data path set in Settings > Game audio, and
+    an outfit on both umas. When one of them is missing the popup says which, and the 3D button
+    stays disabled. Race 3D talks to its own port (49514, while Live uses 49513), so the two
+    never share a connection.
 - Career > Results: log careers, Team Trials, Champions Meeting, League of Heroes and
   sparks.
 - Notes and files: read the notes, plans and logs. It isn't a tab any more: open it from
@@ -150,13 +180,13 @@ the steps to plan a career, and the game words the app uses.
     changes always ask.
   - It runs at most four simulations a question unless you ask for more. ■ Stop ends the
     answer and any simulation it started.
-  There are two ways to answer:
+  There are three ways to answer:
   - OpenCode, the default, is free, with no key and no account needed.
     - It uses OpenCode (opencode.ai), which runs one of OpenCode's free AI models to read
       your roster and the game data.
     - The first time you open Ask, click "Download OpenCode" (about 59 MB). The app fetches
-      the official release, checks it against its published checksum, and installs it in
-      tools\opencode.
+      the official GitHub release of anomalyco/opencode, verifies it against its published
+      SHA-256 checksum, then installs it in tools\opencode.
     - It can read your files but can't edit them or run commands; it works only through
       UmaYu's own tools, and file changes go through the Approve cards.
     - Free models are only offered for a limited time and are weaker than Claude. Pick one
@@ -165,11 +195,56 @@ the steps to plan a career, and the game words the app uses.
   - Claude API gives better answers but needs your own Anthropic API key from
     https://console.anthropic.com, and use is billed to that key. Paste the key into
     Settings > AI assistant, or set the ANTHROPIC_API_KEY environment variable.
+  - Ollama (local models) runs the model on your own PC, so your questions, your roster
+    and the game data never leave the machine; there is no key and no account.
+    - Install it from https://ollama.com/download, then pull a model, for example
+      ollama pull qwen3:8b. The Windows app starts the server for you; to start it
+      yourself, run ollama serve, and set $env:OLLAMA_CONTEXT_LENGTH="32768" before it
+      starts if you want a larger context window.
+    - In UmaYu: Settings > AI assistant > Answered by > Ollama. Keep the server URL at
+      http://localhost:11434, click Test & Refresh models, pick a model (a badge says
+      whether it can call tools), choose a context size (Auto, 16K, 32K or 64K), then
+      ask on the Ask tab.
+    - Pick a model for your graphics card's memory: 8 GB runs qwen3:8b; 12-16 GB runs
+      qwen3:14b or gpt-oss:20b; 24 GB or more runs qwen3:32b. The model must support
+      tool calling, or it can't work the app. Smaller models are weaker than Claude, and
+      a larger context window needs more memory.
+    - UmaYu still reaches local models through the OpenCode CLI, so the "Download
+      OpenCode" card appears when opencode.exe is missing, even with Ollama picked. The
+      tools run over a local MCP server (umayu.exe --mcp, tool names still umalord_*),
+      all on your PC.
+    - Cannot reach Ollama: the server isn't running, so start the Ollama app and test
+      again. No models listed: pull one with ollama pull, then click Test & Refresh
+      models again. Answers that skip the tools or give wrong numbers: try a larger
+      model that supports tool calling. Very slow: pick a smaller model or fewer
+      context tokens.
 - Music: browse and play audio from your local game installation (enabled in Settings > Game audio).
   - Files: browse CRIWARE ACB/AWB archives across BGM, Cutin, Jingle, Live, System, and Voice categories with quick search, cue inspection, and WAV export.
   - Jukebox: listen to in-game jukebox music in Short or Game-size versions with automatic fallback if one is missing.
   - Live: multi-track live stage player with backing track, audience cheer SFX, synchronized karaoke lyrics, and customizable character vocal lineups with solo, volume, and mode overrides (Auto, Main, Extra, Merge, Mute).
   - Mini-player: fixed player bar at the bottom of the tab with play/pause, seek, volume, and seamless repeat.
+- Live: customize and watch 3D winning concerts from your local game installation (enabled in Settings > Game audio).
+  - Dual modes: toggle between high-fidelity "Unity Live" (external 3D companion window with authentic choreography, camera timeline, facial emotions, lipsync, and stage effects) and "Lite 2D" (native offline 2D stage diagram and mixer).
+  - Control display: pick in Settings > Game audio how the Live 3D controls are shown —
+    "Dock (integrated)" (default) slides a control bar up from the bottom edge of the Unity
+    window when you hover it (like a video player's bar): transport with seek bar and ±1s
+    steps, FPS, lyric toggle, DevTools, camera modes, expressions, stage effects, color and
+    brightness, MSAA, screenshots, lineup re-sync; it auto-hides when you move the mouse
+    away or leave it still, and never steals focus from the Unity window. "Pop-up (floating)"
+    keeps the previous behavior: the floating Live 3D control popup plus the compact toolbar.
+  - Live toolbar: a compact always-on-top toolbar auto-opens with the Unity Live session
+    (pop-up display mode): video-player style seek bar with play/pause, quick lyric toggle,
+    quick hide/show of the Live 3D control popup, a DevTools toggle (only when DevTools is
+    enabled in Settings), FPS 30/60/120, and closing it ends the live session.
+  - Studio: stage with real-time dance choreography, custom performer lineups (up to 18 members) and costumes, 2D interactive stage diagram, camera director (Auto/Stage/Free), stage effect toggles (Cyalume, Monitor, Laser, Stage lights, Expressions), synced lyrics, lossless PNG screenshot capture (1x/2x supersampling), and an MSAA anti-aliasing level (Off–16x, realtime in the Live popup; 16x clamps to 8x in Unity).
+  - Songs: full concert catalog table with song IDs, member counts, default costumes, stage IDs, and vocals readiness.
+  - Shortcuts: Ctrl+6 switches directly to the Live tab when enabled.
+  - Fidelity target: Live 3D quality is measured against the Japanese (JP) game data and
+    its URP rendering pipeline, which is the reference for choreography, camera timeline
+    and stage effects. Global live playback keeps working as it does today, but Global
+    live rendering parity and Global-specific rendering work are not part of this target.
+    Reading audio, assets and the song catalog still works with any detected installation
+    (Global, Steam JP or DMM JP).
 
 
 Game knowledge: the Help window's word list and Home's "Did you know?" card come from
@@ -190,7 +265,10 @@ you change it.
 - Data and updates: how old the game data, the meta sheet and the skill tier list are, and
   how to refresh them.
 - Game audio: enable or disable the local game audio plug-in, auto-detect game installation folders
-  (Global, Steam JP, DMM JP), inspect manifest status, test playback, and export sample WAV files.
+  (Global, Steam JP, DMM JP), enable Winning Live concert viewer, configure Unity Live window path (UmaYuLive.exe), port, autolaunch, and connection test.
+  Its "Unity Live window" section also holds the Race 3D rows: "Race 3D start" (automatic after
+  the pre-race moment, or only when you press Play), "Race 3D choice at Run", "Race 3D field
+  size" and "Race 3D pre-race". Those rows appear once the Winning Live viewer plug-in is on.
 - AI assistant: who answers on the Ask tab, the model, your API key, and what the assistant
   may do without asking.
 - About: the version, credits, license and keyboard shortcuts.
@@ -203,7 +281,7 @@ saved plans become a + button and a folder menu, and the status bar at the botto
 its labels (hover one for the full text).
 
 Keyboard shortcuts (also listed in Help):
-- Ctrl+1 to Ctrl+4: Home, Collection, Career, Ask (Ctrl+5: Music when enabled)
+- Ctrl+1 to Ctrl+4: Home, Collection, Career, Ask (Ctrl+5: Music, Ctrl+6: Live when enabled)
 - Ctrl+F: jump to the page's search box
 - Ctrl+S: save the plan (on Career > Plan)
 - F5: reload your roster, game data and plans
@@ -290,7 +368,7 @@ GPL-3.0-or-later. So this app, as shared, is under GPL-3.0-or-later too: see
 LICENSE. The source is in the app folder, and on GitHub: https://github.com/Nyakij/UmaYu
 
 Third-party audio & asset decoding libraries: cridecoder (CRIWARE ACB/AWB/HCA), cpal (audio output),
-rusqlite (SQLite manifest parsing), and lz4_flex (UnityFS LZ4 chunk decompression).
+rusqlite (SQLite manifest parsing), and lz4_flex (UnityFS LZ4 chunk decompression). Winning Live companion viewer is based on katboi01's UmaViewer (https://github.com/katboi01/UmaViewer), connecting via loopback IPC outside the GPL repository.
 
 
 Troubleshooting
@@ -301,3 +379,9 @@ Troubleshooting
   whole folder again.
 - Resetting to initial state: open Settings (the cog) > Profile > Start over. It saves the
   current data to profiles\backups first, then reopens the app as a fresh installation.
+- The 3D race choice is greyed out: the popup names the reason. Usually UmaYuLive.exe is not
+  set in Settings > Game audio, the game data path is empty, a uma has no outfit, a race is
+  already running, or the race port equals the Live port (49514 against 49513).
+- A 3D race looks reduced or is silent: the "⚠ N missing" badge in the Race 3D controls lists
+  the game assets this install does not have, and the race degrades one level instead of
+  failing. Silence means the game's own cue file is missing for that race.

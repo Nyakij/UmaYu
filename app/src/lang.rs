@@ -91,6 +91,13 @@ pub fn tr(text: &str) -> &str {
     }
 }
 
+/// The Vietnamese text for `text`, when the table has an entry (independent of the current
+/// language). The shortcut reference's coverage test reads it without touching global state.
+#[cfg(test)]
+pub fn vi_text(text: &str) -> Option<&'static str> {
+    vi().get(text).copied()
+}
+
 /// Fill a translated template: `{}` takes the next value, `{0}`, `{1}` a value by position.
 pub fn fill(template: &str, args: &[&dyn Display]) -> String {
     let mut out = String::with_capacity(template.len() + 16);
@@ -162,8 +169,8 @@ const VI: &[(&str, &str)] = &[
     ),
     ("AI assistant", "Trợ lý AI"),
     (
-        "Who answers on the Ask tab: a free model through OpenCode, or Claude with your key.",
-        "Ai trả lời ở tab Hỏi đáp: một model miễn phí qua OpenCode, hoặc Claude bằng key của bạn.",
+        "Who answers on the Ask tab: free models through OpenCode, local models through Ollama, or Claude with your key.",
+        "Ai trả lời ở tab Hỏi đáp: model miễn phí qua OpenCode, model cục bộ qua Ollama, hoặc Claude bằng key của bạn.",
     ),
     ("About", "Giới thiệu"),
     (
@@ -378,6 +385,33 @@ const VI: &[(&str, &str)] = &[
         "Official dates, race conditions and the skills that won't activate come from the game's news on umamusume.com. Umalator (umalator.app) gives the exact course and estimates the events not announced yet.",
         "Ngày chính thức, điều kiện đua và các skill sẽ không kích hoạt lấy từ tin tức của game trên umamusume.com. Umalator (umalator.app) cung cấp chính xác đường đua và ước tính các sự kiện chưa được công bố.",
     ),
+    ("Event banners cache", "Bộ nhớ đệm banner sự kiện"),
+    (
+        "The official announcement artwork Home's \"Coming up\" cards show, kept as compressed WebP in %APPDATA%\\UmaYu\\cache\\event_banners so it loads instantly next time.",
+        "Ảnh banner thông báo chính thức mà thẻ \"Sắp diễn ra\" ở Home hiển thị, được lưu dạng WebP nén trong %APPDATA%\\UmaYu\\cache\\event_banners để lần sau tải ngay lập tức.",
+    ),
+    ("{} images · {}", "{} ảnh · {}"),
+    ("Empty", "Trống"),
+    ("🗑 Clear banner cache", "🗑 Xóa bộ nhớ đệm banner"),
+    (
+        "Delete every cached banner image",
+        "Xóa toàn bộ ảnh banner đã lưu trong bộ nhớ đệm",
+    ),
+    ("📂 Open folder", "📂 Mở thư mục"),
+    (
+        "Open the banner cache folder in Windows Explorer",
+        "Mở thư mục bộ nhớ đệm banner trong Windows Explorer",
+    ),
+    (
+        "Cleared {} cached banner images ({}).",
+        "Đã xóa {} ảnh banner trong bộ nhớ đệm ({}).",
+    ),
+    (
+        "no %APPDATA% folder to clear",
+        "không tìm thấy thư mục %APPDATA% để xóa",
+    ),
+    ("no %APPDATA% folder", "không tìm thấy thư mục %APPDATA%"),
+    ("Legend Race", "Legend Race"),
     (
         "Fetch the latest schedule when the app starts (at most every 6 hours)",
         "Tải lịch mới nhất khi app khởi động (tối đa 6 giờ một lần)",
@@ -578,6 +612,88 @@ const VI: &[(&str, &str)] = &[
         "A question is being answered; switch when it's done.",
         "Đang trả lời một câu hỏi; hãy đổi khi xong.",
     ),
+
+    // Settings → AI assistant: Ollama (local models).
+    ("🦙 Ollama · local models", "🦙 Ollama · model cục bộ"),
+    ("A model on your own PC through Ollama: nothing is sent online. Needs Ollama installed.", "Model chạy trên máy bạn qua Ollama: không gửi gì lên mạng. Cần cài Ollama."),
+    ("🦙 Ollama · local model", "🦙 Ollama · model cục bộ"),
+    ("No Ollama model selected yet", "Chưa chọn model Ollama"),
+    ("Pick a local model in Settings → AI assistant, then Test & Refresh models.", "Chọn model cục bộ ở Cài đặt → Trợ lý AI, rồi bấm Kiểm tra & làm mới model."),
+    ("No Ollama model selected yet: open Settings → AI assistant, then Test & Refresh models.", "Chưa chọn model Ollama: mở Cài đặt → Trợ lý AI, rồi bấm Kiểm tra & làm mới model."),
+    ("A model on your own PC (via Ollama)", "Model chạy trên máy bạn (qua Ollama)"),
+    ("🔒 Local: the model runs on this PC and nothing is sent online.", "🔒 Cục bộ: model chạy trên máy này và không gửi gì lên mạng."),
+    ("Server", "Máy chủ"),
+    ("Ollama runs the model on this PC. UmaYu still uses OpenCode as its bridge, so your questions and the game data never go online.", "Ollama chạy model trên máy này. UmaYu vẫn dùng OpenCode làm cầu nối, nên câu hỏi và dữ liệu game không bao giờ lên mạng."),
+    ("🔌 Test & Refresh models", "🔌 Kiểm tra & làm mới model"),
+    ("Lists the models installed on this server.", "Liệt kê các model đã cài trên máy chủ này."),
+    ("↺ Reset", "↺ Đặt lại"),
+    ("Back to http://localhost:11434", "Quay lại http://localhost:11434"),
+    ("Contacting Ollama…", "Đang liên hệ Ollama…"),
+    ("Is Ollama installed and its server running? The guide below has the steps.", "Ollama đã cài và máy chủ đang chạy chưa? Hướng dẫn bên dưới có các bước."),
+    ("No models installed yet: pull one in a terminal (ollama pull qwen3:8b), then Test again.", "Chưa có model nào: tải một model trong terminal (ollama pull qwen3:8b), rồi kiểm tra lại."),
+    ("Test the server to list the models installed on it.", "Bấm kiểm tra máy chủ để liệt kê các model đã cài."),
+    ("Checking what this model can do…", "Đang xem model này làm được gì…"),
+    ("🔧 Tool calling: it can run UmaYu's tools", "🔧 Gọi được tool: model chạy được tool của UmaYu"),
+    ("⚠ No tool calling: it can answer, but not with UmaYu's tools", "⚠ Không gọi được tool: model vẫn trả lời, nhưng không dùng được tool của UmaYu"),
+    ("A model without tool calling can't look up your roster or run the simulator.", "Model không gọi được tool thì không tra được roster hay chạy mô phỏng."),
+    ("Context window", "Cửa sổ ngữ cảnh"),
+    ("Auto: whatever the model was built with. A bigger window needs more memory.", "Auto: theo đúng cửa sổ model được huấn luyện. Cửa sổ lớn hơn cần nhiều bộ nhớ hơn."),
+    ("A bigger window holds more of your plans and data, and needs more memory.", "Cửa sổ lớn hơn chứa được nhiều kế hoạch và dữ liệu hơn, và cần nhiều bộ nhớ hơn."),
+    ("📖 Guide: Connect Ollama to UmaYu", "📖 Hướng dẫn: Kết nối Ollama với UmaYu"),
+
+    // Settings → AI assistant: the in-app Ollama guide.
+    ("Ollama is a free, open-source app that runs AI models on your own PC. Once its server is running, UmaYu can use those models offline.", "Ollama là app mã nguồn mở, miễn phí, chạy AI model ngay trên máy bạn. Khi máy chủ của nó chạy, UmaYu dùng được các model đó offline."),
+    ("1. Install Ollama", "1. Cài Ollama"),
+    ("Download the Windows installer from", "Tải bộ cài Windows từ"),
+    ("2. Pull a model", "2. Tải một model"),
+    ("The Windows app starts the server itself; ollama serve starts it by hand. To give the models a bigger window, set this before starting it:", "App Windows tự khởi động máy chủ; ollama serve để tự bật. Muốn model có cửa sổ lớn hơn, đặt lệnh này trước khi khởi động:"),
+    ("3. Point UmaYu at it", "3. Trỏ UmaYu vào đó"),
+    ("Keep the server URL above, click Test & Refresh models, pick a model, then ask on the Ask tab.", "Giữ nguyên địa chỉ máy chủ ở trên, bấm Kiểm tra & làm mới model, chọn một model, rồi hỏi ở tab Hỏi đáp."),
+    ("Models by graphics-card memory", "Model theo VRAM của card đồ họa"),
+    ("The model must support tool calling. Smaller models are weaker than Claude and get fine numbers wrong.", "Model phải gọi được tool. Model nhỏ yếu hơn Claude và hay sai ở các con số chi tiết."),
+    ("If something goes wrong", "Nếu có trục trặc"),
+    ("Cannot reach Ollama: start it (ollama serve) and check the URL above.", "Không kết nối được Ollama: bật nó (ollama serve) và kiểm tra địa chỉ ở trên."),
+    ("No models listed: pull one with ollama pull, then Test again.", "Không thấy model nào: tải bằng ollama pull, rồi kiểm tra lại."),
+    ("Answers without your data: pick a larger model that supports tool calling.", "Trả lời mà không dùng dữ liệu của bạn: chọn model lớn hơn có gọi được tool."),
+    ("Very slow: use a smaller model or a smaller context window.", "Rất chậm: dùng model nhỏ hơn hoặc cửa sổ ngữ cảnh nhỏ hơn."),
+    (
+        "A database error after an OpenCode upgrade: click Reset OpenCode session DB above. UmaYu keeps its own session database, so the OpenCode you use elsewhere is unaffected.",
+        "Lỗi database sau khi nâng cấp OpenCode: bấm Đặt lại OpenCode session DB ở trên. UmaYu giữ database session riêng, nên OpenCode bạn dùng ở nơi khác không bị ảnh hưởng.",
+    ),
+    // Settings → AI assistant: maintaining UmaYu's own OpenCode session database.
+    ("Maintenance", "Bảo trì"),
+    ("🧹 Reset OpenCode session DB", "🧹 Đặt lại OpenCode session DB"),
+    (
+        "UmaYu keeps its own OpenCode session database, separate from any OpenCode you use elsewhere. Resetting it clears this chat's history on OpenCode's side and fixes a database error after an OpenCode upgrade.",
+        "UmaYu giữ database session OpenCode riêng, tách khỏi mọi OpenCode bạn dùng ở nơi khác. Đặt lại sẽ xoá lịch sử cuộc trò chuyện này phía OpenCode và khắc phục lỗi database sau khi nâng cấp OpenCode.",
+    ),
+    ("A question is being answered.", "Đang trả lời một câu hỏi."),
+    (
+        "Only UmaYu's own database is cleared; an OpenCode installed elsewhere on this PC keeps its own.",
+        "Chỉ database của UmaYu bị xoá; OpenCode cài ở nơi khác trên máy này vẫn giữ database của nó.",
+    ),
+    (
+        "UmaYu's OpenCode data folder isn't available.",
+        "Không tìm được thư mục dữ liệu OpenCode của UmaYu.",
+    ),
+    (
+        "OpenCode session database reset. The next question starts a fresh conversation.",
+        "Đã đặt lại database session OpenCode. Câu hỏi tiếp theo sẽ bắt đầu cuộc trò chuyện mới.",
+    ),
+    (
+        "Resetting OpenCode's session database…",
+        "Đang đặt lại database session OpenCode…",
+    ),
+    (
+        "OpenCode session database is already empty; nothing to reset.",
+        "Database session OpenCode đang trống; không có gì để đặt lại.",
+    ),
+    (
+        "UmaYu's OpenCode session database was reset. The question ran again on a fresh database.",
+        "Database session OpenCode của UmaYu đã được đặt lại. Câu hỏi đã chạy lại trên database mới.",
+    ),
+    ("couldn't move {} aside: {}", "không chuyển được {} sang chỗ khác: {}"),
+    ("couldn't delete {}: {}", "không xoá được {}: {}"),
     // Settings → About.
     (
         "Your Uma Musume: Pretty Derby (Global) companion. Plan careers on the community meta, race them in a real simulator, and keep your whole collection at hand.",
@@ -1406,18 +1522,82 @@ const VI: &[(&str, &str)] = &[
     // Home: Timeline.
     ("Coming up", "Sắp diễn ra"),
     (
-        "The next three weeks from the game's news. Click a bar to read its announcement.",
-        "Ba tuần tới từ tin tức của game. Bấm vào một thanh để đọc thông báo.",
+        "The two months around today, day by day: each event runs from its exact start to its exact end, an accent line marks the current time, and every card opens into its dates, conditions and announcement.",
+        "Hai tháng quanh hôm nay, theo từng ngày: mỗi sự kiện chạy từ đúng giờ bắt đầu tới đúng giờ kết thúc, một đường nhấn đánh dấu thời điểm hiện tại, và mỗi thẻ mở ra ngày, điều kiện cùng thông báo của nó.",
+    ),
+    ("All ({})", "Tất cả ({})"),
+    ("{} / {} events", "{0} / {1} sự kiện"),
+    ("Search events…", "Tìm sự kiện…"),
+    ("Clear the search", "Xoá tìm kiếm"),
+    ("Horizontal", "Ngang"),
+    ("Vertical", "Dọc"),
+    ("📅 Today", "📅 Hôm nay"),
+    ("Jump to today's date", "Nhảy tới ngày hôm nay"),
+    ("Earlier dates", "Ngày trước"),
+    ("Later dates", "Ngày sau"),
+    ("No matching events.", "Không có sự kiện nào khớp."),
+    ("1 event", "1 sự kiện"),
+    ("{} events", "{} sự kiện"),
+    ("{}d later", "sau {} ngày"),
+    ("Estimated", "Ước tính"),
+    ("{} parts", "{} phần"),
+    ("Part {}: {} – {}", "Phần {}: {1} – {2}"),
+    ("Event details →", "Chi tiết sự kiện →"),
+    ("Info ⌃", "Thông tin ⌃"),
+    ("Info ⌄", "Thông tin ⌄"),
+    ("● Live", "● Đang diễn ra"),
+    ("≈ Est.", "≈ Ước tính"),
+    ("≈ Estimated", "≈ Ước tính"),
+    ("Ends {}", "Kết thúc {}"),
+    ("Starts {}", "Bắt đầu {}"),
+    ("Ended {}", "Đã kết thúc {}"),
+    ("📋 Plan", "📋 Lên kế hoạch"),
+    (
+        "Start a new plan with this course and its conditions filled in",
+        "Tạo kế hoạch mới với đường đua và điều kiện đã điền sẵn",
     ),
     (
-        "Nothing announced for the next three weeks yet.",
-        "Chưa có thông báo nào cho ba tuần tới.",
+        "Nothing announced for the month ahead yet.",
+        "Chưa có thông báo nào cho tháng tới.",
     ),
     (
         "The news hasn't been fetched yet (Settings → Data and updates).",
         "Chưa tải tin tức (Cài đặt → Dữ liệu và cập nhật).",
     ),
     ("Today", "Hôm nay"),
+    ("Today · {}", "Hôm nay · {}"),
+    ("Server: {} UTC", "Máy chủ: {} UTC"),
+    ("Ended", "Đã kết thúc"),
+    ("✓ Ended", "✓ Đã kết thúc"),
+    ("Live now", "Đang diễn ra"),
+    ("Upcoming", "Sắp diễn ra"),
+    ("Ends", "Kết thúc"),
+    ("Part {}", "Phần {}"),
+    ("⏳ Loading previous 2 months…", "⏳ Đang tải 2 tháng trước…"),
+    ("⏳ Loading next 2 months…", "⏳ Đang tải 2 tháng sau…"),
+    ("⏳ Loading the next two months…", "⏳ Đang tải hai tháng tiếp theo…"),
+    ("← Previous 2 months", "← 2 tháng trước"),
+    ("Next 2 months →", "2 tháng sau →"),
+    (
+        "Load the two months before this window",
+        "Tải hai tháng trước cửa sổ này",
+    ),
+    (
+        "Load the two months after this window",
+        "Tải hai tháng sau cửa sổ này",
+    ),
+    (
+        "Reached the earliest recorded news",
+        "Đã tới tin tức cũ nhất được ghi nhận",
+    ),
+    (
+        "No further events announced or estimated yet",
+        "Chưa có sự kiện nào được công bố hay ước tính thêm",
+    ),
+    (
+        "Couldn't load earlier events: {}",
+        "Không tải được sự kiện trước đó: {}",
+    ),
     ("Click to read the announcement.", "Bấm để đọc thông báo."),
     ("Story and events", "Cốt truyện và sự kiện"),
     ("Scouts (banners)", "Tuyển mộ (banner)"),
@@ -3806,6 +3986,24 @@ const VI: &[(&str, &str)] = &[
         "Đã dừng sau nhiều bước. Hãy bảo nó tiếp tục, hoặc hỏi phạm vi hẹp hơn.",
     ),
     ("Stopped.", "Đã dừng."),
+    // Ask: the AI's response language (Settings → Appearance → Language).
+    ("🌐 Response language: {}", "🌐 Ngôn ngữ trả lời: {}"),
+    ("SHA-256:", "SHA-256:"),
+    ("✔ Connected · {} models", "✔ Đã kết nối · {} model"),
+    (
+        "Follows Settings → Appearance → Language",
+        "Theo Cài đặt → Giao diện → Ngôn ngữ",
+    ),
+    (
+        "No API key. Set ANTHROPIC_API_KEY, enter one in ⚙ Settings → AI assistant, or log in with the ant CLI.",
+        "Chưa có API key. Đặt ANTHROPIC_API_KEY, nhập key ở ⚙ Cài đặt → Trợ lý AI, hoặc đăng nhập bằng ant CLI.",
+    ),
+    ("The API reported an error.", "API báo lỗi."),
+    ("API error: {}", "API báo lỗi: {}"),
+    ("API error {}: {}", "API báo lỗi {}: {}"),
+    ("unknown error", "lỗi không rõ"),
+    ("curl failed: {}", "curl lỗi: {}"),
+    ("no output from curl", "curl không trả về gì"),
     (
         "OpenCode isn't installed: tools/opencode/opencode.exe is missing.",
         "OpenCode chưa được cài: thiếu tools/opencode/opencode.exe.",
@@ -3820,15 +4018,26 @@ const VI: &[(&str, &str)] = &[
     ("The assistant's working plan", "Kế hoạch nháp của trợ lý"),
     ("OpenCode isn't installed yet", "OpenCode chưa được cài"),
     (
-        "It answers your questions for free, with no key and no account.",
-        "Nó trả lời câu hỏi miễn phí, không cần key hay tài khoản.",
+        "It answers your questions for free, with no key and no account, and it is what runs a local Ollama model with UmaYu's own tools.",
+        "Nó trả lời câu hỏi miễn phí, không cần key hay tài khoản, và cũng chính là thứ chạy model Ollama cục bộ với tool của UmaYu.",
     ),
     ("Downloading… {} / {} MB", "Đang tải… {} / {} MB"),
+    // The Ask tab: OpenCode's download source and integrity card.
+    ("📦 Download source & integrity", "📦 Nguồn tải & tính toàn vẹn"),
+    ("OpenCode CLI {} — the open-source runner behind opencode.ai, from github.com/{}. UmaYu uses it for the free OpenCode models and for local Ollama models.", "OpenCode CLI {} — trình chạy mã nguồn mở đứng sau opencode.ai, từ github.com/{}. UmaYu dùng nó cho model miễn phí của OpenCode và cho model Ollama cục bộ."),
+    ("Release page:", "Trang phát hành:"),
+    ("Installs to:", "Cài vào:"),
+    ("Copy the full hash", "Sao chép toàn bộ hash"),
+    ("The download is checked against this hash and size before opencode.exe is written: a mismatch installs nothing.", "Bản tải được đối chiếu hash và kích thước này trước khi ghi opencode.exe: lệch là không cài gì cả."),
+    ("🔄 Check again", "🔄 Kiểm tra lại"),
+    ("For an opencode.exe you downloaded from GitHub yourself, into tools\\opencode or onto PATH.", "Dành cho opencode.exe bạn tự tải từ GitHub, đặt vào tools\\\\opencode hoặc trên PATH."),
+    ("Still no opencode.exe in tools\\opencode or on PATH.", "Vẫn không thấy opencode.exe trong tools\\\\opencode hay trên PATH."),
+
+    // The Ask tab: Ollama probes that fail.
+    ("couldn't run curl.exe, so Ollama can't be reached: {}", "Không chạy được curl.exe, nên không tới được Ollama: {}"),
+    ("Ollama isn't running on this server URL", "Ollama không chạy ở địa chỉ máy chủ này"),
+    ("Ollama sent something that isn't JSON: {}", "Ollama trả về thứ không phải JSON: {}"),
     ("⬇ Download OpenCode ({} MB)", "⬇ Tải OpenCode ({} MB)"),
-    (
-        "Official release {} from github.com/anomalyco/opencode. The app checks its SHA-256 against the published one before installing it to tools\\opencode.",
-        "Bản phát hành chính thức {} từ github.com/anomalyco/opencode. App kiểm tra SHA-256 với bản đã công bố trước khi cài vào tools\\opencode.",
-    ),
     (
         "OpenCode is installed. Ask away.",
         "Đã cài OpenCode. Hỏi thoải mái.",
@@ -3969,8 +4178,102 @@ const VI: &[(&str, &str)] = &[
     ("Couldn't save the key.", "Không lưu được key."),
     ("Forget saved key", "Quên key đã lưu"),
     (
-        "Get a key at console.anthropic.com. Saved keys are stored in plain text under %APPDATA%\\UmaYu.",
-        "Lấy key tại console.anthropic.com. Key đã lưu được giữ dạng văn bản thuần dưới %APPDATA%\\UmaYu.",
+        "Get a key at console.anthropic.com. It is encrypted with Windows DPAPI for this user and kept in Windows Credential Manager; UmaYu never writes it to a file.",
+        "Lấy key tại console.anthropic.com. Key được mã hoá bằng Windows DPAPI cho riêng người dùng này và lưu trong Windows Credential Manager; UmaYu không bao giờ ghi key ra file.",
+    ),
+    // Settings: the Claude API key vault and its transport policy.
+    (
+        "🔐 Stored in Windows Credential Vault (DPAPI)",
+        "🔐 Lưu trong Windows Credential Vault (DPAPI)",
+    ),
+    (
+        "🔐 Moved to the Windows Credential Vault (DPAPI)",
+        "🔐 Đã chuyển vào Windows Credential Vault (DPAPI)",
+    ),
+    (
+        "🔒 From ANTHROPIC_API_KEY in the environment",
+        "🔒 Lấy từ ANTHROPIC_API_KEY trong biến môi trường",
+    ),
+    ("✖ No key set yet", "✖ Chưa đặt key"),
+    ("Key in the vault: {}", "Key trong vault: {}"),
+    (
+        "The vault refused the saved key: {}",
+        "Vault từ chối key đã lưu: {}",
+    ),
+    (
+        "Key saved to the Windows Credential Vault.",
+        "Đã lưu key vào Windows Credential Vault.",
+    ),
+    ("Couldn't save the key: {}", "Không lưu được key: {}"),
+    ("That isn't a usable key: {}", "Key không dùng được: {}"),
+    ("Key removed from the vault.", "Đã xoá key khỏi vault."),
+    ("🔌 Verify key & TLS", "🔌 Kiểm tra key & TLS"),
+    (
+        "Asks the API which models this key may use: it checks the key and the TLS connection without spending chat tokens.",
+        "Hỏi API xem key này được dùng những model nào: kiểm tra cả key và kết nối TLS mà không tốn token trò chuyện.",
+    ),
+    ("🔒 Lock & clear session", "🔒 Khoá & xoá phiên"),
+    (
+        "Forget the key held in RAM and empty this conversation.",
+        "Xoá key đang giữ trong RAM và làm trống cuộc trò chuyện này.",
+    ),
+    (
+        "Key and conversation cleared.",
+        "Đã xoá key và cuộc trò chuyện.",
+    ),
+    ("Connection security", "Bảo mật kết nối"),
+    (
+        "Check the certificate's revocation status (OCSP/CRL)",
+        "Kiểm tra trạng thái thu hồi chứng chỉ (OCSP/CRL)",
+    ),
+    (
+        "Refuses a certificate that has been revoked, and one whose revocation status cannot be checked.",
+        "Từ chối chứng chỉ đã bị thu hồi, và cả chứng chỉ không kiểm tra được trạng thái thu hồi.",
+    ),
+    (
+        "Direct TLS connection (bypass the Windows proxy)",
+        "Kết nối TLS trực tiếp (bỏ qua proxy của Windows)",
+    ),
+    (
+        "Connects straight to api.anthropic.com instead of through the system proxy. Turn it on when you do not trust what sits between this PC and the internet.",
+        "Kết nối thẳng tới api.anthropic.com thay vì qua proxy hệ thống. Bật khi bạn không tin thứ gì đó nằm giữa máy này và Internet.",
+    ),
+    ("Cipher suite: {}", "Bộ mã hoá: {}"),
+    ("Connection: {}", "Kết nối: {}"),
+    ("Direct", "Trực tiếp"),
+    ("System proxy", "Proxy hệ thống"),
+    ("Spending guard", "Giới hạn chi phí"),
+    ("Session token cap:", "Giới hạn token mỗi phiên:"),
+    (
+        "Stops a runaway reply or tool loop before it drains the key's balance. Raising it, or starting a new conversation, resets the count.",
+        "Chặn câu trả lời hoặc vòng lặp tool chạy hoang trước khi rút cạn số dư của key. Nâng giới hạn hoặc mở cuộc trò chuyện mới sẽ đặt lại bộ đếm.",
+    ),
+    (
+        "Allow the ant CLI fallback for an OAuth token",
+        "Cho phép dùng ant CLI để lấy token OAuth",
+    ),
+    (
+        "UmaYu can run the Anthropic ant CLI to borrow its logged-in access token. Off by default: nothing else runs behind your back.",
+        "UmaYu có thể chạy Anthropic ant CLI để mượn access token đã đăng nhập. Mặc định tắt: không có gì chạy sau lưng bạn.",
+    ),
+    ("No API key to verify. Save one first.", "Chưa có key để kiểm tra. Hãy lưu key trước."),
+    ("Checking the key and the connection…", "Đang kiểm tra key và kết nối…"),
+    ("✔ Verified · {} · {} models available", "✔ Hợp lệ · {} · {} model khả dụng"),
+    ("✔ Verified · {}", "✔ Hợp lệ · {}"),
+    ("✖ {} ({})", "✖ {} ({})"),
+    ("the key was refused", "key bị từ chối"),
+    (
+        "Stopped at the {} token session cap. Raise the cap in Settings → AI assistant, or start a new conversation.",
+        "Đã dừng ở giới hạn {} token mỗi phiên. Nâng giới hạn trong Cài đặt → Trợ lý AI, hoặc mở cuộc trò chuyện mới.",
+    ),
+    (
+        "The API answered with a redirect, which UmaYu never follows.",
+        "API trả về chuyển hướng, và UmaYu không bao giờ đi theo chuyển hướng.",
+    ),
+    ("couldn't read the API's stream: {}", "không đọc được luồng dữ liệu của API: {}"),
+    (
+        "No API key. Set ANTHROPIC_API_KEY, enter one in ⚙ Settings → AI assistant, or log in with the ant CLI.",
+        "Chưa có API key. Đặt ANTHROPIC_API_KEY, nhập key trong ⚙ Cài đặt → Trợ lý AI, hoặc đăng nhập bằng ant CLI (phải bật trong Cài đặt).",
     ),
     (
         "What the assistant may do without asking",
@@ -4886,6 +5189,7 @@ const VI: &[(&str, &str)] = &[
     ),
     ("Downloaded only", "Chỉ bài hát đã tải về"),
     ("Showing {} songs", "Đang hiển thị {} bài hát"),
+    ("Now playing: {}", "Đang phát: {}"),
     ("Song Title", "Tên bài hát"),
     ("Length", "Thời lượng"),
     ("Short", "Bản Short"),
@@ -4937,6 +5241,16 @@ const VI: &[(&str, &str)] = &[
         "Xuất bản Game-size sang tệp WAV (exports/audio/jukebox/)",
     ),
     ("Cover", "Ảnh bìa"),
+    (
+        "Cover image not downloaded in game",
+        "Ảnh bìa chưa được tải trong game",
+    ),
+    (
+        "No cover image available for this song",
+        "Không có ảnh bìa cho bài này",
+    ),
+    ("Cover image decode error", "Lỗi giải mã ảnh bìa"),
+    ("Loading cover image...", "Đang tải ảnh bìa..."),
     (
         "Short version not downloaded. Playing Game-size version instead.",
         "Bản ngắn chưa được tải về. Tự động chuyển sang phát bản Game-size thay thế.",
@@ -5419,5 +5733,2507 @@ const VI: &[(&str, &str)] = &[
     (
         "Overall volume for all live performers; scales per-slot volumes",
         "Âm lượng chung cho toàn bộ ca sĩ Live; tỷ lệ với âm lượng từng vị trí",
+    ),
+    // Winning Live Viewer (Phase 1 — Plug-in framework, Tab::Live, settings, onboarding, credits)
+    ("Live", "Live"),
+    ("🎬 Live", "🎬 Live"),
+    ("Live (Beta)", "Live (Beta)"),
+    (
+        "Winning Live viewer: browse songs, preview stages, and customize performer lineups.",
+        "Trình xem Winning Live: duyệt bài hát, xem trước sân khấu và tùy chỉnh đội hình biểu diễn.",
+    ),
+    (
+        "Winning Live concert viewer: customize stage lineup and costumes, and watch synchronized live performances.",
+        "Trình xem concert Winning Live: tùy chỉnh đội hình sân khấu, trang phục và xem biểu diễn live đồng bộ.",
+    ),
+    (
+        "Show or hide the Live tab (when Winning Live viewer is enabled)",
+        "Hiện hoặc ẩn tab Live (khi bật trình xem Winning Live)",
+    ),
+    ("Studio", "Phòng thu"),
+    ("🎬 Studio", "🎬 Phòng thu"),
+    ("🎬 Studio  {}", "🎬 Phòng thu  {}"),
+    ("🎭 Studio", "🎭 Phòng thu"),
+    (
+        "Customize stage lineup, costumes, and watch the Winning Live performance",
+        "Tùy chỉnh đội hình sân khấu, trang phục và xem màn trình diễn Winning Live",
+    ),
+    (
+        "Stage preview, camera modes, and performer lineup controls",
+        "Xem trước sân khấu, chế độ camera và điều khiển đội hình biểu diễn",
+    ),
+    (
+        "Stage preview, camera modes, and performer lineup controls.",
+        "Xem trước sân khấu, chế độ camera và điều khiển đội hình biểu diễn.",
+    ),
+    ("Songs", "Bài hát"),
+    ("🎵 Songs", "🎵 Bài hát"),
+    ("🎵 Songs  {}", "🎵 Bài hát  {}"),
+    ("🎶 Songs", "🎶 Bài hát"),
+    ("🎶 Songs  {}", "🎶 Bài hát  {}"),
+    (
+        "Browse live concert catalog and select a song to perform",
+        "Duyệt danh mục concert live và chọn bài hát để biểu diễn",
+    ),
+    ("⚙ Settings", "⚙ Cài đặt"),
+    (
+        "Open Game audio & Winning Live settings",
+        "Mở cài đặt Âm thanh game & Winning Live",
+    ),
+    (
+        "Winning Live stage studio: customize performer lineup, outfits, and watch synchronized concert performances.",
+        "Phòng thu sân khấu Winning Live: tùy chỉnh đội hình ca sĩ, trang phục và xem biểu diễn concert đồng bộ.",
+    ),
+    (
+        "Concert song catalog: browse available live tracks from local game data and inspect member formations.",
+        "Danh mục bài hát concert: duyệt các bản nhạc live từ dữ liệu game cục bộ và xem đội hình thành viên.",
+    ),
+    (
+        "Set up your game folder for Winning Live",
+        "Thiết lập thư mục game cho Winning Live",
+    ),
+    (
+        "Winning Live uses the same local game Persistent directory as Game audio. Configure it in Settings → Game audio to load live concerts.",
+        "Winning Live dùng chung thư mục Persistent cục bộ của game với Âm thanh game. Hãy cấu hình trong Cài đặt → Âm thanh game để tải các buổi diễn live.",
+    ),
+    ("Game data is ready to load", "Dữ liệu game đã sẵn sàng tải"),
+    (
+        "Load the local game manifest and master database to browse Winning Live songs and stage formations.",
+        "Tải manifest và cơ sở dữ liệu master cục bộ của game để duyệt bài hát Winning Live và đội hình sân khấu.",
+    ),
+    ("🔄 Load game data", "🔄 Tải dữ liệu game"),
+    ("Winning Live Studio", "Phòng thu Winning Live"),
+    (
+        "Select a concert track and configure your stage lineup to preview the formation.",
+        "Chọn một bài hát concert và cấu hình đội hình sân khấu để xem trước vị trí đứng.",
+    ),
+    ("Winning Live Song Catalog", "Danh mục bài hát Winning Live"),
+    (
+        "Live song catalog, formation permissions, and costume options will appear here.",
+        "Danh mục bài hát live, quyền chọn nhân vật và tùy chọn trang phục sẽ hiển thị tại đây.",
+    ),
+    (
+        "Winning Live song catalog with multi-track vocal parts",
+        "Danh mục bài hát Winning Live với các phân đoạn vocal đa kênh",
+    ),
+    (
+        "Winning Live song catalog with multi-track vocal parts and performer lineup.",
+        "Danh mục bài hát Winning Live với các phân đoạn vocal đa kênh và đội hình biểu diễn.",
+    ),
+    (
+        "Stage preview, camera mode switcher, and performer lineup configuration for Winning Live concerts.",
+        "Xem trước sân khấu, chuyển đổi chế độ camera và cấu hình đội hình biểu diễn cho buổi diễn Winning Live.",
+    ),
+    (
+        "Winning Live song catalog with multi-track vocal parts, jacket art, and performer slots.",
+        "Danh mục bài hát Winning Live kèm các phân đoạn vocal đa kênh, ảnh bìa và vị trí biểu diễn.",
+    ),
+    ("🎬 Winning Live Studio", "🎬 Phòng thu Winning Live"),
+    (
+        "Preview Winning Live stages, customize performer lineups, and switch camera modes.",
+        "Xem trước sân khấu Winning Live, tùy chỉnh đội hình biểu diễn và chuyển đổi chế độ camera.",
+    ),
+    (
+        "Loaded {} Winning Live performances from master.mdb",
+        "Đã nạp {} màn biểu diễn Winning Live từ master.mdb",
+    ),
+    (
+        "Select a song in the Songs sub-tab or configure stage slots once catalog loading completes.",
+        "Chọn một bài hát ở tab phụ Bài hát hoặc cấu hình vị trí sân khấu khi nạp danh mục hoàn tất.",
+    ),
+    ("🎵 Winning Live Songs", "🎵 Bài hát Winning Live"),
+    (
+        "Browse the in-game Winning Live concert catalog, inspect multi-track vocal parts, and launch stage playback.",
+        "Duyệt danh mục buổi diễn Winning Live trong game, xem phân đoạn vocal đa kênh và khởi chạy phát sân khấu.",
+    ),
+    (
+        "🎬 Winning Live Viewer (Beta)",
+        "🎬 Trình xem Winning Live (Beta)",
+    ),
+    (
+        "The Winning Live Viewer is currently in Beta. It reads local game files offline to preview Winning Live stages, songs, multi-track vocal parts, and performer lineups.",
+        "Trình xem Winning Live hiện đang ở giai đoạn Beta. Tính năng đọc các tệp game cục bộ ngoại tuyến để xem trước sân khấu Winning Live, bài hát, phân đoạn vocal đa kênh và đội hình biểu diễn.",
+    ),
+    ("Winning Live", "Winning Live"),
+    (
+        "Enable the Winning Live viewer plug-in (🎬 Live tab).",
+        "Bật plug-in trình xem Winning Live (tab 🎬 Live).",
+    ),
+    (
+        "Enable Winning Live viewer plug-in",
+        "Bật plug-in trình xem Winning Live",
+    ),
+    ("Winning Live reference", "Tham khảo Winning Live"),
+    (
+        "UmaViewer by katboi01: design inspiration for the local Winning Live concert viewer concept (clean-room implementation)",
+        "UmaViewer của katboi01: nguồn cảm hứng thiết kế cho ý tưởng trình xem concert Winning Live cục bộ (triển khai clean-room)",
+    ),
+    (
+        "🎬 How about live concerts?",
+        "🎬 Thêm sân khấu biểu diễn Live thì sao?",
+    ),
+    (
+        "The optional Winning Live viewer plug-in lets you preview concert stages, songs, multi-track vocal parts, and performer lineups from your local game install, 100% offline. It is off by default.",
+        "Plug-in trình xem Winning Live tùy chọn giúp bạn xem trước sân khấu concert, bài hát, các phân đoạn vocal đa kênh và đội hình biểu diễn từ bản cài game trên máy, ngoại tuyến 100%. Tắt theo mặc định.",
+    ),
+    (
+        "Enable the Winning Live viewer plug-in",
+        "Bật plug-in trình xem Winning Live",
+    ),
+    (
+        "💡 Uses the same local game folder configured in ⚙ Settings → Game audio.",
+        "💡 Dùng chung thư mục game cục bộ được cấu hình trong ⚙ Cài đặt → Âm thanh game.",
+    ),
+    (
+        "Switch tabs: Home, Collection, Career, Ask, Music, Live",
+        "Chuyển tab: Trang chủ, Bộ sưu tập, Career, Hỏi đáp, Âm thanh game, Live",
+    ),
+    (
+        "Switch tabs: Home, Collection, Career, Ask, Live",
+        "Chuyển tab: Trang chủ, Bộ sưu tập, Career, Hỏi đáp, Live",
+    ),
+    // Winning Live Viewer (Phase 2 — Live catalog, livesettings, lineup & costume customizer, 2D stage diagram)
+    ("CONCERT TRACKS", "DANH SÁCH BÀI HÁT CONCERT"),
+    (
+        "Fold the song list away for more stage room",
+        "Thu gọn danh sách bài hát để mở rộng không gian sân khấu",
+    ),
+    (
+        "Search song title or ID (Ctrl+F)",
+        "Tìm tên bài hát hoặc ID (Ctrl+F)",
+    ),
+    ("Has vocals", "Có vocal"),
+    ("Showing {} / {} concerts", "Hiển thị {} / {} buổi diễn"),
+    ("▶ {}", "▶ {}"),
+    (
+        "Show the song list sidebar",
+        "Hiện thanh bên danh sách bài hát",
+    ),
+    ("Select a concert song…", "Chọn một bài hát concert…"),
+    (
+        "Select a concert track from the song list to preview its stage formation and customize performers.",
+        "Chọn một bài hát concert từ danh sách để xem trước sơ đồ sân khấu và tùy chỉnh đội hình biểu diễn.",
+    ),
+    ("👥 {} Performers", "👥 {} Ca sĩ"),
+    ("🏟 Stage {}", "🏟 Sân khấu {}"),
+    (
+        "👗 Default Outfit: {} (#{})",
+        "👗 Trang phục mặc định: {} (#{})",
+    ),
+    ("🎤 Vocals ready: {} / {}", "🎤 Vocal sẵn sàng: {} / {}"),
+    (
+        "📺 {} Monitors · 🔦 {} Projectors",
+        "📺 {} Màn hình · 🔦 {} Máy chiếu",
+    ),
+    (
+        "Randomly assign permitted characters across all stage slots",
+        "Ngẫu nhiên chọn các nhân vật được phép cho toàn bộ vị trí trên sân khấu",
+    ),
+    ("👗 Default Costumes", "👗 Trang phục mặc định"),
+    (
+        "Reset all performers to the song's default concert outfit",
+        "Đặt lại toàn bộ ca sĩ về trang phục concert mặc định của bài hát",
+    ),
+    (
+        "Restore default character formation and costumes for this song",
+        "Khôi phục đội hình nhân vật và trang phục mặc định cho bài hát này",
+    ),
+    ("🏟 Show Stage", "🏟 Hiện sân khấu"),
+    (
+        "Toggle stage backdrop, monitors, spotlights, and formation arcs",
+        "Bật/tắt phông nền sân khấu, màn hình, đèn chiếu và vòng cung đội hình",
+    ),
+    ("🎵 Open in Music Live", "🎵 Mở trong Music Live"),
+    (
+        "Open this track and lineup in the Music → Live multi-track audio mixer",
+        "Mở bài hát và đội hình này trong bộ trộn âm thanh đa kênh Âm nhạc → Live",
+    ),
+    (
+        "🏟 2D STAGE FORMATION DIAGRAM",
+        "🏟 SƠ ĐỒ ĐỘI HÌNH SÂN KHẤU 2D",
+    ),
+    ("🎬 3D STAGE VIEWPORT", "🎬 KHUNG NHÌN SÂN KHẤU 3D"),
+    ("🗺 Switch to 2D Lite", "🗺 Chuyển sang 2D Lite"),
+    ("🎬 Switch to 3D Stage", "🎬 Chuyển sang Sân khấu 3D"),
+    ("↺ Reset Cam", "↺ Đặt lại Camera"),
+    ("💃 Dance", "💃 Nhảy theo bài"),
+    ("⏳ Loading dance ({})...", "⏳ Đang tải vũ đạo ({})..."),
+    (
+        "Toggle dance motion synced to the song",
+        "Bật/tắt vũ đạo đồng bộ theo bài hát",
+    ),
+    (
+        "Dance motion sections on the seek bar (intro → verse 1 → verse 2 → final chorus)",
+        "Các đoạn vũ đạo trên thanh tua (intro → đoạn 1 → đoạn 2 → điệp khúc cuối)",
+    ),
+    (
+        "🖱 Drag to orbit • Scroll to zoom",
+        "🖱 Kéo chuột: Xoay • Cuộn: Thu phóng",
+    ),
+    (
+        "Winning Live 3D Render Scale",
+        "Tỷ lệ kết xuất 3D Winning Live",
+    ),
+    (
+        "Resolution scaling for the 3D concert stage viewport (lower for higher performance on integrated GPUs).",
+        "Tỷ lệ độ phân giải cho khung nhìn 3D sân khấu (giảm để mượt hơn trên GPU tích hợp).",
+    ),
+    (
+        "Click any performer on stage to customize their character & outfit below",
+        "Bấm vào bất kỳ ca sĩ nào trên sân khấu để tùy chỉnh nhân vật & trang phục bên dưới",
+    ),
+    ("STAGE #{}  •  {}", "SÂN KHẤU #{}  •  {}"),
+    ("LIVE STAGE  •  {}", "SÂN KHẤU LIVE  •  {}"),
+    (
+        "▲  AUDIENCE / FRONT OF STAGE  ▲",
+        "▲  KHÁN GIẢ / PHÍA TRƯỚC SÂN KHẤU  ▲",
+    ),
+    (
+        "{} — {}\n👗 {} (#{})\n🎤 Vocal: {}",
+        "{} — {}\n👗 {} (#{})\n🎤 Vocal: {}",
+    ),
+    (
+        "👥 PERFORMER LINEUP & COSTUME CUSTOMIZER",
+        "👥 TÙY CHỈNH ĐỘI HÌNH & TRANG PHỤC BIỂU DIỄN",
+    ),
+    (
+        "{} permitted characters for this song",
+        "{} nhân vật được phép biểu diễn bài hát này",
+    ),
+    ("★ Center (Pos #1)", "★ Center (Vị trí #1)"),
+    ("Pos #{} (Stage L→R #{})", "Vị trí #{} (Sân khấu T→P #{})"),
+    ("Uma:", "Uma:"),
+    ("🎤 Ready", "🎤 Sẵn sàng"),
+    ("🎤 Vocal Ready", "🎤 Đã có Vocal"),
+    ("⏳ No Vocal File", "⏳ Chưa có tệp Vocal"),
+    (
+        "Vocal track AWB for this character is not downloaded on disk yet",
+        "Tệp âm thanh vocal AWB của nhân vật này chưa được tải về ổ đĩa",
+    ),
+    ("👗 Outfit:", "👗 Trang phục:"),
+    ("★ Song Default", "★ Mặc định bài hát"),
+    ("Signature", "Trang phục riêng"),
+    ("Common", "Trang phục chung"),
+    ("💇 Head:", "💇 Kiểu đầu:"),
+    ("★ Outfit Pair", "★ Đi kèm trang phục"),
+    ("✅ 3D Ready", "✅ Sẵn sàng 3D"),
+    ("⏳ 3D Not Downloaded", "⏳ Chưa tải asset 3D"),
+    (
+        "Body or head 3D bundle for this outfit is not downloaded yet; the stage falls back to a default body",
+        "Bundle 3D thân hoặc đầu của trang phục này chưa được tải về; sân khấu sẽ dùng thân mặc định thay thế",
+    ),
+    (
+        "Hairstyle / head variant for this performer (pairs automatically with the selected outfit)",
+        "Kiểu tóc / biến thể đầu của thành viên này (tự động đi kèm trang phục đang chọn)",
+    ),
+    (
+        "Search song title, music ID, or stage ID (Ctrl+F)",
+        "Tìm tên bài hát, ID nhạc hoặc ID sân khấu (Ctrl+F)",
+    ),
+    (
+        "Showing {} / {} concerts  •  {} ready on disk",
+        "Hiển thị {} / {} buổi diễn  •  {} sẵn sàng trên đĩa",
+    ),
+    (
+        "No concert tracks match your filters",
+        "Không có bài hát concert nào khớp bộ lọc",
+    ),
+    (
+        "Try clearing the search query or unchecking 'Downloaded only'.",
+        "Hãy thử xóa từ khóa tìm kiếm hoặc bỏ chọn 'Chỉ hiện đã tải'.",
+    ),
+    ("Members", "Thành viên"),
+    ("Default Outfit", "Trang phục mặc định"),
+    ("Stage", "Sân khấu"),
+    ("Vocals", "Vocal"),
+    (
+        "Open this concert in Studio to customize stage formation and outfits",
+        "Mở buổi diễn này trong Phòng thu để tùy chỉnh sơ đồ sân khấu và trang phục",
+    ),
+    (
+        "🎤 SYNCHRONIZED KARAOKE LYRICS",
+        "🎤 LỜI BÀI HÁT KARAOKE ĐỒNG BỘ",
+    ),
+    (
+        "Play this Winning Live performance to see synchronized lyrics.",
+        "Phát buổi diễn Winning Live này để xem lời bài hát đồng bộ.",
+    ),
+    ("▶ Play Concert", "▶ Phát Buổi diễn"),
+    ("⏸ Pause Concert", "⏸ Tạm dừng"),
+    ("Decoding live audio...", "Đang giải mã âm thanh live..."),
+    ("🎤 Solo Center", "🎤 Solo Center"),
+    (
+        "Set Center as exclusive main singer; mute all other slots",
+        "Đặt vị trí Center hát chính duy nhất; tắt tiếng các vị trí còn lại",
+    ),
+    ("Auto (Score)", "Tự động (Kịch bản)"),
+    ("Main", "Hát chính"),
+    ("Extra", "Hát phụ"),
+    ("Merge", "Hòa giọng"),
+    ("★ Solo", "★ Solo"),
+    (
+        "Solo singer toggle (mutes other performers)",
+        "Bật/tắt hát solo (tắt tiếng các ca sĩ khác)",
+    ),
+    ("🎤 SINGING", "🎤 ĐANG HÁT"),
+    ("Winning Live Concert", "Buổi diễn Winning Live"),
+    ("🔇 Oke", "🔇 Nhạc nền"),
+    ("🔇 Vocals", "🔇 Giọng hát"),
+    ("Auto Part", "Phân đoạn tự động"),
+    ("Force Main", "Buộc hát chính"),
+    ("Force Extra", "Buộc hát phụ"),
+    ("Merge Vocals", "Hòa giọng"),
+    ("Muted", "Đã tắt tiếng"),
+    ("SOLO", "SOLO"),
+    ("Performer volume: {}%", "Âm lượng ca sĩ: {}%"),
+    ("Vocal volume: {}%", "Âm lượng vocal: {}%"),
+    ("Master volume: {}%", "Âm lượng tổng: {}%"),
+    ("⏳ Loading 3D ({})...", "⏳ Đang tải 3D ({})..."),
+    ("Free Cam", "Camera Tự do"),
+    ("Stage Cam", "Camera Sân khấu"),
+    ("Auto Cam", "Camera Tự động"),
+    ("FOV Cam", "Camera FOV"),
+    ("Livestream Cam", "Camera Livestream"),
+    ("Show 3D Concert Stage", "Hiển thị Sân khấu 3D"),
+    (
+        "Render the 3D concert platform, runway, and stadium video backdrop.",
+        "Dựng sàn sân khấu 3D, đường băng biểu diễn và màn hình lớn khán đài.",
+    ),
+    (
+        "Concert Visual Effects & Cyalume",
+        "Hiệu ứng sân khấu & Biển Penlight",
+    ),
+    (
+        "Render audience penlight (cyalume) sea and volumetric spotlight beams. Disable on low-end GPUs for higher frame rates.",
+        "Dựng biển gậy phát sáng (cyalume) của khán giả và chùm đèn spotlight. Tắt trên GPU yếu để tăng khung hình.",
+    ),
+    ("Default Camera Mode", "Chế độ Camera mặc định"),
+    (
+        "Default camera behavior in the 3D concert stage viewport.",
+        "Hành vi camera mặc định khi xem sân khấu concert 3D.",
+    ),
+    ("🏟 Stage", "🏟 Sân khấu"),
+    (
+        "Toggle 3D stage platform and video backdrop",
+        "Bật/tắt sàn sân khấu 3D và màn hình video lớn",
+    ),
+    ("✨ FX", "✨ Hiệu ứng"),
+    (
+        "Toggle audience penlights and lighting effects",
+        "Bật/tắt biển penlight khán giả và hiệu ứng ánh sáng",
+    ),
+    // Winning Live Viewer (Phase 9 — Screenshot capture, performance tuning & cache management)
+    ("📸 Screenshot", "📸 Chụp ảnh"),
+    (
+        "Capture high-quality lossless PNG screenshot of the 3D stage",
+        "Chụp ảnh màn hình sân khấu 3D chất lượng cao định dạng PNG",
+    ),
+    ("📂 Folder", "📂 Thư mục"),
+    (
+        "Open screenshots folder in Windows Explorer",
+        "Mở thư mục ảnh chụp trong Windows Explorer",
+    ),
+    ("📂 Screenshots", "📂 Ảnh chụp"),
+    ("Target Frame Rate", "Tốc độ khung hình mục tiêu"),
+    (
+        "Frame rate cap for the 3D concert viewport (lower to reduce GPU power and heat on laptops).",
+        "Giới hạn tốc độ khung hình cho khung nhìn 3D (giảm để tiết kiệm pin và giảm nhiệt GPU trên laptop).",
+    ),
+    ("Live Screenshot Directory", "Thư mục lưu ảnh chụp Live"),
+    (
+        "Folder where 3D live stage screenshots are saved as lossless PNG images.",
+        "Thư mục lưu các bức ảnh chụp màn hình sân khấu 3D dưới dạng tệp ảnh PNG.",
+    ),
+    (
+        "Reset screenshot directory to default (exports/screenshots)",
+        "Đặt lại thư mục lưu ảnh về mặc định (exports/screenshots)",
+    ),
+    (
+        "Open screenshot directory in Windows Explorer",
+        "Mở thư mục ảnh chụp trong Windows Explorer",
+    ),
+    ("Live Cache Management", "Quản lý bộ nhớ đệm Live"),
+    (
+        "Manage local 3D character models and live dance motion cache on disk (%APPDATA%\\UmaYu\\cache).",
+        "Quản lý bộ nhớ đệm mô hình 3D và vũ đạo live trên ổ đĩa (%APPDATA%\\UmaYu\\cache).",
+    ),
+    (
+        "Disk footprint: {} ({} files)",
+        "Dung lượng chiếm dụng: {} ({} tệp)",
+    ),
+    ("🗑 Clear Live Cache", "🗑 Xóa bộ nhớ đệm Live"),
+    (
+        "Delete cached 3D character models and live dance motion clips to reclaim disk space",
+        "Xóa bộ nhớ đệm mô hình nhân vật 3D và các đoạn vũ đạo để giải phóng dung lượng ổ đĩa",
+    ),
+    (
+        "Cleared {} ({} files) of live cache",
+        "Đã dọn dẹp {} ({} tệp) bộ nhớ đệm Live",
+    ),
+    ("⚠️ Low FPS ({:.0})", "⚠️ FPS thấp ({:.0})"),
+    ("Dismiss performance hint", "Bỏ qua gợi ý hiệu năng"),
+    // Live tab: Unity Live bridge.
+    ("🟢 Unity Live connected", "🟢 Đã kết nối Unity Live"),
+    ("Unity Live window closed.", "Cửa sổ Unity Live đã đóng."),
+    (
+        "🔴 Unity Live connection lost: {}",
+        "🔴 Mất kết nối Unity Live: {}",
+    ),
+    (
+        "🔴 Unity Live didn't respond: {}",
+        "🔴 Unity Live không phản hồi: {}",
+    ),
+    ("Unity Live error {0}: {1}", "Lỗi Unity Live {0}: {1}"),
+    ("🎬 Lite 2D", "🎬 Lite 2D"),
+    ("▶ 3D Live", "▶ 3D Live"),
+    (
+        "Built-in 2D formation diagram and 3D viewport, with audio played by UmaYu",
+        "Sơ đồ đội hình 2D và khung nhìn 3D tích hợp, âm thanh do UmaYu phát",
+    ),
+    (
+        "Open the concert in the external UmaYuLive (Unity) window — it renders the stage and plays the song there",
+        "Mở buổi diễn trong cửa sổ UmaYuLive (Unity) riêng — cửa sổ đó dựng sân khấu và phát bài hát",
+    ),
+    ("⚪ Not running", "⚪ Chưa chạy"),
+    (
+        "Press ▶ 3D Live to launch the Unity window",
+        "Nhấn ▶ 3D Live để khởi động cửa sổ Unity",
+    ),
+    ("⏳ Starting Unity…", "⏳ Đang khởi động Unity…"),
+    (
+        "The Unity window is booting; this can take up to a minute",
+        "Cửa sổ Unity đang khởi động, có thể mất tới một phút",
+    ),
+    ("🟢 Connected", "🟢 Đã kết nối"),
+    (
+        "Live #{} · {}s · {} members",
+        "Live #{} · {}giây · {} thành viên",
+    ),
+    (
+        "The Unity window is connected",
+        "Cửa sổ Unity đã được kết nối",
+    ),
+    ("Close the Unity window", "Đóng cửa sổ Unity"),
+    ("↻ Apply", "↻ Áp dụng"),
+    (
+        "Send the selected song and stage lineup to the Unity window (rebuilds the stage there)",
+        "Gửi bài hát và đội hình hiện tại sang cửa sổ Unity (dựng lại sân khấu ở đó)",
+    ),
+    ("🔴 Disconnected", "🔴 Mất kết nối"),
+    ("🔁 Retry", "🔁 Thử lại"),
+    ("Start the Unity window again", "Khởi động lại cửa sổ Unity"),
+    (
+        "Unity Live executable is not configured. Set the path to UmaYuLive.exe in Settings → Game audio.",
+        "Chưa cấu hình tệp thực thi Unity Live. Đặt đường dẫn UmaYuLive.exe trong Cài đặt → Âm thanh game.",
+    ),
+    (
+        "Couldn't launch Unity Live: {}",
+        "Không thể khởi động Unity Live: {}",
+    ),
+    (
+        "The transport controls here play the song in the UmaYuLive window",
+        "Cụm điều khiển tại đây phát bài hát trong cửa sổ UmaYuLive",
+    ),
+    (
+        "The Unity window is still preparing the stage…",
+        "Cửa sổ Unity vẫn đang dựng sân khấu…",
+    ),
+    (
+        "The Unity Live window is not connected",
+        "Cửa sổ Unity Live chưa được kết nối",
+    ),
+    // Live tab: Unity Live camera mode picker.
+    ("🖱 Free", "🖱 Tự do"),
+    ("🏟 Stage", "🏟 Sân khấu"),
+    ("🎥 Auto", "🎥 Tự động"),
+    ("🤳 Face Cam", "🤳 Cận mặt"),
+    ("👁 FOV", "👁 FOV"),
+    ("🎤 Livestream", "🎤 Livestream"),
+    (
+        "Free camera: drag inside the Unity window to orbit the stage, mouse wheel to zoom",
+        "Camera tự do: kéo chuột trong cửa sổ Unity để xoay quanh sân khấu, lăn chuột để zoom",
+    ),
+    (
+        "Free fly camera: WASD to move, mouse drag/Tab to look, Q/E for up/down, Shift for fast",
+        "Camera bay tự do: WASD di chuyển, kéo chuột/Tab đổi hướng nhìn, Q/E lên/xuống, Shift tăng tốc",
+    ),
+    (
+        "WASD: Move | Mouse: Look | Q/E: Up/Down | Shift: Fast",
+        "WASD: Di chuyển | Chuột: Hướng nhìn | Q/E: Lên/Xuống | Shift: Tăng tốc",
+    ),
+    (
+        "Fixed wide shot of the whole stage",
+        "Góc máy cố định toàn cảnh sân khấu",
+    ),
+    (
+        "The song's own camera timeline (close-ups, wide shots)",
+        "Timeline camera của chính bài hát (cận cảnh, toàn cảnh)",
+    ),
+    (
+        "Close-up camera facing the center umamusume",
+        "Camera cận cảnh nhìn vào gương mặt nhân vật chính",
+    ),
+    (
+        "First-person view from the center umamusume",
+        "Góc nhìn thứ nhất từ mắt nhân vật chính nhìn ra sân khấu",
+    ),
+    (
+        "Handheld livestream style camera moving around the stage",
+        "Góc quay kiểu livestream cầm tay chuyển động quanh sân khấu",
+    ),
+    // Live tab: Unity Live facial-expression toggle.
+    ("😊 Facial expressions", "😊 Biểu cảm"),
+    (
+        "Toggle facial animation and lipsync in the Unity window (off = neutral faces)",
+        "Bật/tắt biểu cảm khuôn mặt và khẩu hình hát trong cửa sổ Unity (tắt = mặt trung tính)",
+    ),
+    // Live tab: Unity Live stage-FX toggles.
+    ("🔦 Cyalume", "🔦 Cyalume"),
+    (
+        "Audience penlight wall changing colors with the song (off = penlights go dark)",
+        "Biển penlight khán giả đổi màu theo bài hát (tắt = penlight tắt tối)",
+    ),
+    ("📺 Monitors", "📺 Màn hình"),
+    (
+        "Stage LED monitor screens following the song's monitor timeline (off = screens go still)",
+        "Màn hình LED sân khấu phát timeline monitor của bài (tắt = màn hình đứng im)",
+    ),
+    ("⚡ Lasers", "⚡ Laser"),
+    (
+        "Stage laser show following the song's timeline (off = lasers go dark)",
+        "Show laser sân khấu theo timeline bài hát (tắt = laser tắt)",
+    ),
+    ("💡 Stage lights", "💡 Đèn sân khấu"),
+    (
+        "Stage wash/blink spotlights following the song's timeline (off = plain stage lighting)",
+        "Đèn wash/blink sân khấu theo timeline bài hát (tắt = sân khấu mất hiệu ứng đèn)",
+    ),
+    // Live tab: Unity Live screenshot controls.
+    (
+        "Capture high-quality lossless PNG screenshot from the Unity window",
+        "Chụp ảnh màn hình PNG không nén chất lượng cao từ cửa sổ Unity",
+    ),
+    (
+        "Screenshot resolution scale factor: {}x",
+        "Hệ số phóng độ phân giải ảnh chụp: {}x",
+    ),
+    // Settings: Unity Live window.
+    ("Unity Live window", "Cửa sổ Unity Live"),
+    ("Unity Live executable", "Tệp thực thi Unity Live"),
+    (
+        "Path to the UmaYuLive.exe Unity build that renders Winning Live in an external window.",
+        "Đường dẫn đến bản build UmaYuLive.exe dựng Winning Live trong một cửa sổ riêng.",
+    ),
+    (
+        "e.g. C:\\...\\UmaYuLiveBuild\\UmaYuLive.exe",
+        "vd. C:\\...\\UmaYuLiveBuild\\UmaYuLive.exe",
+    ),
+    (
+        "Select the UmaYuLive executable",
+        "Chọn tệp thực thi UmaYuLive",
+    ),
+    ("Unity Live port", "Cổng Unity Live"),
+    (
+        "Loopback TCP port UmaYu and the Unity window use to talk to each other.",
+        "Cổng TCP loopback mà UmaYu và cửa sổ Unity dùng để liên lạc với nhau.",
+    ),
+    (
+        "Spawn the Unity window when starting Unity Live; when off, UmaYu only attaches to an already running window.",
+        "Tự mở cửa sổ Unity khi bật Unity Live; khi tắt, UmaYu chỉ kết nối vào cửa sổ đang chạy sẵn.",
+    ),
+    ("Test connection", "Kiểm tra kết nối"),
+    (
+        "Try connecting to a running UmaYuLive window on the configured port.",
+        "Thử kết nối tới cửa sổ UmaYuLive đang chạy trên cổng đã cấu hình.",
+    ),
+    ("⚠ Not configured", "⚠ Chưa cấu hình"),
+    ("⚠ File not found", "⚠ Không tìm thấy tệp"),
+    ("✓ Found", "✓ Tìm thấy"),
+    ("✓ Connected to Unity Live", "✓ Đã kết nối với Unity Live"),
+    (
+        "A live Unity session already owns the connection.",
+        "Một phiên Unity Live đang giữ kết nối này.",
+    ),
+    ("🔎 Testing…", "🔎 Đang kiểm tra…"),
+    (
+        "Unity Live responded on port {}: {}",
+        "Unity Live đã phản hồi trên cổng {}: {}",
+    ),
+    (
+        "No Unity Live on port {}: {}",
+        "Không có Unity Live trên cổng {}: {}",
+    ),
+    ("🔌 Test connection", "🔌 Kiểm tra kết nối"),
+    (
+        "Start the Unity window first, then test the IPC connection",
+        "Khởi động cửa sổ Unity trước, rồi kiểm tra kết nối IPC",
+    ),
+    ("Window mode", "Chế độ cửa sổ"),
+    (
+        "Window display mode for the external UmaYuLive 3D window.",
+        "Chế độ hiển thị cửa sổ cho cửa sổ 3D UmaYuLive.",
+    ),
+    ("🗔 Windowed", "🗔 Cửa sổ"),
+    ("⬜ Borderless", "⬜ Cửa sổ không viền"),
+    ("⛶ Fullscreen", "⛶ Toàn màn hình"),
+    (
+        "Standard window with title bar and borders",
+        "Cửa sổ chuẩn có thanh tiêu đề và viền",
+    ),
+    (
+        "Borderless window covering the full screen",
+        "Cửa sổ không viền tràn màn hình",
+    ),
+    ("Exclusive full-screen display", "Toàn màn hình độc quyền"),
+    // Live tab: Phase 10 Unity Live UX & error handling.
+    (
+        "Stop waiting and cancel Unity startup",
+        "Dừng chờ và hủy khởi động Unity",
+    ),
+    (
+        "Switch back to the built-in 2D/3D renderer",
+        "Quay lại trình hiển thị 2D/3D tích hợp",
+    ),
+    ("▶ Launch", "▶ Khởi động"),
+    (
+        "Launch the Unity Live window now",
+        "Khởi động cửa sổ Unity Live ngay",
+    ),
+    ("⚠️ Not configured", "⚠️ Chưa cấu hình"),
+    (
+        "Unity Live executable is not configured or not found on disk",
+        "Tệp thực thi Unity Live chưa được cấu hình hoặc không tìm thấy trên đĩa",
+    ),
+    ("Unity Live is not configured", "Chưa cấu hình Unity Live"),
+    (
+        "To watch concerts in 3D with authentic stage lighting, dynamic camera timeline, and facial animations, set the path to UmaYuLive.exe (built from the Unity project).",
+        "Để xem buổi diễn 3D với ánh sáng sân khấu, góc quay camera và biểu cảm khuôn mặt chân thực, hãy đặt đường dẫn tới UmaYuLive.exe (bản build từ dự án Unity).",
+    ),
+    ("📁 Select UmaYuLive.exe…", "📁 Chọn UmaYuLive.exe…"),
+    ("⚙ Open Settings", "⚙ Mở Cài đặt"),
+    ("🎬 Switch to Lite 2D mode", "🎬 Chuyển sang chế độ Lite 2D"),
+    ("🎬 Switch to Lite 2D", "🎬 Chuyển sang Lite 2D"),
+    (
+        "Unity Live window disconnected",
+        "Cửa sổ Unity Live đã ngắt kết nối",
+    ),
+    ("Reason: {}", "Lý do: {}"),
+    (
+        "Unity Live disconnected: {}",
+        "Unity Live đã ngắt kết nối: {}",
+    ),
+    ("🔁 Reconnect / Restart", "🔁 Kết nối lại / Khởi động lại"),
+    ("⚙ Check Settings", "⚙ Kiểm tra Cài đặt"),
+    // Live tab: asset preflight card (Phase A4).
+    ("📦 ASSETS", "📦 TÀI NGUYÊN"),
+    ("All {} available", "Đủ {} tài nguyên"),
+    ("{} missing", "Thiếu {}"),
+    ("{}/{} resolved", "{}/{} khả dụng"),
+    (
+        "{} asset(s) referenced by this song are unavailable:",
+        "{} tài nguyên bài hát tham chiếu không khả dụng:",
+    ),
+    ("{} (required by {})", "{} (cần cho {})"),
+    ("{} — {}", "{} — {}"),
+    (
+        "not found in game asset catalog",
+        "không có trong danh mục tài nguyên game",
+    ),
+    ("bundle not downloaded", "bundle chưa được tải"),
+    (
+        "bundle file missing on disk",
+        "tệp bundle không có trên đĩa",
+    ),
+    ("required dependency missing", "thiếu tài nguyên phụ thuộc"),
+    (
+        "⚠️ {} asset(s) missing for song #{}",
+        "⚠️ Thiếu {} tài nguyên cho bài hát #{}",
+    ),
+    // Live tab: livesettings hardening + manifest cross-check (Phase A5).
+    (
+        "⚠️ {} live settings warning(s) — see log for details",
+        "⚠️ {} cảnh báo dữ liệu Live — xem log để biết chi tiết",
+    ),
+    (
+        "⚠️ Live data mismatch for song #{} ({} issue(s))",
+        "⚠️ Dữ liệu Live không khớp cho bài #{} ({} vấn đề)",
+    ),
+    (
+        "Starting Unity Live window…",
+        "Đang khởi động cửa sổ Unity Live…",
+    ),
+    (
+        "The Unity process is booting and initializing the game database. On first run, this can take up to a minute.",
+        "Tiến trình Unity đang khởi động và nạp cơ sở dữ liệu game. Trong lần chạy đầu tiên, quá trình này có thể mất tới một phút.",
+    ),
+    ("Unity Live 3D", "Unity Live 3D"),
+    (
+        "High-fidelity 3D concert playback via an external Unity window (fork of UmaViewer). Includes official dance motions, dynamic camera timelines, facial expressions, and stage lighting effects. Configure in Settings → Game audio.",
+        "Phát buổi diễn 3D chất lượng cao qua cửa sổ Unity riêng (fork từ UmaViewer). Bao gồm vũ đạo chính thức, timeline góc quay camera, biểu cảm khuôn mặt và hiệu ứng ánh sáng sân khấu. Cấu hình trong Cài đặt → Âm thanh game.",
+    ),
+    ("Unity Live", "Unity Live"),
+    (
+        "External 3D concert renderer for Winning Live performances, featuring full dance choreography, camera timeline, lipsync, and stage effects.",
+        "Trình dựng sân khấu 3D bên ngoài cho Winning Live, bao gồm đầy đủ vũ đạo, timeline camera, khẩu hình lipsync và hiệu ứng sân khấu.",
+    ),
+    (
+        "Build the Unity project (fork of UmaViewer) into UmaYuLive.exe and select it here.",
+        "Build dự án Unity (bản fork của UmaViewer) thành UmaYuLive.exe và chọn tệp tại đây.",
+    ),
+    // System tray (Plan1 Phase 1): tray menu, settings and the hide-to-tray toast.
+    ("Show window", "Hiện cửa sổ"),
+    ("Hide window", "Ẩn cửa sổ"),
+    ("Next track", "Bài kế tiếp"),
+    ("Quit", "Thoát"),
+    ("System tray", "Khay hệ thống"),
+    (
+        "Show the UmaYu icon in the system tray",
+        "Hiện biểu tượng UmaYu trong khay hệ thống",
+    ),
+    (
+        "Show the UmaYu icon in the system tray: quick playback controls, and music keeps playing when the window is hidden.",
+        "Hiện biểu tượng UmaYu trong khay hệ thống: điều khiển phát nhạc nhanh và nhạc vẫn phát khi cửa sổ bị ẩn.",
+    ),
+    (
+        "Close window → minimize to tray",
+        "Đóng cửa sổ → thu nhỏ về khay",
+    ),
+    (
+        "Closing the window hides the app to the tray and keeps music playing; quit from the tray menu.",
+        "Đóng cửa sổ sẽ ẩn app xuống khay hệ thống, nhạc vẫn phát; thoát hẳn qua menu khay.",
+    ),
+    (
+        "UmaYu still runs in the system tray; use its icon to bring the window back or to quit.",
+        "UmaYu vẫn đang chạy trong khay hệ thống; dùng biểu tượng trên khay để mở lại cửa sổ hoặc thoát.",
+    ),
+    // Windows startup (Plan1 Phase 4): the Appearance toggle, its status lines, and the
+    // cross-link from the daily notification block.
+    ("System tray & Startup", "Khay hệ thống & khởi động cùng Windows"),
+    ("Windows startup", "Khởi động cùng Windows"),
+    (
+        "Open UmaYu hidden in the system tray when you sign in to Windows: the schedule keeps refreshing and the daily notification arrives without a window opening.",
+        "Mở UmaYu ẩn trong khay hệ thống khi bạn đăng nhập Windows: lịch vẫn được làm mới và thông báo hằng ngày vẫn tới mà không mở cửa sổ.",
+    ),
+    (
+        "Run in background when Windows starts",
+        "Chạy nền khi Windows khởi động",
+    ),
+    (
+        "Registers a per-user Windows startup entry (no administrator rights) that opens UmaYu in the tray at sign-in.",
+        "Đăng ký một mục khởi động riêng cho user (không cần quyền administrator) để mở UmaYu trong khay khi đăng nhập.",
+    ),
+    (
+        "UmaYu will open in the system tray when Windows starts.",
+        "UmaYu sẽ mở trong khay hệ thống khi Windows khởi động.",
+    ),
+    (
+        "UmaYu will no longer open when Windows starts.",
+        "UmaYu sẽ không tự mở khi Windows khởi động nữa.",
+    ),
+    (
+        "Couldn't update the Windows startup entry: {}",
+        "Không cập nhật được mục khởi động của Windows: {}",
+    ),
+    ("Registered command: {}", "Lệnh đã đăng ký: {}"),
+    (
+        "No startup entry registered.",
+        "Chưa có mục khởi động nào.",
+    ),
+    (
+        "Disabled in Windows Startup Apps",
+        "Đã bị tắt trong Windows Startup Apps",
+    ),
+    (
+        "Windows is holding this entry off: turn UmaYu on in Settings → Apps → Startup, or switch it off and on here.",
+        "Windows đang tắt mục này: bật UmaYu trong Settings → Apps → Startup, hoặc tắt rồi bật lại tại đây.",
+    ),
+    (
+        "The tray icon stays visible, so UmaYu can be opened or quit while it runs without a window.",
+        "Biểu tượng khay vẫn hiện để có thể mở hoặc thoát UmaYu khi nó chạy mà không có cửa sổ.",
+    ),
+    (
+        "It is posted while UmaYu runs; Windows startup keeps that true after a restart.",
+        "Thông báo chỉ được gửi khi UmaYu đang chạy; bật khởi động cùng Windows để nó vẫn tới sau khi khởi động lại máy.",
+    ),
+    ("Startup settings", "Cài đặt khởi động"),
+    // Single-instance guard (Plan1 Phase 2): the second copy's message box and the toast of
+    // the running copy whose window was brought back.
+    (
+        "UmaYu is already running — its window has been brought to the front.",
+        "UmaYu đã đang chạy — cửa sổ của bản đang chạy đã được đưa lên trước.",
+    ),
+    (
+        "UmaYu is already running (possibly hidden in the system tray).",
+        "UmaYu đã đang chạy (có thể đang ẩn trong khay hệ thống).",
+    ),
+    (
+        "UmaYu was already running — this window was brought back to the front.",
+        "UmaYu đã đang chạy — cửa sổ này đã được đưa trở lại phía trước.",
+    ),
+    // Live tab: Winning Live song preview & inspector (Plan1 Phase 4).
+    ("Preview (20s)", "Nghe thử (20s)"),
+    ("▶ Preview (20s)", "▶ Nghe thử (20s)"),
+    ("🎧 Previewing (20s)", "🎧 Đang nghe thử (20s)"),
+    ("Previewing (20s)", "Đang nghe thử (20s)"),
+    ("⏹ Stop Preview", "⏹ Dừng nghe thử"),
+    ("▶ Play Full", "▶ Phát toàn bộ"),
+    ("🎶 Playing Full Track", "🎶 Đang phát toàn bộ bài hát"),
+    (
+        "Instrumental track (oke) is missing. Download in-game data to preview this concert.",
+        "Thiếu bản nhạc nền (oke). Hãy tải dữ liệu trong game để nghe thử buổi diễn này.",
+    ),
+    (
+        "Select a concert track to inspect details and preview audio",
+        "Chọn một bài hát concert để xem chi tiết và nghe thử",
+    ),
+    ("🎭 Open Studio", "🎭 Mở Studio"),
+    (
+        "{}/{} vocal tracks available",
+        "{}/{} track giọng hát khả dụng",
+    ),
+    (
+        "✓ Instrumental (oke) ready",
+        "✓ Bản nhạc nền (oke) đã sẵn sàng",
+    ),
+    ("Default Outfit:", "Trang phục mặc định:"),
+    ("Vocals:", "Giọng hát:"),
+    ("Instrumental:", "Nhạc nền:"),
+    // Live tab: Costume hover popup & inspector (Plan1 Phase 5).
+    ("Selected Outfit Preview", "Xem trước trang phục đang chọn"),
+    ("Costume Preview", "Xem trước trang phục"),
+    ("Loading costume preview...", "Đang tải ảnh trang phục..."),
+    ("No preview image available", "Không có ảnh xem trước"),
+    ("★ Song Default", "★ Mặc định bài hát"),
+    ("Signature", "Riêng nhân vật"),
+    ("Common", "Dùng chung"),
+    ("✅ 3D Model: Ready", "✅ Mô hình 3D: Sẵn sàng"),
+    (
+        "⏳ 3D Model: Missing (fallback)",
+        "⏳ Mô hình 3D: Chưa tải (Fallback)",
+    ),
+    (
+        "⏳ 3D Model: Checking...",
+        "⏳ Mô hình 3D: Đang kiểm tra...",
+    ),
+    (
+        "Selected Performer & Outfit Details",
+        "Chi tiết nhân vật & trang phục đang chọn",
+    ),
+    (
+        "Hover costume to view full preview",
+        "Rê chuột vào trang phục để xem ảnh lớn",
+    ),
+    ("Hairstyle / Head Pair:", "Kiểu tóc / Đầu ghép nối:"),
+    ("Sync with outfit", "Đồng bộ theo trang phục"),
+    // Live tab: background-preload banners & 3D Live toolbar (Plan1 Phase 2).
+    (
+        "⏳ Preloading 3D Live data & models in background… The UmaYu Live window will open automatically when ready",
+        "⏳ Đang nạp dữ liệu & model 3D Live ngầm... Cửa sổ UmaYu Live sẽ tự mở khi sẵn sàng",
+    ),
+    ("Preparing 3D Live stage…", "Chuẩn bị sân khấu Live 3D..."),
+    // Live tab: silent auto-reconnect status after a transient socket failure while loading.
+    (
+        "🔄 Reconnecting to UmaYuLive…",
+        "🔄 Đang kết nối lại UmaYuLive…",
+    ),
+    (
+        "The socket dropped while the stage was loading; UmaYu is re-attaching to the running window without reloading the song",
+        "Kết nối bị ngắt trong lúc sân khấu đang tải; UmaYu đang tự kết nối lại vào cửa sổ đang chạy mà không nạp lại bài hát",
+    ),
+    (
+        "The Unity window is still loading the stage; UmaYu is re-attaching automatically and keeps your controls ready",
+        "Cửa sổ Unity vẫn đang tải sân khấu; UmaYu tự động kết nối lại và giữ nguyên bộ điều khiển của bạn",
+    ),
+    (
+        "Open the floating 3D Live control pop-up window",
+        "Mở cửa sổ pop-up điều khiển độc lập nổi trên màn hình",
+    ),
+    ("⏹ Cancel", "⏹ Hủy"),
+    ("🎤 Lyrics", "🎤 Lời hát"),
+    ("🎤 Lyrics 3D", "🎤 Lời hát 3D"),
+    (
+        "Toggle 3D karaoke subtitle lyrics display on stage",
+        "Bật / tắt phụ đề lời bài hát 3D trên sân khấu",
+    ),
+    ("FOV Dist", "Khoảng cách FOV"),
+    ("FOV Dist:", "Khoảng cách FOV:"),
+    (
+        "Adjust FOV camera distance from face (0.25m – 2.00m)",
+        "Chỉnh khoảng cách camera FOV từ mặt (0.25m – 2.00m)",
+    ),
+    ("Face Dist", "Khoảng cách cận mặt"),
+    ("Face Dist:", "Khoảng cách cận mặt:"),
+    (
+        "Adjust Face Cam distance from face (0.25m – 2.00m)",
+        "Chỉnh khoảng cách camera cận mặt (0.25m – 2.00m)",
+    ),
+    ("Limit rendering to 30 FPS", "Giới hạn 30 FPS"),
+    ("Limit rendering to 60 FPS", "Mượt mà 60 FPS"),
+    ("Limit rendering to 120 FPS", "Siêu mượt 120 FPS"),
+    // Live 3D control pop-up window (Plan1 Phase 2).
+    ("⏹ Close Live", "⏹ Đóng Live"),
+    (
+        "Stop the live session (the window X button also ends it)",
+        "Dừng phiên live (nút X cửa sổ cũng kết thúc phiên)",
+    ),
+    ("↻ Lineup", "↻ Đội hình"),
+    (
+        "Re-sync the lineup and outfits to the 3D stage",
+        "Đồng bộ lại đội hình và trang phục sang sân khấu 3D",
+    ),
+    ("📌 Pin", "📌 Ghim"),
+    ("📌 Float", "📌 Nổi"),
+    (
+        "Keep the control window always on top of the screen",
+        "Ghim cửa sổ điều khiển luôn nổi trên cùng màn hình",
+    ),
+    // Live 3D integrated dock: the pin latch keeps the dock revealed.
+    ("📌 Auto", "📌 Tự ẩn"),
+    (
+        "Keep the dock on screen while you adjust colors and lyrics",
+        "Ghim dock luôn hiển thị khi bạn chỉnh màu và lời hát",
+    ),
+    (
+        "Let the dock auto-hide when the cursor leaves",
+        "Cho dock tự ẩn khi rời chuột",
+    ),
+    (
+        "Back to the start of the performance (0:00)",
+        "Về đầu bài diễn (0:00)",
+    ),
+    ("Step back 1 second", "Tua lùi 1 giây"),
+    ("Step forward 1 second", "Tua tới 1 giây"),
+    ("🎥 CAMERA VIEWS", "🎥 GÓC QUAY CAMERA"),
+    (
+        "Director's automatic camera cuts",
+        "Góc máy đạo diễn tự động",
+    ),
+    ("Free mouse orbit camera", "Chuột xoay tự do"),
+    (
+        "✨ STAGE EFFECTS & FACIAL EXPRESSIONS",
+        "✨ HIỆU ỨNG SÂN KHẤU & BIỂU CẢM",
+    ),
+    (
+        "Toggle facial animation and lipsync",
+        "Bật / tắt cử động mặt và hát nhép",
+    ),
+    ("Frame rate:", "Tốc độ khung hình:"),
+    (
+        "Audience penlight wall changing colors with the song",
+        "Khán đài đổi màu theo nhịp",
+    ),
+    ("Stage LED monitor screens", "Màn hình LED sân khấu"),
+    ("Stage laser show", "Đèn laser hiệu ứng"),
+    ("Main stage spotlight rig", "Dàn đèn spotlight chính"),
+    (
+        "Capture a high-quality PNG screenshot of the 3D stage",
+        "Chụp ảnh màn hình sân khấu 3D độ nét cao (PNG)",
+    ),
+    ("Supersampling scale {}x", "Độ phân giải siêu mẫu {0}x"),
+    ("🎨 COLOR FILTERS", "🎨 BỘ LỌC MÀU"),
+    ("🎨 Color Filter", "🎨 Bộ lọc màu"),
+    ("Default", "Mặc định"),
+    ("Warm", "Ấm áp"),
+    ("Cool", "Lạnh"),
+    ("Vivid", "Rực rỡ"),
+    ("Pastel", "Dịu nhẹ"),
+    ("B&W", "Đen trắng"),
+    ("Sepia", "Hoài cổ"),
+    ("Default color filter", "Bộ lọc màu mặc định"),
+    ("Warm color filter", "Bộ lọc màu ấm áp"),
+    ("Cool color filter", "Bộ lọc màu lạnh"),
+    ("Vivid color filter", "Bộ lọc màu rực rỡ"),
+    ("Pastel color filter", "Bộ lọc màu pastel dịu nhẹ"),
+    ("Black and white color filter", "Bộ lọc màu đen trắng"),
+    ("Sepia vintage color filter", "Bộ lọc màu hoài cổ sepia"),
+    ("Cinematic color filter", "Bộ lọc màu điện ảnh"),
+    ("Cinematic", "Điện ảnh"),
+    ("Default natural colors", "Màu sắc tự nhiên mặc định"),
+    ("Warm and sunny tone", "Tông màu ấm áp, tươi tắn"),
+    (
+        "Cool and cinematic blue tone",
+        "Tông màu lạnh, phong cách điện ảnh",
+    ),
+    (
+        "Vibrant and punchy contrast",
+        "Màu sắc rực rỡ, tương phản sống động",
+    ),
+    ("Soft and dreamy pastel tone", "Tông màu dịu nhẹ, mộng mơ"),
+    ("Classic monochrome black and white", "Đen trắng cổ điển"),
+    (
+        "Nostalgic vintage sepia tone",
+        "Tông màu hoài cổ nhuốm thời gian",
+    ),
+    (
+        "Teal & orange cinematic tone with subtle vignette",
+        "Tông màu điện ảnh teal & orange với viền tối nhẹ",
+    ),
+    // Live 3D brightness slider (Plan1 Phase 2).
+    ("🎨 COLOR & BRIGHTNESS", "🎨 MÀU & ĐỘ SÁNG"),
+    ("🔆 Brightness", "🔆 Độ sáng"),
+    (
+        "Live 3D brightness offset in EV, layered on top of the color filter (-1.0 EV – +1.0 EV)",
+        "Độ sáng Live 3D theo EV, cộng chồng lên bộ lọc màu (-1.0 EV – +1.0 EV)",
+    ),
+    ("Reset brightness to 0 EV", "Đặt lại độ sáng về 0 EV"),
+    // Live 3D color adjustments (Plan1 Phase 3).
+    ("🌈 Saturation", "🌈 Độ bão hòa"),
+    (
+        "Color saturation offset (-100 – +100)",
+        "Độ bão hòa màu sắc toàn cảnh (-100 – +100)",
+    ),
+    ("Reset saturation to 0", "Đặt lại độ bão hòa về 0"),
+    ("✨ Glow (Bloom)", "✨ Lóe sáng (Bloom)"),
+    (
+        "Overall glow/bloom intensity multiplier (0% – 200%)",
+        "Hệ số cường độ lóe sáng chung (0% – 200%)",
+    ),
+    ("Reset glow to 100%", "Đặt lại lóe sáng về 100%"),
+    ("🎨 Color depth", "🎨 Độ đậm nhạt"),
+    (
+        "Scene color depth and contrast offset (-100 – +100)",
+        "Độ tương phản và đậm nhạt màu sắc (-100 – +100)",
+    ),
+    ("Reset color depth to 0", "Đặt lại độ đậm nhạt về 0"),
+    // Live 3D anti-aliasing, lighting and the five-cell dock grid (Plan1 v11 Phase 3).
+    ("🎥 CAMERA & FX", "🎥 CAMERA & HIỆU ỨNG"),
+    ("🎨 COLOR & TONE", "🎨 MÀU & TÔNG"),
+    ("🛡 ANTI-ALIASING", "🛡 KHỬ RĂNG CƯA"),
+    ("✨ LIGHTING & FX", "✨ ÁNH SÁNG & HIỆU ỨNG"),
+    ("🖥 DISPLAY & CAPTURE", "🖥 HIỂN THỊ & CHỤP ẢNH"),
+    (
+        "✨ REFLECTIONS & LIGHTING (URP)",
+        "✨ PHẢN CHIẾU & ÁNH SÁNG (URP)",
+    ),
+    ("Free", "Tự do"),
+    ("Face", "Cận mặt"),
+    ("FOV", "FOV"),
+    ("Camera:", "Camera:"),
+    ("Window:", "Cửa sổ:"),
+    ("Planar Reflection", "Planar Reflection"),
+    ("SSAO / Contact", "SSAO / Tiếp xúc"),
+    (
+        "Hardware multisampling: the sharpest, most expensive anti-aliasing",
+        "Khử răng cưa bằng phần cứng: sắc nét nhất nhưng tốn tài nguyên nhất",
+    ),
+    (
+        "Morphological anti-aliasing: smooths thin anime outlines and hair edges (0% – 100%)",
+        "Khử răng cưa hình thái: làm mượt viền mảnh và tóc kiểu anime (0% – 100%)",
+    ),
+    (
+        "Fast subpixel anti-aliasing: removes the residual shimmer left by MSAA (0% – 100%)",
+        "Khử răng cưa nhanh theo điểm ảnh phụ: xoá nhấp nháy còn lại sau MSAA (0% – 100%)",
+    ),
+    (
+        "Mirrors characters and stage lights onto the stage floor (0% – 100%)",
+        "Phản chiếu nhân vật và đèn sân khấu xuống sàn diễn (0% – 100%)",
+    ),
+    (
+        "Screen-space indirect light bounced from stage lights and LED screens (0% – 100%)",
+        "Ánh sáng gián tiếp trong không gian màn hình, hắt từ đèn sân khấu và màn LED (0% – 100%)",
+    ),
+    (
+        "Ambient occlusion and short-range contact shadows (0% – 100%)",
+        "Bóng tối góc cạnh và bóng tiếp xúc tầm ngắn (0% – 100%)",
+    ),
+    (
+        "Reset to the calibrated default strength",
+        "Đặt lại về cường độ mặc định",
+    ),
+    (
+        "SMAA and FXAA stack with MSAA and stay OFF by default, so the JP rendering is unchanged until you switch them on.",
+        "SMAA và FXAA chạy chồng lên MSAA và mặc định TẮT, nên hình ảnh JP giữ nguyên cho tới khi bạn bật chúng.",
+    ),
+    (
+        "All three are OFF by default and only affect the Live 3D camera, never Race 3D or the monitor cameras.",
+        "Cả ba mặc định TẮT và chỉ ảnh hưởng camera Live 3D, không bao giờ tác động Race 3D hay camera màn hình LED.",
+    ),
+    // Live 3D compact toolbar (Plan1 Phase 4).
+    ("UmaYu Live", "UmaYu Live"),
+    ("⏳ Loading…", "⏳ Đang nạp…"),
+    (
+        "Show or hide the Live 3D control window",
+        "Ẩn / hiện cửa sổ điều khiển Live 3D",
+    ),
+    (
+        "Show or hide the Live DevTools window",
+        "Ẩn / hiện cửa sổ Live DevTools",
+    ),
+    // Live DevTools pop-up plug-in (Plan1 Phase 1).
+    ("UmaYu Live DevTools", "UmaYu Live DevTools"),
+    (
+        "Keep the DevTools window always on top of the screen",
+        "Ghim cửa sổ DevTools luôn nổi trên cùng màn hình",
+    ),
+    (
+        "🔧 Developer tools — for research purposes only, use with care",
+        "🔧 Công cụ nhà phát triển — chỉ dùng cho mục đích nghiên cứu, hãy cẩn thận khi dùng",
+    ),
+    ("📦 OBJECTS", "📦 VẬT THỂ"),
+    ("⏱ VISIBILITY", "⏱ HIỂN THỊ"),
+    ("🦴 XRAY & SKELETON", "🦴 XRAY & KHUNG XƯƠNG"),
+    ("👁 Xray", "👁 X-quang"),
+    ("🦴 Skeleton", "🦴 Khung xương"),
+    (
+        "See through characters, props and the stage (tinted by object kind)",
+        "Nhìn xuyên nhân vật, đạo cụ và sân khấu (đổi màu theo loại vật thể)",
+    ),
+    (
+        "Draw the bone frames of characters and boned props over the running live",
+        "Vẽ khung xương của nhân vật và đạo cụ có xương đè lên buổi live đang chạy",
+    ),
+    // Live DevTools Post-Film toggle (Plan1 Phase 2).
+    ("🎞 POST-FILM", "🎞 HẬU KỲ PHIM"),
+    ("🎞 Post-Film Color / Vignette", "🎞 Màu phim / Vignette hậu kỳ"),
+    ("On", "Bật"),
+    (
+        "Toggle the authored post-film colour/vignette overlay (CUTT postFilm*Keys) on the running live",
+        "Bật/tắt lớp phủ màu phim / vignette do dữ liệu CUTT (postFilm*Keys) tác giả, phủ lên buổi live đang chạy",
+    ),
+    (
+        "Disabled by default to prevent random circle artifacts in Live 3D.",
+        "Mặc định tắt để tránh lỗi vòng tròn ngẫu nhiên trong Live 3D.",
+    ),
+    ("Open the Live DevTools popup", "Mở pop-up Live DevTools"),
+    // Live 3D control dock (Plan1 đợt 5, Phase 1).
+    ("Live control dock", "Dock điều khiển Live"),
+    (
+        "Show the Live 3D controls as a dock that slides up from the bottom edge of the Unity window on hover, or as the floating pop-up + toolbar windows like before.",
+        "Hiển thị bộ điều khiển Live 3D dạng dock trượt lên từ đáy cửa sổ Unity khi rê chuột, hoặc dạng cửa sổ pop-up + thanh công cụ trôi nổi như trước.",
+    ),
+    ("Dock (integrated)", "Tích hợp (dock)"),
+    ("Spawn Unity automatically", "Tự khởi chạy Unity"),
+    ("Pop-up (floating)", "Tách rời (pop-up)"),
+    (
+        "The controls hug the bottom edge of the Unity window and auto-hide like a video player's bar",
+        "Bộ điều khiển bám sát đáy cửa sổ Unity và tự ẩn như thanh điều khiển trình phát video",
+    ),
+    (
+        "The floating Live 3D control pop-up and compact toolbar windows, like before",
+        "Cửa sổ pop-up điều khiển Live 3D và thanh công cụ compact trôi nổi như trước",
+    ),
+    // Settings: Race 3D start timing (Plan1 Phase 7D).
+    ("Race 3D start", "Bắt đầu Race 3D"),
+    (
+        "When a Race 3D run sends the start command to the Unity window: after the pre-race moment on the gate has finished, or only when you press Play.",
+        "Khi nào một lượt Race 3D gửi lệnh bắt đầu cho cửa sổ Unity: sau khi màn chào sân ở cổng xuất phát chạy xong, hoặc chỉ khi bạn bấm Play.",
+    ),
+    (
+        "Automatic after the pre-race moment",
+        "Tự động sau màn chào sân",
+    ),
+    (
+        "The entry board and its countdown play out, then the race starts on its own",
+        "Bảng danh sách xuất phát và đồng hồ đếm ngược chạy hết, rồi trận đua tự bắt đầu",
+    ),
+    ("Wait for Play", "Chờ bấm Play"),
+    (
+        "Every trace loads first and the pre-race moment stays up until you press Play",
+        "Mọi trace được nạp trước và màn chào sân giữ nguyên cho tới khi bạn bấm Play",
+    ),
+    // Race sim: the 2D/3D Run popup (Plan1 Phase 8A).
+    ("How should this race run?", "Chạy trận đua này thế nào?"),
+    (
+        "2D shows the numbers in this window. 3D opens UmaYuLive and replays the very same race on the course.",
+        "2D hiện các con số ngay trong cửa sổ này. 3D mở UmaYuLive và diễn lại đúng trận đua đó trên đường chạy.",
+    ),
+    ("2D (in-app)", "2D (trong app)"),
+    (
+        "Simulate in this window, exactly as before, with no extra process",
+        "Mô phỏng ngay trong cửa sổ này như trước, không mở thêm tiến trình",
+    ),
+    ("3D (UmaYuLive)", "3D (UmaYuLive)"),
+    (
+        "Open UmaYuLive on the race port and replay this race in 3D, {} umas on the course",
+        "Mở UmaYuLive trên cổng đua và diễn lại trận đua ở chế độ 3D, {} uma trên đường chạy",
+    ),
+    ("Field size", "Số uma"),
+    (
+        "Uma 1 vs Uma 2, like the race you set up.",
+        "Uma 1 đấu Uma 2, đúng như trận bạn đã thiết lập.",
+    ),
+    (
+        "Uma 1 and Uma 2, plus {} generated rivals.",
+        "Uma 1 và Uma 2, thêm {} đối thủ được tạo tự động.",
+    ),
+    ("Pre-race", "Màn chào sân"),
+    ("Entry board", "Bảng xuất phát"),
+    (
+        "List the field on the entry board, then the gate",
+        "Liệt kê đội hình trên bảng xuất phát rồi tới cổng",
+    ),
+    ("Paddock", "Khu paddock"),
+    (
+        "The paddock view when this install has one; it falls back to the entry board and says so",
+        "Khung paddock nếu bản cài này có; không có thì lùi về bảng xuất phát và báo rõ",
+    ),
+    (
+        "3D opens a second UmaYuLive window, so it uses more memory than 2D.",
+        "3D mở thêm một cửa sổ UmaYuLive nên tốn bộ nhớ hơn 2D.",
+    ),
+    ("✖ Close", "✖ Đóng"),
+    (
+        "The simulator data is missing. Run the knowledge update first.",
+        "Thiếu dữ liệu mô phỏng. Hãy chạy cập nhật knowledge trước.",
+    ),
+    (
+        "Pick an outfit for Uma 1 and Uma 2 first.",
+        "Hãy chọn trang phục cho Uma 1 và Uma 2 trước.",
+    ),
+    (
+        "Set the UmaYuLive executable in Settings → Game audio to race in 3D.",
+        "Hãy đặt đường dẫn UmaYuLive.exe trong Cài đặt → Game audio để đua ở chế độ 3D.",
+    ),
+    (
+        "UmaYuLive.exe was not found at {}",
+        "Không tìm thấy UmaYuLive.exe tại {}",
+    ),
+    (
+        "Point the game data path at your Umamusume install to race in 3D.",
+        "Hãy trỏ đường dẫn dữ liệu game tới bản cài Umamusume để đua ở chế độ 3D.",
+    ),
+    (
+        "A 3D race is already running. Close it before starting another.",
+        "Đang có một trận 3D chạy. Hãy đóng nó trước khi mở trận khác.",
+    ),
+    (
+        "The Race 3D port matches the Live port ({}). Give Race 3D its own port.",
+        "Cổng Race 3D trùng cổng Live ({}). Hãy đặt cổng riêng cho Race 3D.",
+    ),
+    (
+        "Could not build a {} uma field for this course.",
+        "Không dựng được đội hình {} uma cho đường chạy này.",
+    ),
+    (
+        "Race 3D could not start: {}",
+        "Không khởi động được Race 3D: {}",
+    ),
+    ("Racing in 3D…", "Đang đua 3D…"),
+    ("Stop the 3D race", "Dừng trận 3D"),
+    ("Launching UmaYuLive…", "Đang khởi chạy UmaYuLive…"),
+    ("Loading course & models…", "Đang nạp đường đua & model…"),
+    ("Waiting for the UmaYuLive window…", "Đang chờ cửa sổ UmaYuLive…"),
+    ("The 3D race could not start", "Không thể bắt đầu trận đua 3D"),
+    ("✖ Dismiss", "✖ Bỏ qua"),
+    ("✖ Stop", "✖ Dừng"),
+    (
+        "The 3D race stopped unexpectedly.",
+        "Trận 3D dừng bất thường.",
+    ),
+    ("Left out: {}", "Bỏ qua: {}"),
+    // Settings: Race 3D defaults (Plan1 Phase 8A).
+    ("Race 3D choice at Run", "Chọn 2D/3D khi Run"),
+    (
+        "Ask 2D or 3D every time you press Run in Race sim, instead of always simulating in this window.",
+        "Hỏi chọn 2D hay 3D mỗi lần bấm Run trong Race sim, thay vì luôn mô phỏng trong cửa sổ này.",
+    ),
+    ("Ask 2D or 3D at Run", "Hỏi 2D hay 3D khi Run"),
+    (
+        "When off, Run always simulates in this window and Race 3D is only reachable from the simulator's own setup",
+        "Khi tắt, Run luôn mô phỏng trong cửa sổ này và Race 3D chỉ còn mở được từ phần thiết lập của bộ mô phỏng",
+    ),
+    ("Race 3D field size", "Số uma của Race 3D"),
+    (
+        "How many umas line up in the 3D race: the two Race sim umas, plus generated rivals. The Run popup starts from this value.",
+        "Số uma xếp hàng trong trận 3D: hai uma của Race sim cộng các đối thủ được tạo. Hộp thoại Run lấy giá trị này làm mặc định.",
+    ),
+    ("Uma 1 vs Uma 2", "Uma 1 đấu Uma 2"),
+    ("2 umas + {} rivals", "2 uma + {} đối thủ"),
+    ("Race 3D pre-race", "Màn chào sân của Race 3D"),
+    (
+        "The pre-race moment shown before the gate: the entry board, or the paddock when this install has one.",
+        "Màn chào sân hiện trước cổng xuất phát: bảng xuất phát, hoặc paddock nếu bản cài này có.",
+    ),
+    ("Race 3D course intro", "Màn giới thiệu đường chạy của Race 3D"),
+    (
+        "The opening flyover shown before the gate: the game's own title camera, or nothing at all.",
+        "Cảnh bay mở đầu trước cổng xuất phát: máy quay tiêu đề của game, hoặc không có gì.",
+    ),
+    ("Course camera", "Máy quay đường chạy"),
+    (
+        "Fly over the course with the game's own title camera, or a procedural aerial sweep when this install has no clip",
+        "Bay qua đường chạy bằng máy quay tiêu đề của game, hoặc một cú bay trên không dựng sẵn nếu bản cài này không có clip",
+    ),
+    ("No intro", "Không giới thiệu"),
+    (
+        "Skip the flyover and go straight from the entry board to the gate",
+        "Bỏ qua cảnh bay và đi thẳng từ bảng xuất phát tới cổng",
+    ),
+    // Race sim: the Race 3D control strip (Plan1 Phase 8B).
+    ("Race 3D — {} umas, {} m", "Race 3D — {} uma, {} m"),
+    ("{} umas", "{} uma"),
+    ("Idle", "Chờ"),
+    ("Launching", "Đang mở"),
+    ("Loading", "Đang nạp"),
+    ("Intro", "Giới thiệu"),
+    ("On the gate", "Ở cổng xuất phát"),
+    ("Celebration", "Ăn mừng"),
+    ("Loading the field", "Đang nạp đội hình"),
+    ("Racing", "Đang đua"),
+    ("Finished", "Đã về đích"),
+    ("Closed", "Đã đóng"),
+    ("Failed", "Lỗi"),
+    ("Start the race", "Bắt đầu trận đua"),
+    ("Skip intro and start race", "Bỏ qua giới thiệu và bắt đầu đua"),
+    ("Replay the race from the gate", "Đua lại từ vạch xuất phát"),
+    ("Result board", "Bảng kết quả"),
+    ("Result board open", "Đang mở bảng kết quả"),
+    ("Result board hidden", "Bảng kết quả đang ẩn"),
+    ("Hide the result board", "Ẩn bảng kết quả"),
+    ("Show the result board", "Hiện bảng kết quả"),
+    ("Unity refused the pause command", "Unity từ chối lệnh tạm dừng"),
+    ("Unity refused the resume command", "Unity từ chối lệnh tiếp tục"),
+    ("Unity refused the replay command", "Unity từ chối lệnh phát lại"),
+    ("Unity refused the result board command", "Unity từ chối lệnh ẩn/hiện bảng kết quả"),
+    ("Winner on the track", "Người thắng trên đường chạy"),
+    ("Winner celebration", "Người thắng đang ăn mừng"),
+    ("Race in progress", "Trận đua đang diễn ra"),
+    ("Lined up on the gate", "Đã xếp hàng ở cổng xuất phát"),
+    ("intro: {}", "giới thiệu: {}"),
+    ("Back to the start of the race", "Về vạch xuất phát"),
+    (
+        "Follow the authored camera direction",
+        "Theo đúng hướng máy quay của game",
+    ),
+    (
+        "Follow the leading uma from behind",
+        "Bám theo uma dẫn đầu từ phía sau",
+    ),
+    (
+        "The whole field in one shot",
+        "Cả đội hình trong một khung hình",
+    ),
+    (
+        "A free camera you move yourself",
+        "Máy quay tự do, bạn tự di chuyển",
+    ),
+    ("Chase", "Bám đuổi"),
+    ("Wide", "Toàn cảnh"),
+    ("Real time", "Thời gian thực"),
+    ("Playback speed", "Tốc độ phát"),
+    ("Mute the race music", "Tắt nhạc trận đua"),
+    ("Turn the race music back on", "Bật lại nhạc trận đua"),
+    ("Preparing the race", "Đang chuẩn bị trận đua"),
+    ("{}/{} traces", "{}/{} trace"),
+    ("{}/{} finished", "{}/{} đã về đích"),
+    ("pre-race: {}", "chào sân: {}"),
+    ("⚠ {} missing", "⚠ thiếu {}"),
+    ("Race 3D stopped: {}", "Race 3D đã dừng: {}"),
+    (
+        "The race starts on its own after the pre-race moment",
+        "Trận đua tự bắt đầu sau màn chào sân",
+    ),
+    ("Waiting for Play", "Đang chờ bấm Play"),
+    (
+        "Waiting for the pre-race moment",
+        "Đang chờ màn chào sân chạy xong",
+    ),
+    (
+        "started without the pre-race moment ({})",
+        "đã bắt đầu mà bỏ qua màn chào sân ({})",
+    ),
+    ("The 3D race is still running", "Trận đua 3D vẫn đang chạy"),
+    (
+        "It plays on in its own UmaYuLive window and you can steer it from the Race 3D controls. Stop it now?",
+        "Trận đua tiếp tục trong cửa sổ UmaYuLive riêng và bạn điều khiển được từ bộ điều khiển Race 3D. Dừng ngay bây giờ?",
+    ),
+    ("Keep racing", "Tiếp tục đua"),
+    ("Stop the race", "Dừng trận đua"),
+    ("Live DevTools warning", "Cảnh báo Live DevTools"),
+    (
+        "This feature is for research purposes only and may break the app or game files. Please be careful when using it.",
+        "Tính năng chỉ dùng cho mục đích nghiên cứu và có thể làm hỏng app hoặc file game, hãy cẩn thận khi dùng.",
+    ),
+    ("I understand the risk — Enable", "Tôi hiểu rủi ro — Bật"),
+    ("Enable Live DevTools", "Bật Live DevTools"),
+    (
+        "Shows a floating developer popup while Live 3D is running",
+        "Hiện pop-up công cụ nhà phát triển nổi trong lúc Live 3D đang chạy",
+    ),
+    // Live DevTools object inventory + thumbnails (Plan1 Phase 2).
+    ("Prop", "Đạo cụ"),
+    ("Chara", "Nhân vật"),
+    (
+        "Re-scan the objects of the currently loaded live song",
+        "Quét lại các vật thể của bài Live đang phát",
+    ),
+    (
+        "Start Live 3D to scan the song's objects",
+        "Chạy Live 3D để quét vật thể của bài hát",
+    ),
+    ("⏳ Scanning objects…", "⏳ Đang quét vật thể…"),
+    ("Visible on stage right now", "Đang hiện trên sân khấu"),
+    ("Hidden on stage right now", "Đang ẩn trên sân khấu"),
+    // Live DevTools visibility editor + runtime overrides (Plan1 Phase 3).
+    (
+        "Select {0} for visibility editing",
+        "Chọn {0} để sửa khung hiển thị",
+    ),
+    (
+        "Select an object in 📦 Objects to edit its visibility windows",
+        "Chọn một vật thể trong 📦 Vật thể để sửa khung hiển thị",
+    ),
+    ("Force", "Ép"),
+    ("🟢 Always on", "🟢 Luôn hiện"),
+    ("⚫ Always off", "⚫ Luôn ẩn"),
+    ("✖ Per windows", "✖ Theo khung"),
+    (
+        "Force visible the whole song",
+        "Ép hiện trong toàn bộ bài hát",
+    ),
+    ("Force hidden the whole song", "Ép ẩn trong toàn bộ bài hát"),
+    (
+        "Show only inside the visibility windows below",
+        "Chỉ hiện trong các khung thời gian bên dưới",
+    ),
+    ("Visibility windows (seconds)", "Khung hiển thị (giây)"),
+    (
+        "Start time in seconds (frame {0})",
+        "Thời điểm bắt đầu (giây) — khung {0}",
+    ),
+    (
+        "End time in seconds (frame {0})",
+        "Thời điểm kết thúc (giây) — khung {0}",
+    ),
+    ("Remove this visibility window", "Xóa khung hiển thị này"),
+    ("➕ Add window", "➕ Thêm khung"),
+    ("Add a visibility window", "Thêm một khung hiển thị"),
+    ("💾 Save", "💾 Lưu"),
+    (
+        "Apply now to the running live and re-apply automatically the next time this song loads",
+        "Áp dụng ngay vào phiên Live đang chạy và tự áp dụng cho các lần live sau của bài này",
+    ),
+    (
+        "Remove the override of this object and return to the authored windows",
+        "Xóa override của vật thể này và trả về khung authored của bài",
+    ),
+    ("🧹 Clear song", "🧹 Xóa bài này"),
+    (
+        "Remove every override of this song",
+        "Xóa mọi override của bài hát này",
+    ),
+    // MSAA customization (Plan1 Phase 5).
+    ("MSAA:", "MSAA:"),
+    ("MSAA (anti-aliasing)", "MSAA (chống răng cưa)"),
+    // Dock render-rate labels (Plan1 Phase 8).
+    ("FPS", "FPS"),
+    ("{} FPS", "{} FPS"),
+    (
+        "Anti-aliasing level of the Live 3D window; set here for the next Live 3D and changeable in real time while it runs.",
+        "Mức khử răng cưa của cửa sổ Live 3D; đặt ở đây cho lần Live 3D kế tiếp và đổi được trực tiếp trong lúc Live.",
+    ),
+    ("No anti-aliasing", "Không khử răng cưa"),
+    ("2x multisampling", "Đa mẫu 2x"),
+    ("4x multisampling (default)", "Đa mẫu 4x (mặc định)"),
+    ("8x multisampling", "Đa mẫu 8x"),
+    (
+        "16x multisampling (Unity URP clamps it to 8x)",
+        "Đa mẫu 16x (Unity URP tự hạ về 8x)",
+    ),
+    // One-click bug report (Plan1 Phase B6).
+    ("📋 BUG REPORT", "📋 BÁO CÁO LỖI"),
+    ("📋 Bug report", "📋 Báo cáo lỗi"),
+    (
+        "Write the recent trace, the live state and the object inventory to a report file, then open the reports folder",
+        "Ghi trace gần đây, trạng thái Live và danh sách vật thể ra file báo cáo, rồi mở thư mục báo cáo",
+    ),
+    ("📁 Folder", "📁 Thư mục"),
+    (
+        "Open the reports folder in Explorer",
+        "Mở thư mục báo cáo trong Windows Explorer",
+    ),
+    ("📋 Bug report saved: {}", "📋 Đã lưu báo cáo lỗi: {}"),
+    // Verified 3D Live songs (Plan1 Phase 3).
+    ("✓ Verified", "✓ Chuẩn 3D"),
+    (
+        "This song has an accepted baseline and no open 3D Live bug.",
+        "Bài hát này có baseline đã được duyệt và không còn lỗi 3D Live nào đang mở.",
+    ),
+    // Runtime certification badge (Plan1 Phase C4).
+    ("◐ Partial", "◐ Một phần"),
+    (
+        "This song is partially certified: its regression checkpoints pass, but known issues remain.",
+        "Bài hát này mới được chứng nhận một phần: các mốc hồi quy đều đạt, nhưng vẫn còn vấn đề đã biết.",
+    ),
+    ("Known issues: {}", "Vấn đề đã biết: {}"),
+    (
+        "Baseline {} · {} checkpoints · data {}",
+        "Baseline {} · {} mốc · dữ liệu {}",
+    ),
+    // Settings export directory folder picker (Plan1 Phase 2).
+    ("Select Export Directory", "Chọn thư mục xuất WAV"),
+    (
+        "Select WAV export directory via folder picker",
+        "Chọn thư mục xuất âm thanh WAV bằng cửa sổ chọn thư mục",
+    ),
+    // Live 3D Resolution customization (Plan1 Phase 5) & Dock parity (Plan1 Phase 6).
+    ("Resolution", "Độ phân giải"),
+    ("Resolution:", "Độ phân giải:"),
+    ("Auto", "Tự động"),
+    (
+        "Render resolution for the external UmaYuLive 3D window. Auto uses native monitor size in Borderless/Fullscreen and 1280×720 in Windowed.",
+        "Độ phân giải render cho cửa sổ 3D UmaYuLive. Tự động dùng độ phân giải gốc của màn hình ở Không viền/Toàn màn hình và 1280×720 ở Cửa sổ.",
+    ),
+    (
+        "Change the Live 3D window render resolution",
+        "Đổi độ phân giải render của cửa sổ Live 3D",
+    ),
+    ("✨ Glow", "✨ Lóe sáng"),
+    ("🎨 Depth", "🎨 Độ đậm"),
+    ("Starting", "Đang khởi động"),
+    ("Window mode:", "Chế độ cửa sổ:"),
+    // Live playback shortcuts (Plan1 Phase 6): Settings & Help reference, toasts and mute labels.
+    ("App navigation", "Điều hướng ứng dụng"),
+    ("Live playback", "Phát Live"),
+    ("Live 3D free camera", "Camera tự do Live 3D"),
+    ("Play / Pause Live", "Phát / Tạm dừng Live"),
+    ("Jump to minute 1:00 – 9:00", "Nhảy tới phút 1:00 – 9:00"),
+    ("Jump to the start (0:00)", "Nhảy về đầu bài (0:00)"),
+    ("Seek -5 s / +5 s (Shift: -1 s / +1 s)", "Tua -5 s / +5 s (Shift: -1 s / +1 s)"),
+    ("Mute / unmute the live audio", "Tắt / bật tiếng âm thanh Live"),
+    ("Toggle the lyrics overlay", "Bật / tắt lớp phủ lời bài hát"),
+    ("Cycle the 3D camera presets", "Xoay vòng các preset camera 3D"),
+    (
+        "Toggle borderless fullscreen / windowed",
+        "Chuyển giữa toàn màn hình không viền và chế độ cửa sổ",
+    ),
+    ("Capture a Live 3D screenshot (PNG)", "Chụp ảnh màn hình Live 3D (PNG)"),
+    (
+        "Move, roll, up/down, fast move and look around",
+        "Di chuyển, xoay nghiêng, lên/xuống, di chuyển nhanh và nhìn quanh",
+    ),
+    (
+        "Every shortcut the app and the Live 3D player understand.",
+        "Mọi phím tắt mà ứng dụng và trình phát Live 3D hiểu.",
+    ),
+    (
+        "Bare keys only, and never while typing in a text box. In free camera mode Space and the arrow keys belong to the camera, so playback seeking is paused.",
+        "Chỉ dùng phím trơn và không bao giờ khi đang gõ trong ô văn bản. Ở chế độ camera tự do, phím Space và các phím mũi tên thuộc về camera nên việc tua khi phát bị tạm dừng.",
+    ),
+    (
+        "Playback keys work while either the UmaYu window or the Live 3D window has focus; the two stay in sync.",
+        "Các phím phát vẫn hoạt động khi cửa sổ UmaYu hoặc cửa sổ Live 3D đang được chọn; cả hai luôn đồng bộ với nhau.",
+    ),
+    ("🔊 Mute", "🔊 Tắt tiếng"),
+    ("🔇 Unmute", "🔇 Bật tiếng"),
+    ("Live audio muted", "Đã tắt tiếng âm thanh Live"),
+    ("Live audio unmuted", "Đã bật tiếng âm thanh Live"),
+    (
+        "Fly through the stage (arrow keys work too)",
+        "Bay quanh sân khấu (phím mũi tên cũng dùng được)",
+    ),
+    ("Rise", "Lên"),
+    ("Descend", "Xuống"),
+    ("Fly faster", "Bay nhanh hơn"),
+    ("Look around", "Nhìn quanh"),
+    ("Change the fly speed", "Đổi tốc độ bay"),
+    // Live 3D video recording: parameter labels, preset tooltips and probe status.
+    ("Match Window", "Khớp cửa sổ"),
+    (
+        "Record at the Live window size (rounded down to even pixels).",
+        "Quay theo kích thước cửa sổ Live (làm tròn xuống số chẵn).",
+    ),
+    ("Record at 1280×720 (720p).", "Quay ở 1280×720 (720p)."),
+    ("Record at 1920×1080 (1080p).", "Quay ở 1920×1080 (1080p)."),
+    ("Record at 2560×1440 (1440p).", "Quay ở 2560×1440 (1440p)."),
+    ("Record at 3840×2160 (4K).", "Quay ở 3840×2160 (4K)."),
+    (
+        "Record at 30 fps (smaller files, cinematic motion).",
+        "Quay 30 fps (file nhỏ hơn, chuyển động điện ảnh).",
+    ),
+    (
+        "Record at 60 fps (smoother motion, larger files).",
+        "Quay 60 fps (chuyển động mượt hơn, file lớn hơn).",
+    ),
+    ("Standard", "Tiêu chuẩn"),
+    ("Cmp", "Gọn"),
+    ("Std", "Chuẩn"),
+    ("High", "Cao"),
+    ("Ultra", "Siêu nét"),
+    (
+        "Compact — smallest files, about 4 Mbps.",
+        "Gọn nhẹ — file nhỏ nhất, khoảng 4 Mbps.",
+    ),
+    (
+        "Standard — balanced quality, about 8 Mbps.",
+        "Tiêu chuẩn — chất lượng cân bằng, khoảng 8 Mbps.",
+    ),
+    (
+        "High — sharp footage, about 16 Mbps.",
+        "Cao — hình sắc nét, khoảng 16 Mbps.",
+    ),
+    (
+        "Ultra — near-lossless footage, about 28 Mbps.",
+        "Siêu nét — gần như không mất dữ liệu, khoảng 28 Mbps.",
+    ),
+    (
+        "MP4 — plays everywhere, ready to seek while uploading.",
+        "MP4 — phát được mọi nơi, tua được ngay khi đang tải lên.",
+    ),
+    (
+        "MKV — Matroska, keeps the audio track even after a crash.",
+        "MKV — Matroska, giữ được track âm thanh kể cả khi bị treo.",
+    ),
+    ("Auto (GPU/CPU)", "Tự động (GPU/CPU)"),
+    (
+        "Use the GPU encoder when it works, otherwise the CPU.",
+        "Dùng GPU khi mã hoá được, nếu không thì dùng CPU.",
+    ),
+    (
+        "Always encode on the CPU (most compatible).",
+        "Luôn mã hoá bằng CPU (tương thích nhất).",
+    ),
+    (
+        "Encode H.265/HEVC (smaller files, slower on older hardware).",
+        "Mã hoá H.265/HEVC (file nhỏ hơn, chậm hơn trên máy cũ).",
+    ),
+    ("⚠ No usable encoder", "⚠ Không có bộ mã hoá dùng được"),
+    ("⚠ Not found", "⚠ Không tìm thấy"),
+    (
+        "🎬 Recording saved: {} ({} · {}s)",
+        "🎬 Đã lưu bản ghi: {} ({} · {}s)",
+    ),
+    (
+        "🎬 Recording failed ({0}): {1}",
+        "🎬 Ghi hình thất bại ({0}): {1}",
+    ),
+    // Live 3D video recording controls (Phase 3): transport, status, parameter card.
+    ("Match", "Khớp"),
+    ("⏳ Saving…", "⏳ Đang lưu…"),
+    ("⏳ Saving", "⏳ Đang lưu"),
+    ("Saving the recorded video…", "Đang lưu video vừa quay…"),
+    ("⏺ Rec", "⏺ Quay"),
+    (
+        "Stop recording and save the MP4/MKV file with its audio track",
+        "Dừng ghi hình và lưu file MP4/MKV kèm track âm thanh",
+    ),
+    (
+        "Record the Live 3D stage, with its audio, to the video folder (F9)",
+        "Ghi hình sân khấu Live 3D kèm âm thanh vào thư mục video (F9)",
+    ),
+    (
+        "Record the Live 3D stage with its audio (F9)",
+        "Ghi hình sân khấu Live 3D kèm âm thanh (F9)",
+    ),
+    (
+        "FFmpeg was not found. Set its path in Settings → Game Audio.",
+        "Không tìm thấy FFmpeg. Hãy đặt đường dẫn trong Cài đặt → Game Audio.",
+    ),
+    ("⚪ Idle", "⚪ Chờ"),
+    ("{} frames", "{} khung hình"),
+    ("{} dropped", "{} khung bị bỏ"),
+    (
+        "Frames the encoder had to skip because it fell behind the capture clock",
+        "Số khung bộ mã hoá phải bỏ vì chạy chậm hơn đồng hồ ghi hình",
+    ),
+    ("⏹ Stop", "⏹ Dừng"),
+    ("Stop recording and save the file", "Dừng ghi hình và lưu file"),
+    (
+        "Stop recording and save the video file",
+        "Dừng ghi hình và lưu file video",
+    ),
+    ("📁 Videos", "📁 Video"),
+    (
+        "Open the video folder in Windows Explorer",
+        "Mở thư mục video trong Windows Explorer",
+    ),
+    (
+        "Open the recorded-videos folder in Windows Explorer",
+        "Mở thư mục video đã quay trong Windows Explorer",
+    ),
+    ("Looking for FFmpeg…", "Đang tìm FFmpeg…"),
+    (
+        "Recording needs FFmpeg. Set its path in Settings → Game Audio, or install it with: winget install Gyan.FFmpeg",
+        "Ghi hình cần FFmpeg. Đặt đường dẫn trong Cài đặt → Game Audio, hoặc cài bằng: winget install Gyan.FFmpeg",
+    ),
+    (
+        "Record the Live 3D audio track (AAC)",
+        "Ghi cả track âm thanh Live 3D (AAC)",
+    ),
+    (
+        "Mixes the song and its live vocals into the video; turn it off for a silent file",
+        "Trộn nhạc và giọng hát live vào video; tắt để có file im lặng",
+    ),
+    ("Quality:", "Chất lượng:"),
+    ("Format:", "Định dạng:"),
+    ("Encoder:", "Bộ mã hoá:"),
+    ("30 fps", "30 fps"),
+    ("60 fps", "60 fps"),
+    ("Record at 30 fps", "Quay ở 30 fps"),
+    ("Record at 60 fps", "Quay ở 60 fps"),
+    ("Saving to {}", "Lưu vào {}"),
+    (
+        "Videos are saved to the video folder set in Settings.",
+        "Video được lưu vào thư mục video đặt trong Cài đặt.",
+    ),
+    ("Load a song before recording.", "Hãy tải một bài hát trước khi ghi hình."),
+    (
+        "The 3D window is not ready to record.",
+        "Cửa sổ 3D chưa sẵn sàng để ghi hình.",
+    ),
+    (
+        "Start / stop Live 3D video recording",
+        "Bắt đầu / dừng ghi hình Live 3D",
+    ),
+    // Settings → Game Audio: video recording directory and FFmpeg rows.
+    ("Video Recording Directory", "Thư mục quay video"),
+    (
+        "Folder where recorded Live 3D videos are saved (MP4 / MKV).",
+        "Thư mục lưu video Live 3D đã quay (MP4 / MKV).",
+    ),
+    ("📂 Browse...", "📂 Duyệt..."),
+    ("Select a custom video folder", "Chọn thư mục video tùy chỉnh"),
+    (
+        "Select a custom screenshot folder",
+        "Chọn thư mục ảnh chụp tùy chỉnh",
+    ),
+    (
+        "Reset video directory to default (exports/videos)",
+        "Đặt lại thư mục video về mặc định (exports/videos)",
+    ),
+    (
+        "Open video directory in Windows Explorer",
+        "Mở thư mục video trong Windows Explorer",
+    ),
+    ("FFmpeg Executable", "Tệp thực thi FFmpeg"),
+    (
+        "FFmpeg is used to encode recorded Live 3D videos. Leave empty to auto-detect it.",
+        "FFmpeg dùng để mã hoá video Live 3D đã quay. Để trống để tự động dò.",
+    ),
+    ("Auto-detect", "Tự động dò"),
+    ("Select the FFmpeg executable", "Chọn tệp thực thi FFmpeg"),
+    ("🔄 Auto-detect", "🔄 Tự động dò"),
+    (
+        "Clear the custom path and look for FFmpeg again",
+        "Xóa đường dẫn tùy chỉnh và tìm lại FFmpeg",
+    ),
+    (
+        "Install FFmpeg with this command, then press Auto-detect.",
+        "Cài FFmpeg bằng lệnh này, rồi bấm Tự động dò.",
+    ),
+    // Live 3D custom subtitles: source switch, color presets and export toasts.
+    ("Custom", "Tùy chỉnh"),
+    (
+        "Show the subtitle track that ships with the song.",
+        "Hiển thị phụ đề đi kèm bài hát.",
+    ),
+    (
+        "Show a custom subtitle file from the subtitles folder.",
+        "Hiển thị tệp phụ đề tùy chỉnh trong thư mục phụ đề.",
+    ),
+    ("Warm Gold", "Vàng ấm"),
+    ("Sky Cyan", "Xanh da trời"),
+    ("Sakura Pink", "Hồng anh đào"),
+    ("Mint Green", "Xanh bạc hà"),
+    ("📝 Subtitles exported: {}", "📝 Đã xuất phụ đề: {}"),
+    (
+        "📝 Subtitles exported: {} (existing translation kept)",
+        "📝 Đã xuất phụ đề: {} (giữ nguyên bản dịch đã có)",
+    ),
+    ("⚠️ Subtitle export failed: {}", "⚠️ Xuất phụ đề thất bại: {}"),
+    // Live 3D custom subtitles: the shared source switch, track picker, export row and font editor.
+    ("Game", "Gốc"),
+    ("Export this song's lyrics as an .srt subtitle file",
+     "Xuất lời bài này thành tệp phụ đề .srt"),
+    ("Open the exported subtitles folder", "Mở thư mục phụ đề đã xuất"),
+    (
+        "Export and translate a subtitle file first.",
+        "Hãy xuất và dịch một tệp phụ đề trước.",
+    ),
+    (
+        "Rescan the subtitles folder for this song",
+        "Quét lại thư mục phụ đề cho bài này",
+    ),
+    ("No custom sub", "Chưa có phụ đề tùy chỉnh"),
+    (
+        "Export this song's lyrics, translate the file, then press ↻",
+        "Xuất lời bài này, dịch tệp, rồi bấm ↻",
+    ),
+    (
+        "Export this song's lyrics as an editable .srt in the subtitles folder",
+        "Xuất lời bài này thành .srt có thể sửa trong thư mục phụ đề",
+    ),
+    (
+        "Open the subtitles folder in Windows Explorer",
+        "Mở thư mục phụ đề trong Windows Explorer",
+    ),
+    ("Font used by the custom subtitles", "Phông chữ dùng cho phụ đề tùy chỉnh"),
+    (
+        "Switch to Custom subtitles to change their font",
+        "Chuyển sang phụ đề tùy chỉnh để đổi phông chữ",
+    ),
+    ("Smaller subtitles", "Thu nhỏ phụ đề"),
+    ("Larger subtitles", "Phóng to phụ đề"),
+    ("Custom subtitle size (10 – 36)", "Cỡ phụ đề tùy chỉnh (10 – 36)"),
+    ("Reset the custom subtitle font", "Đặt lại phông chữ phụ đề tùy chỉnh"),
+    ("Size:", "Cỡ:"),
+    ("Color:", "Màu:"),
+    ("↺ Reset style", "↺ Đặt lại kiểu"),
+    (
+        "Reset the custom subtitle font and colour",
+        "Đặt lại phông chữ và màu phụ đề tùy chỉnh",
+    ),
+    ("Custom subtitle text color", "Màu chữ phụ đề tùy chỉnh"),
+    ("Bundled (free licenses)", "Đi kèm (giấy phép miễn phí)"),
+    ("Installed on this PC", "Cài trên máy này"),
+    ("Game subtitles", "Phụ đề gốc"),
+    ("Custom · {}", "Tùy chỉnh · {}"),
+    (
+        "This file is the exported game lyrics. Translate it, save it, then press ↻.",
+        "Tệp này là lời gốc đã xuất. Hãy dịch, lưu, rồi bấm ↻.",
+    ),
+    ("Subtitle files: {}", "Tệp phụ đề: {}"),
+    (
+        "Custom subtitle files are never written into the game folder.",
+        "Tệp phụ đề tùy chỉnh không bao giờ được ghi vào thư mục game.",
+    ),
+    ("Sub", "Phụ đề"),
+    ("Show the game subtitles again", "Hiện lại phụ đề gốc"),
+    (
+        "Show the custom subtitle file on the 3D stage",
+        "Hiện tệp phụ đề tùy chỉnh trên sân khấu 3D",
+    ),
+    ("An export is already running.", "Đang có một lần xuất chạy rồi."),
+    (
+        "Set the game folder in Settings → Game Audio first.",
+        "Hãy đặt thư mục game trong Cài đặt → Game Audio trước.",
+    ),
+    ("That subtitle file has no cues.", "Tệp phụ đề đó không có dòng nào."),
+    ("📝 SUBTITLES", "📝 PHỤ ĐỀ"),
+    ("📝 SUBTITLES & FONT", "📝 PHỤ ĐỀ & PHÔNG CHỮ"),
+    ("📝 Export Sub", "📝 Xuất phụ đề"),
+    ("📝 Export Sub (.srt)", "📝 Xuất phụ đề (.srt)"),
+    // Settings → Game Audio: the subtitles directory row.
+    ("Subtitles Directory", "Thư mục phụ đề"),
+    (
+        "Folder for exported and translated subtitle files (SRT / LRC / CSV).",
+        "Thư mục chứa tệp phụ đề đã xuất và đã dịch (SRT / LRC / CSV).",
+    ),
+    ("Select a custom subtitles folder", "Chọn thư mục phụ đề tùy chỉnh"),
+    (
+        "Reset subtitles directory to default (exports/subtitles)",
+        "Đặt lại thư mục phụ đề về mặc định (exports/subtitles)",
+    ),
+    (
+        "Open subtitles directory in Windows Explorer",
+        "Mở thư mục phụ đề trong Windows Explorer",
+    ),
+    // Settings → Appearance: the Window & Monitor Layout section (Plan1 Phase 4).
+    ("Window & Monitor Layout", "Cửa sổ & bố cục màn hình"),
+    ("Detected displays", "Màn hình phát hiện được"),
+    ("↻ Refresh", "↻ Làm mới"),
+    (
+        "Re-detect the connected displays now",
+        "Dò lại các màn hình đang kết nối",
+    ),
+    ("Monitor {} · {}", "Màn hình {} · {}"),
+    ("Primary", "Chính"),
+    ("3D Stage", "Sân khấu 3D"),
+    ("Race 3D", "Đua 3D"),
+    ("Auto-arrange", "Tự sắp xếp"),
+    (
+        "Automatically arrange UmaYu, 3D windows and control pop-ups",
+        "Tự động sắp xếp UmaYu, cửa sổ 3D và các bảng điều khiển",
+    ),
+    (
+        "Automatically arrange UmaYu, the 3D windows and the control windows when a 3D session opens, closes or changes mode. A window you drag yourself is always left where you put it.",
+        "Tự động sắp xếp UmaYu, các cửa sổ 3D và các cửa sổ điều khiển khi một phiên 3D mở, đóng hoặc đổi chế độ. Cửa sổ bạn tự kéo sẽ luôn được giữ nguyên chỗ.",
+    ),
+    ("Layout", "Bố cục"),
+    (
+        "How the displays are used when a 3D session opens.",
+        "Cách dùng các màn hình khi một phiên 3D mở.",
+    ),
+    ("Auto (Smart)", "Tự động (thông minh)"),
+    (
+        "Adapts to the number of displays, the resolution, the DPI and the aspect ratio",
+        "Tự thích ứng theo số màn hình, độ phân giải, DPI và tỉ lệ khung hình",
+    ),
+    ("Cinema Focus", "Tập trung điện ảnh"),
+    (
+        "Gives the 3D stage as much room as possible, with the controls beside or below it",
+        "Dành nhiều chỗ nhất cho sân khấu 3D, các bảng điều khiển nằm bên cạnh hoặc bên dưới",
+    ),
+    ("Side by Side", "Cạnh nhau"),
+    (
+        "Keeps UmaYu and the 3D stage visible at the same time",
+        "Giữ UmaYu và sân khấu 3D cùng hiển thị một lúc",
+    ),
+    ("Multi-Monitor", "Nhiều màn hình"),
+    (
+        "Puts the 3D stage on a secondary landscape display and UmaYu on another",
+        "Đặt sân khấu 3D trên một màn hình ngang phụ và UmaYu trên màn hình khác",
+    ),
+    (
+        "Only one display is connected, so this arranges like Auto until a second display is plugged in.",
+        "Chỉ có một màn hình đang kết nối, nên bố cục sẽ như Tự động cho tới khi cắm thêm màn hình thứ hai.",
+    ),
+    ("3D display", "Màn hình 3D"),
+    (
+        "Which display hosts the Live 3D and Race 3D windows when more than one is connected.",
+        "Màn hình nào chứa cửa sổ Live 3D và Đua 3D khi có nhiều hơn một màn hình.",
+    ),
+    ("Auto (secondary display)", "Tự động (màn hình phụ)"),
+    ("⊞ Arrange windows now", "⊞ Sắp xếp cửa sổ ngay"),
+    (
+        "Move UmaYu, the 3D windows and the control windows into the planned layout right now",
+        "Đưa UmaYu, các cửa sổ 3D và các cửa sổ điều khiển vào bố cục đã tính ngay bây giờ",
+    ),
+    (
+        "Arranged UmaYu, the 3D windows and the control windows.",
+        "Đã sắp xếp UmaYu, các cửa sổ 3D và các cửa sổ điều khiển.",
+    ),
+    (
+        "Arrange UmaYu, 3D windows and control pop-ups (Ctrl+Shift+L)",
+        "Sắp xếp UmaYu, cửa sổ 3D và các bảng điều khiển (Ctrl+Shift+L)",
+    ),
+    (
+        "Arrange UmaYu, the 3D windows and the control windows",
+        "Sắp xếp UmaYu, các cửa sổ 3D và các cửa sổ điều khiển",
+    ),
+    ("Now playing", "Đang phát"),
+    ("(Short)", "(Short)"),
+    ("(Game-size)", "(Game-size)"),
+    // Music tab: the animated player and its shortcuts.
+    ("Nothing playing", "Chưa phát bài nào"),
+    ("Game", "Game"),
+    ("Shuffle", "Phát ngẫu nhiên"),
+    ("Previous", "Bài trước"),
+    ("Next", "Bài kế tiếp"),
+    ("Play / Pause", "Phát / Tạm dừng"),
+    ("Loop: Off / All / One", "Lặp: Tắt / Tất cả / Một bài"),
+    ("Mute / unmute music", "Tắt / bật tiếng nhạc"),
+    ("Close player", "Đóng trình phát"),
+    ("Music playback", "Phát nhạc"),
+    ("Play / Pause music", "Phát / tạm dừng nhạc"),
+    ("Seek -5 s / +5 s", "Tua -5 giây / +5 giây"),
+    ("Previous / next track", "Bài trước / bài kế tiếp"),
+    ("Toggle shuffle", "Bật / tắt phát ngẫu nhiên"),
+    ("Cycle loop mode (Off / All / One)", "Đổi chế độ lặp (Tắt / Tất cả / Một bài)"),
+    (
+        "Music keys work only while the Music tab is open, and never while typing in a search box.",
+        "Phím nhạc chỉ hoạt động khi đang mở tab Music, và không bao giờ khi đang gõ trong ô tìm kiếm.",
+    ),
+    (
+        "While a Live 3D session is running the Live playback keys keep those keys, so the two never fight.",
+        "Khi phiên Live 3D đang chạy, các phím phát Live giữ nguyên những phím đó nên hai bên không tranh nhau.",
+    ),
+    // Settings → Data and updates: the daily schedule notification and the timezone.
+    ("Daily schedule notifications", "Thông báo lịch hằng ngày"),
+    (
+        "One Windows 11 notification a day at the time you pick, listing what starts, ends and is live today, with the Global server's UTC time beside your own.",
+        "Mỗi ngày một thông báo Windows 11 vào giờ bạn chọn, liệt kê những gì bắt đầu, kết thúc và đang diễn ra hôm nay, kèm giờ UTC của server Global bên cạnh giờ của bạn.",
+    ),
+    (
+        "Enable the daily Windows 11 schedule notification",
+        "Bật thông báo lịch Windows 11 hằng ngày",
+    ),
+    ("Send at", "Gửi lúc"),
+    (
+        "= {}:{} UTC (Global server time)",
+        "= {}:{} UTC (giờ server Global)",
+    ),
+    ("Timezone", "Múi giờ"),
+    (
+        "The clock every time in UmaYu is shown in — Coming up, cards and the notification. Auto asks a public IP-timezone service and caches the answer for a day; it sends no account or device data.",
+        "Múi giờ dùng cho mọi thời điểm trong UmaYu — Sắp diễn ra, các thẻ và thông báo. Tự động hỏi một dịch vụ múi giờ theo IP công khai và lưu kết quả trong một ngày; không gửi dữ liệu tài khoản hay thiết bị.",
+    ),
+    ("Auto (Internet)", "Tự động (Internet)"),
+    (
+        "Detect the timezone from the network, so a wrong PC setting cannot shift the clock",
+        "Dò múi giờ từ mạng, nên cài đặt sai trên máy không thể làm lệch giờ",
+    ),
+    ("Manual UTC offset", "Tự đặt độ lệch UTC"),
+    (
+        "Set the offset yourself, for a VPN or when the lookup is blocked",
+        "Tự đặt độ lệch, cho VPN hoặc khi không dò được",
+    ),
+    ("System (Windows)", "Hệ thống (Windows)"),
+    (
+        "Use this PC's own Windows timezone, daylight saving included",
+        "Dùng múi giờ Windows của máy này, có cả giờ mùa hè",
+    ),
+    ("Clock: {}", "Đồng hồ: {}"),
+    ("↻ Sync now", "↻ Đồng bộ ngay"),
+    (
+        "Re-sync the clock and re-detect the timezone right now",
+        "Đồng bộ lại đồng hồ và dò lại múi giờ ngay",
+    ),
+    ("Today's notification", "Thông báo hôm nay"),
+    (
+        "Exactly what the next notification will say.",
+        "Đúng nội dung thông báo sắp tới.",
+    ),
+    ("Nothing to show yet.", "Chưa có gì để hiển thị."),
+    ("Sending…", "Đang gửi…"),
+    ("🔔 Send test notification", "🔔 Gửi thông báo thử"),
+    (
+        "Post today's schedule to the Windows notification centre now",
+        "Đăng lịch hôm nay vào trung tâm thông báo Windows ngay",
+    ),
+    // The notification itself.
+    ("☀ Today's schedule · {}", "☀ Lịch hôm nay · {}"),
+    ("Live now · until {} · {}", "Đang diễn ra · tới {} · {}"),
+    ("Starts {} · {}", "Bắt đầu {} · {}"),
+    ("Ends {} · {}", "Kết thúc {} · {}"),
+    ("{} {} · {}", "{} {} · {}"),
+    ("… and {} more today", "… và {} mục nữa hôm nay"),
+    (
+        "Nothing starts or ends today; check Coming up for what is next.",
+        "Hôm nay không có gì bắt đầu hay kết thúc; xem Sắp diễn ra để biết mốc tiếp theo.",
+    ),
+    ("Server: UTC · Local: {}", "Máy chủ: UTC · Máy bạn: {}"),
+    (
+        "Delivered to the Windows notification centre.",
+        "Đã gửi tới trung tâm thông báo Windows.",
+    ),
+    (
+        "Delivered as a balloon notification ({})",
+        "Đã gửi dạng balloon notification ({})",
+    ),
+    (
+        "Couldn't show the notification: {} (the balloon failed too: {})",
+        "Không hiện được thông báo: {} (balloon cũng lỗi: {})",
+    ),
+    (
+        "not synchronised yet; using the PC clock",
+        "chưa đồng bộ; đang dùng đồng hồ máy",
+    ),
+    ("synced {}", "đồng bộ {}"),
+    // AI assistant: the Ollama URL guard.
+    (
+        "The Ollama URL has a space or a hidden character in it.",
+        "URL Ollama có dấu cách hoặc ký tự ẩn trong đó.",
+    ),
+    (
+        "The Ollama URL must start with http:// or https://.",
+        "URL Ollama phải bắt đầu bằng http:// hoặc https://.",
+    ),
+    (
+        "The Ollama URL has no server address in it.",
+        "URL Ollama không có địa chỉ server.",
+    ),
+    (
+        "The Ollama URL must not carry a user name or password; use the server address only.",
+        "URL Ollama không được chứa tên đăng nhập hay mật khẩu; chỉ dùng địa chỉ server.",
+    ),
+    (
+        "The Ollama URL must not have a query or a fragment.",
+        "URL Ollama không được có query hay fragment.",
+    ),
+    (
+        "A server that isn't on this PC needs \"Allow a non-localhost Ollama server\" turned on in Settings → AI assistant.",
+        "Server không nằm trên máy này cần bật \"Allow a non-localhost Ollama server\" trong Cài đặt → AI assistant.",
+    ),
+    (
+        "Allow a non-localhost Ollama server (LAN or remote)",
+        "Cho phép Ollama server không phải localhost (LAN hoặc từ xa)",
+    ),
+    (
+        "Allow a non-localhost Ollama server",
+        "Cho phép Ollama server không phải localhost",
+    ),
+    (
+        "Off by default: the model runs on this PC and nothing is sent online.",
+        "Mặc định tắt: model chạy trên máy này và không gửi gì lên mạng.",
+    ),
+    (
+        "Only localhost, 127.0.0.1 and [::1] are accepted while this is off.",
+        "Khi tắt, chỉ chấp nhận localhost, 127.0.0.1 và [::1].",
+    ),
+    (
+        "⚠ A remote server receives your questions and your roster: allow it only on a machine you trust.",
+        "⚠ Server từ xa sẽ nhận câu hỏi và roster của bạn: chỉ cho phép trên máy bạn tin cậy.",
+    ),
+    (
+        "Off by default: only localhost, 127.0.0.1 and [::1] are accepted, so the model really does run on this PC.",
+        "Mặc định tắt: chỉ chấp nhận localhost, 127.0.0.1 và [::1], để model thật sự chạy trên máy này.",
+    ),
+    (
+        "🌐 Remote Ollama (HTTPS): {} — your prompts leave this PC.",
+        "🌐 Ollama từ xa (HTTPS): {} — prompt của bạn rời khỏi máy này.",
+    ),
+    (
+        "🌐 Remote Ollama at {} is blocked until you allow it in Settings → AI assistant.",
+        "🌐 Ollama từ xa tại {} đang bị chặn cho tới khi bạn cho phép trong Cài đặt → AI assistant.",
+    ),
+    (
+        "🌐 LAN / remote Ollama over HTTP: {} — unencrypted, and your prompts leave this PC.",
+        "🌐 Ollama trong LAN / từ xa qua HTTP: {} — không mã hoá, và prompt của bạn rời khỏi máy này.",
+    ),
+    // AI assistant: the data-policy warning and the security posture line.
+    (
+        "⚠ This model's provider may log or train on what you send: don't paste personal data.",
+        "⚠ Nhà cung cấp model này có thể ghi log hoặc huấn luyện trên nội dung bạn gửi: đừng dán dữ liệu cá nhân.",
+    ),
+    ("secret redaction ON", "che secret BẬT"),
+    ("secret redaction OFF", "che secret TẮT"),
+    ("DPAPI Credential Vault", "Credential Vault (DPAPI)"),
+    ("key in RAM only", "key chỉ trong RAM"),
+    ("Loopback-only local isolation", "cô lập cục bộ, chỉ loopback"),
+    ("Remote Ollama server · {}", "Ollama server từ xa · {}"),
+    (
+        "Read-only sandbox · env keys scrubbed · signed MCP bridge · {}",
+        "Sandbox chỉ đọc · xoá key khỏi env · MCP bridge có chữ ký · {}",
+    ),
+    (
+        "{} · {} · zero temp files · {}",
+        "{} · {} · không tạo file tạm · {}",
+    ),
+    (
+        "Privacy & security: what this backend does with your data",
+        "Quyền riêng tư & bảo mật: backend này làm gì với dữ liệu của bạn",
+    ),
+    // AI assistant: the Privacy & Security card.
+    ("🛡 Privacy & Security", "🛡 Quyền riêng tư & bảo mật"),
+    (
+        "Redact secrets & tokens before sending to cloud AI",
+        "Che secret & token trước khi gửi tới AI cloud",
+    ),
+    (
+        "API keys, GitHub tokens, AWS key ids, bearer tokens and private-key blocks are replaced with [REDACTED_SECRET] on the way out. On by default.",
+        "API key, GitHub token, AWS key id, bearer token và block private key được thay bằng [REDACTED_SECRET] trên đường ra. Mặc định bật.",
+    ),
+    (
+        "Hide local Windows paths (<USER_HOME>) from cloud AI",
+        "Ẩn đường dẫn Windows cục bộ (<USER_HOME>) khỏi AI cloud",
+    ),
+    (
+        "Your profile folder, and so your Windows account name, is replaced with <USER_HOME>\\ before a prompt leaves the app. On by default.",
+        "Thư mục profile, và do đó tên tài khoản Windows, được thay bằng <USER_HOME>\\ trước khi prompt rời khỏi app. Mặc định bật.",
+    ),
+    (
+        "Hide trainer name from cloud AI",
+        "Ẩn tên trainer khỏi AI cloud",
+    ),
+    (
+        "Your trainer name is replaced with [TRAINER]. Off by default: the name is what makes answers feel personal.",
+        "Tên trainer của bạn được thay bằng [TRAINER]. Mặc định tắt: tên chính là thứ làm câu trả lời gần gũi.",
+    ),
+    (
+        "The MCP bridge between the window and its tool server is signed with a per-session 256-bit token, and its folders are readable only by your Windows account.",
+        "MCP bridge giữa cửa sổ và tool server được ký bằng token 256-bit sinh theo phiên, và thư mục của nó chỉ tài khoản Windows của bạn đọc được.",
+    ),
+    // UmaYuLive add-on setup guide (Plan1 Phase 2): prerequisites, toolchain paths, manual steps.
+    (
+        "📖 Guide: Set up & build UmaYuLive (3D Live & Race 3D)",
+        "📖 Hướng dẫn: Cài đặt & build UmaYuLive (Live 3D & Race 3D)",
+    ),
+    (
+        "UmaYuLive is the Unity window that plays Live 3D and Race 3D. It is not bundled with UmaYu: the add-on kit downloads the pinned UmaViewer source on this PC, applies its patches and builds the executable there.",
+        "UmaYuLive là cửa sổ Unity phát Live 3D và Race 3D. Nó không đi kèm UmaYu: bộ add-on tải mã nguồn UmaViewer đã khóa phiên bản về máy này, áp các bản vá và build ra tệp chạy tại chỗ.",
+    ),
+    (
+        "Unity Editor",
+        "Unity Editor",
+    ),
+    (
+        "IL2CPP module",
+        "Module IL2CPP",
+    ),
+    (
+        "VS C++ Build Tools",
+        "C++ Build Tools của VS",
+    ),
+    (
+        "↻ Recheck",
+        "↻ Kiểm tra lại",
+    ),
+    (
+        "Probe the build tools again",
+        "Dò lại bộ công cụ build",
+    ),
+    (
+        "Unity Editor path",
+        "Đường dẫn Unity Editor",
+    ),
+    (
+        "Auto-detected from Unity Hub; set it only when detection misses your editor.",
+        "Tự dò qua Unity Hub; chỉ đặt khi không tìm thấy bản Unity của bạn.",
+    ),
+    (
+        "Select Unity.exe",
+        "Chọn tệp Unity.exe",
+    ),
+    (
+        "Clear the override and detect the editor again",
+        "Xóa đường dẫn ghi đè và dò lại editor",
+    ),
+    (
+        "Looking for the build tools…",
+        "Đang tìm bộ công cụ build…",
+    ),
+    (
+        "⚠ No compatible Unity Editor found",
+        "⚠ Không tìm thấy Unity Editor tương thích",
+    ),
+    (
+        "Setup workspace",
+        "Thư mục làm việc",
+    ),
+    (
+        "Where the add-on, the pinned UmaViewer source, the patched project and the build output are stored.",
+        "Nơi lưu bộ add-on, mã nguồn UmaViewer đã khóa, dự án đã vá và thư mục build.",
+    ),
+    (
+        "Select the workspace folder",
+        "Chọn thư mục làm việc",
+    ),
+    (
+        "{} · {} free",
+        "{} · còn trống {}",
+    ),
+    (
+        "Not measured",
+        "Chưa đo được",
+    ),
+    (
+        "UmaYuLive.exe looks complete.",
+        "UmaYuLive.exe có vẻ đã đầy đủ.",
+    ),
+    (
+        "UmaYuLive.exe is missing {} — build again.",
+        "UmaYuLive.exe thiếu {} — hãy build lại.",
+    ),
+    (
+        "1. Install the build tools",
+        "1. Cài bộ công cụ build",
+    ),
+    (
+        "Install Unity 2022.3.62f3 (or 2022.3.62f1) through Unity Hub with the Windows Build Support (IL2CPP) module, and Visual Studio 2022 with Desktop development with C++.",
+        "Cài Unity 2022.3.62f3 (hoặc 2022.3.62f1) qua Unity Hub kèm module Windows Build Support (IL2CPP), và Visual Studio 2022 với Desktop development with C++.",
+    ),
+    (
+        "2. Download the UmaYuLive add-on kit",
+        "2. Tải bộ add-on UmaYuLive",
+    ),
+    (
+        "Get the kit from Nyakij/UmaYuLive below, then double-click Setup-UmaYuLive.bat and choose [2] to download UmaViewer, apply all 64 patches and build UmaYuLive.exe.",
+        "Tải bộ kit từ kho Nyakij/UmaYuLive bên dưới, rồi bấm đúp Setup-UmaYuLive.bat và chọn [2] để tải UmaViewer, áp toàn bộ 64 bản vá và build UmaYuLive.exe.",
+    ),
+    (
+        "3. Check the build tools (optional)",
+        "3. Kiểm tra bộ công cụ build (tùy chọn)",
+    ),
+    (
+        "Menu entry [5] prints which piece is missing without changing anything.",
+        "Mục [5] trong menu in ra thành phần còn thiếu mà không thay đổi gì.",
+    ),
+    (
+        "4. Select the built UmaYuLive.exe",
+        "4. Chọn tệp UmaYuLive.exe vừa build",
+    ),
+    (
+        "Point the Unity Live executable above at the built file with 📁 Browse…, then press 🔌 Test connection.",
+        "Trỏ ô Unity Live executable ở trên vào tệp vừa build bằng 📁 Browse…, rồi bấm 🔌 Test connection.",
+    ),
+    (
+        "Why commit 07f82e9f",
+        "Vì sao phải dùng commit 07f82e9f",
+    ),
+    (
+        "The 64 patches are written against UmaViewer commit 07f82e9f (2026-07-18). Newer UmaViewer revisions changed the files those patches edit, so the setup stops on a SHA-256 mismatch instead of leaving a half-patched project.",
+        "64 bản vá được viết cho UmaViewer commit 07f82e9f (2026-07-18). Các bản UmaViewer mới hơn đã đổi đúng những tệp mà bản vá sửa, nên bộ cài dừng ở lỗi lệch SHA-256 thay vì để lại một dự án vá dở.",
+    ),
+    (
+        "Antivirus note",
+        "Lưu ý về phần mềm diệt virus",
+    ),
+    (
+        "Some antivirus products flag Assets/Plugins/CySpringPlugin.dll from UmaViewer 07f82e9f. It is upstream's legacy physics DLL, not UmaYu code: if the setup says the file is missing, add an exclusion for the build folder and run it again.",
+        "Một số phần mềm diệt virus gắn cờ tệp Assets/Plugins/CySpringPlugin.dll của UmaViewer 07f82e9f. Đó là DLL vật lý cũ của upstream, không phải mã của UmaYu: nếu bộ cài báo thiếu tệp này, hãy thêm loại trừ cho thư mục build rồi chạy lại.",
+    ),
+    (
+        "Default build location: {}",
+        "Vị trí build mặc định: {}",
+    ),
+    (
+        "⚙ Open Setup & Auto-Build in Settings",
+        "⚙ Mở phần thiết lập & auto-build trong Cài đặt",
+    ),
+    (
+        "Build tools check, the setup guide and the automatic build live in Settings → Game audio",
+        "Phần kiểm tra bộ công cụ, hướng dẫn cài đặt và build tự động nằm trong Cài đặt → Âm thanh game",
+    ),
+    // Settings: the automatic UmaYuLive setup card (Plan1 Phase 5): buttons, status panel, log,
+    // result and the per-failure reasons the panel and the toast show.
+    (
+        "🚀 Automatic Setup & Build (UmaYuLive)",
+        "🚀 Thiết lập & build tự động (UmaYuLive)",
+    ),
+    (
+        "Downloads the add-on kit and the pinned UmaViewer source, verifies every patch, installs the add-on and builds UmaYuLive.exe in the workspace. If a step fails, the manual route below still works.",
+        "Tải bộ add-on và mã nguồn UmaViewer đã khóa, kiểm tra từng bản vá, cài các tệp add-on rồi build UmaYuLive.exe trong thư mục làm việc. Nếu một bước thất bại, cách làm thủ công bên dưới vẫn dùng được.",
+    ),
+    (
+        "⬇ Auto-download, Patch & Build",
+        "⬇ Tự tải, vá & build",
+    ),
+    (
+        "Download, patch and compile UmaYuLive.exe with Unity in batch mode",
+        "Tải, vá và biên dịch UmaYuLive.exe bằng Unity ở chế độ batch",
+    ),
+    (
+        "🔧 Prepare Unity Project Only",
+        "🔧 Chỉ chuẩn bị dự án Unity",
+    ),
+    (
+        "Stages 1–4 only: download, patch and install the add-on, leaving the Unity project ready to open or build yourself",
+        "Chỉ giai đoạn 1–4: tải, vá và cài add-on, để dự án Unity sẵn sàng cho bạn tự mở hoặc build",
+    ),
+    ("■ Cancel", "■ Hủy"),
+    (
+        "Stop the running download or the Unity build",
+        "Dừng bản tải hoặc bản build Unity đang chạy",
+    ),
+    (
+        "Choose the toolchain and the workspace in ⚙ Advanced / Offline options, in the automatic setup card above.",
+        "Chọn bộ công cụ và thư mục làm việc trong ⚙ Tùy chọn nâng cao / Offline, ở thẻ thiết lập tự động bên trên.",
+    ),
+    ("Fetching the add-on kit", "Đang lấy bộ add-on"),
+    ("Downloading UmaViewer", "Đang tải UmaViewer"),
+    ("Applying the patches", "Đang áp các bản vá"),
+    ("Installing the add-on files", "Đang cài các tệp add-on"),
+    ("Building UmaYuLive.exe", "Đang build UmaYuLive.exe"),
+    ("Starting…", "Đang bắt đầu…"),
+    ("✔ Finished", "✔ Hoàn tất"),
+    ("Step {}/{}: {}", "Bước {}/{}: {}"),
+    ("Elapsed {}", "Đã chạy {}"),
+    ("add-on kit", "bộ add-on"),
+    ("{} · {} of {}", "{} · {} / {}"),
+    ("{} · {} downloaded", "{} · đã tải {}"),
+    ("Importing assets", "Đang import asset"),
+    ("Compiling C# scripts", "Đang biên dịch script C#"),
+    ("Building scenes", "Đang build scene"),
+    ("Converting IL2CPP", "Đang chuyển sang IL2CPP"),
+    ("Compiling C++ / linking", "Đang biên dịch C++ / liên kết"),
+    ("Build succeeded", "Build thành công"),
+    ("📄 Open build log", "📄 Mở log build"),
+    ("📁 Open workspace", "📁 Mở thư mục làm việc"),
+    ("📜 Live log", "📜 Log trực tiếp"),
+    (
+        "✔ Project ready: {} patches applied, {} add-on files installed.",
+        "✔ Dự án đã sẵn sàng: đã áp {} bản vá, cài {} tệp add-on.",
+    ),
+    (
+        "UmaYuLive.exe built and selected: {}",
+        "Đã build và chọn UmaYuLive.exe: {}",
+    ),
+    (
+        "Unity project ready in {} — build it in Unity, or select an existing UmaYuLive.exe below.",
+        "Dự án Unity đã sẵn sàng trong {} — hãy build trong Unity, hoặc chọn một UmaYuLive.exe có sẵn bên dưới.",
+    ),
+    ("Automatic setup failed: {}", "Thiết lập tự động thất bại: {}"),
+    ("⚠ Setup failed: {}", "⚠ Thiết lập thất bại: {}"),
+    (
+        "The manual route below is unaffected: build with the kit, or point Unity Live executable at an existing UmaYuLive.exe.",
+        "Cách làm thủ công bên dưới không bị ảnh hưởng: build bằng bộ kit, hoặc trỏ Unity Live executable vào một UmaYuLive.exe có sẵn.",
+    ),
+    (
+        "⚙ Advanced / Offline options",
+        "⚙ Tùy chọn nâng cao / Offline",
+    ),
+    (
+        "Local UmaYuLive add-on folder",
+        "Thư mục add-on UmaYuLive cục bộ",
+    ),
+    (
+        "A local clone of Nyakij/UmaYuLive to read the patches and add-on files from, instead of downloading the kit. Leave it empty to download.",
+        "Bản clone cục bộ của Nyakij/UmaYuLive để đọc các bản vá và tệp add-on thay vì tải bộ kit. Để trống nếu muốn tải.",
+    ),
+    ("Download from GitHub", "Tải từ GitHub"),
+    (
+        "Select the UmaYuLive add-on folder",
+        "Chọn thư mục add-on UmaYuLive",
+    ),
+    ("🗑 Clear", "🗑 Xóa"),
+    (
+        "Download the add-on kit from GitHub again",
+        "Tải lại bộ add-on từ GitHub",
+    ),
+    (
+        "Clean Unity debug files after build",
+        "Dọn tệp debug của Unity sau khi build",
+    ),
+    (
+        "Remove the _DoNotShip folders, _BackUpThisFolder folders and .pdb symbols a successful build leaves behind.",
+        "Xóa các thư mục _DoNotShip, _BackUpThisFolder và tệp ký hiệu .pdb mà một lần build thành công để lại.",
+    ),
+    (
+        "Remove PDB and DoNotShip artifacts after a successful build",
+        "Xóa tệp PDB và DoNotShip sau khi build thành công",
+    ),
+    // The automatic setup's failure reasons.
+    ("the run was cancelled", "phiên chạy đã bị hủy"),
+    (
+        "curl.exe was not found — Windows ships it in System32",
+        "Không tìm thấy curl.exe — Windows có sẵn trong System32",
+    ),
+    (
+        "refused a download that is not HTTPS: {}",
+        "Từ chối tải vì không phải HTTPS: {}",
+    ),
+    (
+        "downloading {} failed — check the connection and try again",
+        "Tải {} thất bại — kiểm tra kết nối rồi thử lại",
+    ),
+    (
+        "the downloaded archive could not be read: {}",
+        "Không đọc được tệp nén đã tải: {}",
+    ),
+    ("the add-on kit is not usable: {}", "Bộ add-on không dùng được: {}"),
+    (
+        "the kit names another upstream than the pinned UmaViewer: {}",
+        "Bộ kit trỏ tới upstream khác UmaViewer đã khóa: {}",
+    ),
+    ("refused an unsafe path: {}", "Từ chối đường dẫn không an toàn: {}"),
+    (
+        "{} disappeared right after extraction: an antivirus quarantined it. Add an exclusion for the workspace folder and run again — the file comes from UmaViewer 07f82e9f, not from UmaYu.",
+        "{} biến mất ngay sau khi giải nén: phần mềm diệt virus đã cách ly tệp này. Hãy thêm loại trừ cho thư mục làm việc rồi chạy lại — tệp này thuộc UmaViewer 07f82e9f, không phải của UmaYu.",
+    ),
+    (
+        "no compatible Unity Editor: found {}, need 2022.3.62f3 or 2022.3.62f1",
+        "Không có Unity Editor tương thích: thấy {}, cần 2022.3.62f3 hoặc 2022.3.62f1",
+    ),
+    (
+        "no Unity Editor was found — install 2022.3.62f3 or 2022.3.62f1 through Unity Hub with the Windows IL2CPP module",
+        "Không tìm thấy Unity Editor — hãy cài 2022.3.62f3 hoặc 2022.3.62f1 qua Unity Hub kèm module IL2CPP cho Windows",
+    ),
+    (
+        "Unity {} has no Windows IL2CPP playback module — add it in Unity Hub",
+        "Unity {} không có module IL2CPP cho Windows — hãy thêm trong Unity Hub",
+    ),
+    (
+        "{} is running — stop the Live 3D window and try again",
+        "{} đang chạy — hãy đóng cửa sổ Live 3D rồi thử lại",
+    ),
+    (
+        "the Unity build failed (exit code {})",
+        "Build Unity thất bại (mã thoát {})",
+    ),
+    ("the Unity build was terminated", "Build Unity bị dừng"),
+    ("{} was written without {} — build again", "{} được tạo ra nhưng thiếu {} — hãy build lại"),
+    (
+        "{} matches neither the pinned UmaViewer source nor the patched result — delete the workspace project folder and run again",
+        "{} không khớp cả mã nguồn UmaViewer đã khóa lẫn kết quả đã vá — hãy xóa thư mục project trong workspace rồi chạy lại",
+    ),
+    (
+        "patching {} did not reproduce the pinned result",
+        "vá {} không tạo ra đúng kết quả đã khóa",
+    ),
+    (
+        "{} is not a valid patch document: {}",
+        "{} không phải tài liệu vá hợp lệ: {}",
+    ),
+    ("{} {} failed: {}", "{} {} thất bại: {}"),
+    // Pre-existing Game audio rows that had no Vietnamese entry yet.
+    (
+        "The UmaYu icon in the Windows system tray: quick playback controls, and closing the window can hide the app instead of quitting.",
+        "Biểu tượng UmaYu trong khay hệ thống Windows: điều khiển phát nhanh, và đóng cửa sổ có thể ẩn app thay vì thoát.",
+    ),
+    ("Live DevTools (developer)", "Live DevTools (nhà phát triển)"),
+    (
+        "Developer tool popup for inspecting and overriding the Live 3D stage at runtime; hidden by default.",
+        "Cửa sổ công cụ nhà phát triển để xem và ghi đè sân khấu Live 3D khi đang chạy; mặc định ẩn.",
     ),
 ];

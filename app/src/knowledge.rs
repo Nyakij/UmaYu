@@ -437,6 +437,9 @@ pub struct EventPreset {
     /// The conditions as the announcement wrote them.
     #[serde(default)]
     pub official_conditions: Option<String>,
+    /// The official announcement's banner image (HTTPS), for Home's "Coming up" cards.
+    #[serde(default)]
+    pub image: Option<String>,
 }
 
 impl EventPreset {

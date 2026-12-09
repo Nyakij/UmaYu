@@ -149,6 +149,9 @@ fn call(app: &mut App, ctx: &egui::Context, name: &str, args: &Value) -> ToolOut
 pub(crate) fn headless_app(root: Option<std::path::PathBuf>) -> App {
     let mut app = App::new(root);
     app.onboarding.open = false;
+    // No token in the environment means no window started this server, so the bridge keeps its
+    // legacy plain files; a token means every file this server writes is signed.
+    super::bridge::init_session();
     app.agent.bridge = std::env::var_os(super::bridge::ENV)
         .map(std::path::PathBuf::from)
         .filter(|d| d.is_dir() || std::fs::create_dir_all(d).is_ok());
