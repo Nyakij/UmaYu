@@ -110,6 +110,7 @@
 {"term":"Original","aliases":["OG"],"description":"Can refer to the color if the alternate and original are distinct colors\n\nIf no prefix is added, assume the original is being mentioned\n\ne.g. Red Maruzensky, Blue Teio, OG Mcqueen, OG Oguri"},
 {"term":"Outing","aliases":["Dates"],"description":"A special form of Recreation unlocked through Pal Cards."},
 {"term":"Overtake","aliases":[],"description":"When an Uma passes another Uma.\n\nNot to be confused with Overtake Mode."},
+{"term":"Overtake Combo","aliases":[],"description":"A set of white Skills for Backliners: Slipstream or Playtime's Over, Ramp Up and Tail Held High. Tail Held High activates after three Skills in the mid-race.\n<SkillCard skill='201651' />\n<SkillCard skill='201661' />\n<SkillCard skill='200462' />\n<SkillCard skill='201611' />"},
 {"term":"Overtake Mode","aliases":[],"description":"The mode an Uma enters when they are preparing to Overtake another Uma."},
 {"term":"Pace Chaser","aliases":["先行/Senkou","leader"],"description":"A style where an Uma stays towards the front of the pack (between Front Runners and Late Surgers) until the Final Leg."},
 {"term":"Pace-Down Mode","aliases":["PDM"],"description":"The mode an Uma enters when they are too far ahead relative to their Style during Position Keep."},
@@ -188,5 +189,9 @@
 {"term":"Win Condition","aliases":["Wincon"],"description":"Refers to something that needs to happen for an Uma to win a Race.\n\nTypically, this describes proper positioning for Acceleration Skills, such as being in sixth to proc Let's Pump Some Iron!.\n\nAlso often describes proc'ing Recovery Skills to not run out of HP."},
 {"term":"Win/Place/Show","aliases":[],"description":"The three types of wagering in horse racing. Refers to Top 1/Top 2/Top 3 respectively."},
 {"term":"Activate","aliases":["Proc"],"description":"Terms for describing occurences (e.g. a Skill proccing = a Skill activating)"},
-{"term":"Makaizo","aliases":["魔改造"],"description":"Literally meaning Demon Modification, Makaizo refers to building Umas for Tracks and Styles they have very low Aptitudes for.\nThe origin of the term is from the manga Plamo-Kyoshiro, where it was used to describe plastic models that were modified beyond recognition."}
+{"term":"Makaizo","aliases":["魔改造"],"description":"Literally meaning Demon Modification, Makaizo refers to building Umas for Tracks and Styles they have very low Aptitudes for.\nThe origin of the term is from the manga Plamo-Kyoshiro, where it was used to describe plastic models that were modified beyond recognition."},
+{"term":"Pure Passion","aliases":[],"description":"A status granted by Group Card events. While it is active, the Group Card can trigger Friendship Training on any facility she appears on. Lasts a few turns."},
+{"term":"Insight Fragment","aliases":["Fragment"],"description":"Grandmasters scenario resource. Training, resting, Recreation and racing give one Fragment, Friendship Training gives two. Each Fragment adds stat gain to related training, and pairs combine into Insight Crystals. Eight fill the Insight Tree and give Divine Wisdom."},
+{"term":"Divine Wisdom","aliases":[],"description":"Grandmasters scenario buff. Filling the Insight Tree gives a Divine Wisdom from one of the three Goddesses. Absorbing it grants a one-turn buff and raises that Goddess's Insight Lvl by 1."},
+{"term":"Insight Lvl","aliases":["Insight Level"],"description":"Each Goddess's level in Grandmasters, from 1 to 5, raised by absorbing her Divine Wisdom. Higher levels give permanent training bonuses. Lvl 4 on a Goddess unlocks the hint for her gold Wisdom skill before the Grandmasters race, and a combined Lvl 12 raises that hint to Lv3."}
 ]

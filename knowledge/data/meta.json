@@ -1,19 +1,19 @@
 {
  "source": "https://uma.guide",
  "server": "Global",
- "built": "2026-10-16T17:48:51+00:00",
+ "built": "2026-12-09T06:41:54+00:00",
  "chunks": {
-  "uma-data": "uma-data.C8tYgKDX.js",
+  "uma-data": "uma-data.1p4Fe5ES.js",
   "event-rewards-data": "event-rewards-data.Darsngho.js",
-  "jp-support-events": "jp-support-events.MJ4CLnW-.js",
-  "jp-dict-data": "jp-dict-data.Quyg9G6y.js"
+  "jp-support-events": "jp-support-events.DVFu0WlG.js",
+  "jp-dict-data": "jp-dict-data.CU_ejIXJ.js"
  },
  "counts": {
-  "umas": 109,
-  "cards": 262,
-  "skills": 954,
-  "races": 1254,
-  "glossary": 190
+  "umas": 118,
+  "cards": 283,
+  "skills": 1007,
+  "races": 1429,
+  "glossary": 195
  },
  "notes": [
   "Support effect values between listed levels are linear interpolations rounded down, as uma.guide shows them.",
