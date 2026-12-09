@@ -1261,24 +1261,41 @@ mod tests {
 
     #[test]
     fn scenario_changes_the_value_of_race_bonus() {
-        // Mean race bonus of the ten best friend cards, by scenario.
-        let top_race_bonus = |scenario: &str| {
+        // Marginal score gain from +15% Race Bonus on the exact same card, by scenario.
+        // Isolating a single card pair keeps the check independent of future card additions.
+        let race_bonus_gain = |scenario: &str| {
             let mut a = app_for(100601, Distance::Mile, Style::Pace);
             a.planner.plan.target = [1200, 800, 1000, 600, 900];
             a.planner.plan.scenario = scenario.into();
-            let picks = a.slot_candidates(5);
-            picks
-                .iter()
-                .take(10)
-                .map(|p| {
-                    a.kb.cards[&p.id]
-                        .effect(crate::knowledge::effect::RACE, 50)
-                        .unwrap_or(0)
-                })
-                .sum::<i32>()
+            let mut ctx = a.rank_context();
+            let base_id = 999_998;
+            let boosted_id = 999_999;
+            let mut low = ctx.friend[&30028].clone();
+            low.id = base_id;
+            low.race_bonus = 0.0;
+            let mut high = low.clone();
+            high.id = boosted_id;
+            high.race_bonus = 15.0;
+            let kind = ctx.kinds.get(&30028).cloned().unwrap_or_default();
+            let skills = ctx.card_skills.get(&30028).cloned().unwrap_or_default();
+            ctx.friend.clear();
+            ctx.friend.insert(base_id, low);
+            ctx.friend.insert(boosted_id, high);
+            ctx.kinds.insert(base_id, kind.clone());
+            ctx.kinds.insert(boosted_id, kind);
+            ctx.card_skills.insert(base_id, skills.clone());
+            ctx.card_skills.insert(boosted_id, skills);
+
+            let deck = a.rank_cache_key().2;
+            let picks = super::rank_slot(&ctx, &deck, 5);
+            let score_of = |id: u32| picks.iter().find(|p| p.id == id).unwrap().score;
+            score_of(boosted_id) - score_of(base_id)
         };
-        let (tb, ura) = (top_race_bonus("Trackblazer"), top_race_bonus("URA Finale"));
-        eprintln!("race bonus in the top 10: Trackblazer {tb}, URA {ura}");
+        let (tb, ura) = (
+            race_bonus_gain("Trackblazer"),
+            race_bonus_gain("URA Finale"),
+        );
+        eprintln!("+15% race bonus score gain: Trackblazer {tb:.2}, URA {ura:.2}");
         assert!(tb > ura, "race bonus counts for more in Trackblazer");
     }
 
