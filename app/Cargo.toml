@@ -1,6 +1,6 @@
 [package]
 name = "umayu"
-version = "0.7.1-beta"
+version = "0.8.2-beta"
 edition = "2024"
 description = "A desktop companion for an Uma Musume: Pretty Derby (Global) account: collection, career planner on the community meta, and a port of Moomoolator's race simulator"
 license = "GPL-3.0-or-later"

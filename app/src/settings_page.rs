@@ -90,7 +90,7 @@ impl SettingsPage {
 }
 
 /// User-facing application name and version label displayed across Settings UI surfaces.
-pub const APP_DISPLAY_VERSION: &str = "UmaYu 0.7.1_beta";
+pub const APP_DISPLAY_VERSION: &str = "UmaYu 0.8.2_beta";
 
 /// Target setting updated when a background folder picker completes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -10,8 +10,8 @@ body:
     id: version
     attributes:
       label: Version
-      description: Which release you're running (the zip's name, e.g. UmaYu-v0.7.1_beta.zip).
-      placeholder: v0.7.1_beta
+      description: Which release you're running (the zip's name, e.g. UmaYu-v0.8.2_beta.zip).
+      placeholder: v0.8.2_beta
     validations:
       required: true
   - type: textarea

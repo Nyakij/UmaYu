@@ -1818,7 +1818,7 @@ mod tests {
             ),
         ];
         let actual = build_load_payload(&setup, &umas);
-        let expected = fixture(include_str!("../../plan/race3d/fixtures/race_load_v1.json"));
+        let expected = fixture(include_str!("../tests/fixtures/race_load_v1.json"));
         assert_same_json(&actual, &expected, "race_load");
     }
 
@@ -1848,9 +1848,7 @@ mod tests {
             finish_time: 148.2,
         };
         let actual = trace_payload(&setup, &trace, 3);
-        let expected = fixture(include_str!(
-            "../../plan/race3d/fixtures/race_trace_v1.json"
-        ));
+        let expected = fixture(include_str!("../tests/fixtures/race_trace_v1.json"));
         assert_same_json(&actual, &expected, "race_trace");
     }
 
