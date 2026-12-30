@@ -175,11 +175,14 @@ mod imp {
         #[allow(dead_code)]
         fn GetDpiForWindow(hwnd: *mut c_void) -> u32;
         fn GetModuleHandleA(name: *const c_char) -> *mut c_void;
-        fn LoadLibraryA(name: *const c_char) -> *mut c_void;
-        fn LoadLibraryW(name: *const u16) -> *mut c_void;
+        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
         fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
         fn LocalFree(mem: *mut c_void) -> *mut c_void;
     }
+
+    /// `LOAD_LIBRARY_SEARCH_SYSTEM32`: resolve a bare library name against
+    /// `%SystemRoot%\System32` only, never the app folder, the working directory or `PATH`.
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
     /// `user32.dll`, resolved once per process; null only on an impossible failure.
     fn user32() -> *mut c_void {
@@ -304,8 +307,7 @@ mod imp {
         type GetDpiForMonitorFn =
             unsafe extern "system" fn(*mut c_void, c_int, *mut u32, *mut u32) -> i32;
         static SHCORE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let lib = *SHCORE.get_or_init(|| unsafe { LoadLibraryA(c"shcore.dll".as_ptr()) } as usize)
-            as *mut c_void;
+        let lib = *SHCORE.get_or_init(|| library("shcore.dll") as usize) as *mut c_void;
         if lib.is_null() {
             return 1.0;
         }
@@ -337,8 +339,7 @@ mod imp {
 
     /// `AdjustWindowRectEx(ForDpi)` frame insets for a client of `(width, height)`.
     fn frame_insets(hwnd: *mut c_void, width: i32, height: i32) -> [i32; 4] {
-        type AdjustForDpiFn =
-            unsafe extern "system" fn(*mut RECT, u32, c_int, u32, u32) -> c_int;
+        type AdjustForDpiFn = unsafe extern "system" fn(*mut RECT, u32, c_int, u32, u32) -> c_int;
         let style = window_long(hwnd, GWL_STYLE) as u32;
         let ex_style = ex_style(hwnd) as u32;
         let mut rect = RECT {
@@ -526,7 +527,7 @@ mod imp {
 
         // 2. DWM Window Corner Preference (Windows 11 hardware anti-aliased corners)
         let mut dwm_corners_applied = false;
-        let dwm = unsafe { LoadLibraryA(c"dwmapi.dll".as_ptr()) };
+        let dwm = library("dwmapi.dll");
         if !dwm.is_null() {
             type DwmSetWindowAttributeFn =
                 unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32;
@@ -551,7 +552,7 @@ mod imp {
 
         // 3. Fallback OS-level shape clipping via SetWindowRgn for Windows 10
         if !dwm_corners_applied && w > 0 && h > 0 && radius_px > 0 {
-            let gdi32 = unsafe { LoadLibraryA(c"gdi32.dll".as_ptr()) };
+            let gdi32 = library("gdi32.dll");
             if !gdi32.is_null() {
                 type CreateRoundRectRgnFn = unsafe extern "system" fn(
                     c_int,
@@ -594,7 +595,8 @@ mod imp {
     pub fn is_window_revealed(hwnd: Hwnd) -> bool {
         unsafe {
             let h = hwnd as *mut c_void;
-            if hwnd == 0 || IsWindow(h) == FALSE || IsWindowVisible(h) == FALSE || IsIconic(h) != 0 {
+            if hwnd == 0 || IsWindow(h) == FALSE || IsWindowVisible(h) == FALSE || IsIconic(h) != 0
+            {
                 return false;
             }
             let ex = ex_style(h);
@@ -695,8 +697,7 @@ mod imp {
         if hwnd == 0 || !is_window(hwnd) {
             return None;
         }
-        let monitor =
-            unsafe { MonitorFromWindow(hwnd as *mut c_void, MONITOR_DEFAULTTONEAREST) };
+        let monitor = unsafe { MonitorFromWindow(hwnd as *mut c_void, MONITOR_DEFAULTTONEAREST) };
         monitor_info(monitor).map(|m| m.device_name)
     }
 
@@ -881,11 +882,19 @@ mod imp {
         }
     }
 
-    /// A library loaded once per process; null when it cannot be loaded. `LoadLibraryW` takes the
-    /// UTF-16 path [`wide`] builds — `LoadLibraryA` would read the first letter only.
+    /// A library loaded once per process; null when it cannot be loaded. The name is taken as
+    /// UTF-16 ([`wide`]) and resolved by `LoadLibraryExW` with
+    /// `LOAD_LIBRARY_SEARCH_SYSTEM32`, so the app folder and the working directory never answer
+    /// for a system DLL — a planted `crypt32.dll` would otherwise win every DPAPI call.
     fn load_once(cell: &'static std::sync::OnceLock<usize>, name: &str) -> *mut c_void {
         let path = wide(name);
-        *cell.get_or_init(|| unsafe { LoadLibraryW(path.as_ptr()) } as usize) as *mut c_void
+        *cell.get_or_init(|| unsafe {
+            LoadLibraryExW(
+                path.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        } as usize) as *mut c_void
     }
 
     /// `advapi32.dll`, the registry API.
@@ -903,6 +912,10 @@ mod imp {
     /// Any other library by name, loaded once per process and kept for the process's life:
     /// `crypt32.dll` (DPAPI), `winhttp.dll` (the Claude transport) and whatever else the
     /// security modules resolve their entry points from.
+    ///
+    /// The system search flag is not optional: a bare `LoadLibraryW("crypt32.dll")` resolves
+    /// against the app folder, the working directory and `PATH` first, so a DLL planted next to
+    /// `UmaYu.exe` would answer every `CryptProtectData` call the gate and the AI keys make.
     pub fn library(name: &str) -> *mut c_void {
         static LIBS: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
         let mut libs = LIBS.lock().unwrap_or_else(|p| p.into_inner());
@@ -910,7 +923,13 @@ mod imp {
             return *handle as *mut c_void;
         }
         let path = wide(name);
-        let handle = unsafe { LoadLibraryW(path.as_ptr()) } as usize;
+        let handle = unsafe {
+            LoadLibraryExW(
+                path.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        } as usize;
         libs.push((name.to_string(), handle));
         handle as *mut c_void
     }
@@ -1050,7 +1069,8 @@ mod imp {
         let api = reg_api()?;
         let key = wide(sub_key);
         let mut handle = 0usize;
-        let opened = unsafe { (api.open)(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_READ, &mut handle) };
+        let opened =
+            unsafe { (api.open)(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_READ, &mut handle) };
         if opened == ERROR_FILE_NOT_FOUND {
             return Ok(None);
         }
@@ -1103,7 +1123,8 @@ mod imp {
         let api = reg_api()?;
         let key = wide(sub_key);
         let mut handle = 0usize;
-        let opened = unsafe { (api.open)(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_WRITE, &mut handle) };
+        let opened =
+            unsafe { (api.open)(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_WRITE, &mut handle) };
         if opened == ERROR_FILE_NOT_FOUND {
             return Ok(());
         }
@@ -1141,7 +1162,9 @@ mod imp {
 
     /// The startup command registered for this user; `None` when there is no entry.
     pub fn startup_registry_read() -> Option<String> {
-        let data = reg_read(STARTUP_RUN_KEY, STARTUP_VALUE_NAME).ok().flatten()?;
+        let data = reg_read(STARTUP_RUN_KEY, STARTUP_VALUE_NAME)
+            .ok()
+            .flatten()?;
         let units: Vec<u16> = data
             .chunks_exact(2)
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
@@ -1154,7 +1177,11 @@ mod imp {
     /// Registers `exe` to open hidden in the tray at Windows login, replacing any previous entry.
     /// Per-user (`HKCU`), so it never asks for elevation.
     pub fn startup_registry_set(exe: &std::path::Path) -> Result<(), String> {
-        reg_set_string(STARTUP_RUN_KEY, STARTUP_VALUE_NAME, &super::startup_command(exe))
+        reg_set_string(
+            STARTUP_RUN_KEY,
+            STARTUP_VALUE_NAME,
+            &super::startup_command(exe),
+        )
     }
 
     /// Removes the startup entry; an entry that is already gone is a success.
@@ -1175,13 +1202,16 @@ mod imp {
     // -----------------------------------------------------------------------
     // Secrets at rest: DPAPI (`crypt32.dll`) inside Windows Credential Manager
     // (`advapi32.dll`). Nothing here ever writes a plaintext secret to disk.
+    //
+    // DPAPI binds a blob to the current Windows account: another account, another machine or a
+    // copied `settings.json` cannot open it. It does **not** separate two processes running as the
+    // same user, so the gate's `TEST` token is an activation switch rather than a boundary against
+    // same-user software.
 
     /// `CRYPTPROTECT_UI_FORBIDDEN`: never show a prompt; fail instead of blocking a worker.
     const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
     /// `CRED_TYPE_GENERIC`: an application's own opaque blob.
     const CRED_TYPE_GENERIC: u32 = 1;
-    /// `CRED_PERSIST_LOCAL_MACHINE`: the credential travels with this machine, per user.
-    const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
     /// The Win32 error for a credential that is not in the vault.
     const ERROR_NOT_FOUND: i32 = 1168;
 
@@ -1269,7 +1299,12 @@ mod imp {
             if write.is_null() || read.is_null() || delete.is_null() || free.is_null() {
                 return Err("the Windows Credential Manager is unavailable (advapi32.dll)".into());
             }
-            Ok((write as usize, read as usize, delete as usize, free as usize))
+            Ok((
+                write as usize,
+                read as usize,
+                delete as usize,
+                free as usize,
+            ))
         });
         let (write, read, delete, free) = resolved.as_ref().map_err(Clone::clone)?;
         Ok(unsafe {
@@ -1282,18 +1317,52 @@ mod imp {
         })
     }
 
+    /// Overwrite `bytes` in a way the optimizer cannot drop.
+    fn zeroize(bytes: &mut [u8]) {
+        for byte in bytes.iter_mut() {
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Copy a DPAPI result out, overwrite it in place and release it.
+    ///
+    /// The plaintext is an AI provider key (or the gate's payload) and must not survive in a
+    /// freed heap block, so it is wiped before `LocalFree`; a null or empty result is refused
+    /// rather than read as a zero-length slice.
+    fn take_secret(out: DataBlob) -> Option<Vec<u8>> {
+        if out.pb_data.is_null() {
+            return None;
+        }
+        let length = usize::try_from(out.cb_data).unwrap_or(0);
+        let secret = (length > 0)
+            .then(|| unsafe { std::slice::from_raw_parts(out.pb_data, length) }.to_vec());
+        for index in 0..length {
+            unsafe { std::ptr::write_volatile(out.pb_data.add(index), 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        local_free(out.pb_data as *mut c_void);
+        secret
+    }
+
     /// Encrypts `plain` for the current Windows user only, bound to `entropy`: another user
     /// (or another app on this user) cannot decrypt the result.
     pub fn protect_secret(plain: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
         let (protect, _) = crypt_api()?;
         let mut input = plain.to_vec();
         let mut salt = entropy.to_vec();
+        let Ok(input_len) = u32::try_from(input.len()) else {
+            return Err("the secret is too large to seal".into());
+        };
+        let Ok(salt_len) = u32::try_from(salt.len()) else {
+            return Err("the DPAPI entropy is too large".into());
+        };
         let in_blob = DataBlob {
-            cb_data: input.len() as u32,
+            cb_data: input_len,
             pb_data: input.as_mut_ptr(),
         };
         let salt_blob = DataBlob {
-            cb_data: salt.len() as u32,
+            cb_data: salt_len,
             pb_data: salt.as_mut_ptr(),
         };
         let mut out = DataBlob {
@@ -1311,30 +1380,37 @@ mod imp {
                 &mut out,
             )
         };
-        input.fill(0);
-        salt.fill(0);
+        zeroize(&mut input);
+        zeroize(&mut salt);
         if ok == FALSE {
             return Err(format!(
                 "DPAPI could not encrypt the secret (code {})",
                 std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
             ));
         }
-        let blob = unsafe { std::slice::from_raw_parts(out.pb_data, out.cb_data as usize) }.to_vec();
-        local_free(out.pb_data as *mut c_void);
-        Ok(blob)
+        take_secret(out).ok_or_else(|| "DPAPI answered with an empty blob".to_string())
     }
 
     /// Decrypts a blob [`protect_secret`] produced, for this Windows user.
     pub fn unprotect_secret(blob: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
         let (_, unprotect) = crypt_api()?;
+        if blob.is_empty() {
+            return Err("empty DPAPI blob".into());
+        }
         let mut input = blob.to_vec();
         let mut salt = entropy.to_vec();
+        let Ok(input_len) = u32::try_from(input.len()) else {
+            return Err("the DPAPI blob is too large to open".into());
+        };
+        let Ok(salt_len) = u32::try_from(salt.len()) else {
+            return Err("the DPAPI entropy is too large".into());
+        };
         let in_blob = DataBlob {
-            cb_data: input.len() as u32,
+            cb_data: input_len,
             pb_data: input.as_mut_ptr(),
         };
         let salt_blob = DataBlob {
-            cb_data: salt.len() as u32,
+            cb_data: salt_len,
             pb_data: salt.as_mut_ptr(),
         };
         let mut out = DataBlob {
@@ -1352,46 +1428,18 @@ mod imp {
                 &mut out,
             )
         };
-        input.fill(0);
-        salt.fill(0);
+        zeroize(&mut input);
+        zeroize(&mut salt);
         if ok == FALSE {
             return Err("this PC could not decrypt the stored secret".to_string());
         }
-        let plain =
-            unsafe { std::slice::from_raw_parts(out.pb_data, out.cb_data as usize) }.to_vec();
-        local_free(out.pb_data as *mut c_void);
-        Ok(plain)
+        take_secret(out).ok_or_else(|| "DPAPI answered with an empty secret".to_string())
     }
 
-    /// Stores (or replaces) one generic credential: `secret` is the raw blob Windows keeps.
-    pub fn credential_write(target: &str, user: &str, secret: &[u8]) -> Result<(), String> {
-        let (write, _, _, _) = cred_api()?;
-        let mut target_w = wide(target);
-        let mut user_w = wide(user);
-        let mut blob = secret.to_vec();
-        let record = CredentialW {
-            flags: 0,
-            kind: CRED_TYPE_GENERIC,
-            target_name: target_w.as_mut_ptr(),
-            comment: std::ptr::null_mut(),
-            last_written: [0; 2],
-            blob_size: blob.len() as u32,
-            blob: blob.as_mut_ptr(),
-            persist: CRED_PERSIST_LOCAL_MACHINE,
-            attribute_count: 0,
-            attributes: std::ptr::null_mut(),
-            target_alias: std::ptr::null_mut(),
-            user_name: user_w.as_mut_ptr(),
-        };
-        let ok = unsafe { (write)(&record, 0) };
-        blob.fill(0);
-        if ok == FALSE {
-            return Err(format!(
-                "Windows Credential Manager refused the key (code {})",
-                std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-            ));
-        }
-        Ok(())
+    /// Legacy Credential Manager writer kept unused after migrating secrets to `vault.dat`.
+    #[allow(dead_code)]
+    pub fn credential_write(_target: &str, _user: &str, _secret: &[u8]) -> Result<(), String> {
+        Err("Legacy Credential Manager writes are deprecated; use secret_vault.".into())
     }
 
     /// The blob stored under `target`; `Ok(None)` when there is no such credential.
@@ -1414,8 +1462,15 @@ mod imp {
             return Ok(None);
         }
         let record = unsafe { &*out };
-        let blob = unsafe { std::slice::from_raw_parts(record.blob, record.blob_size as usize) }
-            .to_vec();
+        let size = usize::try_from(record.blob_size).unwrap_or(0);
+        let blob = (size > 0)
+            .then(|| unsafe { std::slice::from_raw_parts(record.blob, size) }.to_vec())
+            .unwrap_or_default();
+        // The record Windows allocated still holds the raw key: wipe it before releasing it.
+        for index in 0..size {
+            unsafe { std::ptr::write_volatile(record.blob.add(index), 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         unsafe { (free)(out as *mut c_void) };
         Ok(Some(blob))
     }
@@ -1443,7 +1498,8 @@ mod imp {
         if lib.is_null() {
             return;
         }
-        let proc = unsafe { GetProcAddress(lib, c"SetCurrentProcessExplicitAppUserModelID".as_ptr()) };
+        let proc =
+            unsafe { GetProcAddress(lib, c"SetCurrentProcessExplicitAppUserModelID".as_ptr()) };
         if proc.is_null() {
             return;
         }
@@ -1518,12 +1574,865 @@ mod imp {
     const SE_FILE_OBJECT: i32 = 1;
     /// `DACL_SECURITY_INFORMATION`: re-write only the discretionary ACL.
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
-    /// `D:P(A;OICI;FA;;;OW)`: a protected ACL that grants full access to the object's owner only,
-    /// inherited by everything created inside a folder. `OW` is Owner Rights, so this holds for
-    /// whichever account owns `%APPDATA%\UmaYu\…` without hard-coding a SID.
+    /// `PROTECTED_DACL_SECURITY_INFORMATION`: block ACE inheritance from the parent folder.
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    /// `D:P(A;OICI;FA;;;OW)`: fallback Owner-Rights ACL used only if user SID lookup fails.
     const OWNER_ONLY_SDDL: &str = "D:P(A;OICI;FA;;;OW)";
-    /// The same, for a single file (no inheritance flags).
+    /// Fallback Owner-Rights ACL for a single file (no inheritance flags).
     const OWNER_ONLY_FILE_SDDL: &str = "D:P(A;;FA;;;OW)";
+    /// Block size required by Win32 `CryptProtectMemory` / `CryptUnprotectMemory`.
+    pub const CRYPTPROTECTMEMORY_BLOCK_SIZE: usize = 16;
+    /// `CRYPTPROTECTMEMORY_SAME_PROCESS`: only this process can unseal the RAM block.
+    const CRYPTPROTECTMEMORY_SAME_PROCESS: u32 = 0;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const CREATE_NEW: u32 = 1;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    const REPLACEFILE_WRITE_THROUGH: u32 = 0x1;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_SHARING_VIOLATION: u32 = 32;
+    const ERROR_LOCK_VIOLATION: u32 = 33;
+    const BCRYPT_ALG_HANDLE_HMAC_FLAG: u32 = 0x0000_0008;
+    const BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION: u32 = 1;
+    const DURABLE_REPLACE_RETRY_DELAYS_MS: [u64; 5] = [15, 30, 60, 120, 240];
+    const KDF_ITERATIONS_MIN: u32 = 100_000;
+    const KDF_ITERATIONS_MAX: u32 = 2_000_000;
+
+    static DURABLE_TMP_COUNTER: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenUser {
+        user: SidAndAttributes,
+    }
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: c_int,
+    }
+
+    #[repr(C)]
+    struct BCryptAuthenticatedCipherModeInfo {
+        cb_size: u32,
+        dw_info_version: u32,
+        pb_nonce: *mut u8,
+        cb_nonce: u32,
+        pb_auth_data: *mut u8,
+        cb_auth_data: u32,
+        pb_tag: *mut u8,
+        cb_tag: u32,
+        pb_mac_context: *mut u8,
+        cb_mac_context: u32,
+        cb_aad: u32,
+        cb_data: u64,
+        dw_flags: u32,
+    }
+
+    struct RawHandleGuard(*mut c_void);
+
+    impl Drop for RawHandleGuard {
+        fn drop(&mut self) {
+            if self.0.is_null() {
+                return;
+            }
+            type CloseHandleFn = unsafe extern "system" fn(*mut c_void) -> c_int;
+            let proc = symbol(library("kernel32.dll"), "CloseHandle");
+            if !proc.is_null() {
+                let close: CloseHandleFn = unsafe { std::mem::transmute(proc) };
+                unsafe { close(self.0) };
+            }
+        }
+    }
+
+    struct SecurityDescriptorGuard(*mut c_void);
+
+    impl Drop for SecurityDescriptorGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                local_free(self.0);
+            }
+        }
+    }
+
+    struct AlgHandle(*mut c_void);
+
+    impl Drop for AlgHandle {
+        fn drop(&mut self) {
+            if self.0.is_null() {
+                return;
+            }
+            type BCryptCloseAlgFn = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+            let proc = symbol(library("bcrypt.dll"), "BCryptCloseAlgorithmProvider");
+            if !proc.is_null() {
+                let close: BCryptCloseAlgFn = unsafe { std::mem::transmute(proc) };
+                unsafe { close(self.0, 0) };
+            }
+        }
+    }
+
+    struct KeyHandle(*mut c_void);
+
+    impl Drop for KeyHandle {
+        fn drop(&mut self) {
+            if self.0.is_null() {
+                return;
+            }
+            type BCryptDestroyKeyFn = unsafe extern "system" fn(*mut c_void) -> i32;
+            let proc = symbol(library("bcrypt.dll"), "BCryptDestroyKey");
+            if !proc.is_null() {
+                let destroy: BCryptDestroyKeyFn = unsafe { std::mem::transmute(proc) };
+                unsafe { destroy(self.0) };
+            }
+        }
+    }
+
+    struct WipedVec(Vec<u8>);
+
+    impl Drop for WipedVec {
+        fn drop(&mut self) {
+            wipe_bytes(&mut self.0);
+        }
+    }
+
+    struct AesKeyHandle {
+        key: KeyHandle,
+        // Destroy key handle before wiping the backing CNG key object buffer.
+        _obj: WipedVec,
+        _alg: AlgHandle,
+    }
+
+    /// Best-effort volatile wipe of initialized bytes in `buf`.
+    pub fn wipe_bytes(buf: &mut [u8]) {
+        if buf.is_empty() {
+            return;
+        }
+        for byte in buf {
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Best-effort volatile wipe of both live bytes and spare capacity in `secret`.
+    pub fn wipe_string(secret: &mut String) {
+        let mut bytes = std::mem::take(secret).into_bytes();
+        wipe_bytes(&mut bytes);
+        let spare = bytes.spare_capacity_mut();
+        if !spare.is_empty() {
+            for slot in spare {
+                unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0) };
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Encrypts a `CRYPTPROTECTMEMORY_BLOCK_SIZE`-aligned buffer in place for this process only.
+    pub fn protect_memory(buf: &mut [u8]) -> Result<(), String> {
+        type CryptProtectMemoryFn = unsafe extern "system" fn(*mut c_void, u32, u32) -> c_int;
+        let len = u32::try_from(buf.len()).map_err(|_| "buffer exceeds RAM sealing limit")?;
+        if len == 0 || !buf.len().is_multiple_of(CRYPTPROTECTMEMORY_BLOCK_SIZE) {
+            return Err("RAM sealing buffer must be a positive multiple of 16 bytes".into());
+        }
+        let proc = symbol(library("crypt32.dll"), "CryptProtectMemory");
+        if proc.is_null() {
+            return Err("CryptProtectMemory is unavailable".into());
+        }
+        let protect: CryptProtectMemoryFn = unsafe { std::mem::transmute(proc) };
+        let ok = unsafe {
+            protect(
+                buf.as_mut_ptr() as *mut c_void,
+                len,
+                CRYPTPROTECTMEMORY_SAME_PROCESS,
+            )
+        };
+        if ok == FALSE {
+            return Err("CryptProtectMemory failed to seal data in RAM".into());
+        }
+        Ok(())
+    }
+
+    /// Decrypts a buffer previously sealed by [`protect_memory`].
+    pub fn unprotect_memory(buf: &mut [u8]) -> Result<(), String> {
+        type CryptUnprotectMemoryFn = unsafe extern "system" fn(*mut c_void, u32, u32) -> c_int;
+        let len = u32::try_from(buf.len()).map_err(|_| "buffer exceeds RAM sealing limit")?;
+        if len == 0 || !buf.len().is_multiple_of(CRYPTPROTECTMEMORY_BLOCK_SIZE) {
+            return Err("RAM sealing buffer must be a positive multiple of 16 bytes".into());
+        }
+        let proc = symbol(library("crypt32.dll"), "CryptUnprotectMemory");
+        if proc.is_null() {
+            return Err("CryptUnprotectMemory is unavailable".into());
+        }
+        let unprotect: CryptUnprotectMemoryFn = unsafe { std::mem::transmute(proc) };
+        let ok = unsafe {
+            unprotect(
+                buf.as_mut_ptr() as *mut c_void,
+                len,
+                CRYPTPROTECTMEMORY_SAME_PROCESS,
+            )
+        };
+        if ok == FALSE {
+            return Err("CryptUnprotectMemory failed to unseal data in RAM".into());
+        }
+        Ok(())
+    }
+
+    /// Best-effort `VirtualLock` to discourage paging sealed secrets to `pagefile.sys`.
+    pub fn virtual_lock(ptr: *const u8, len: usize) -> bool {
+        if ptr.is_null() || len == 0 {
+            return false;
+        }
+        type VirtualLockFn = unsafe extern "system" fn(*const c_void, usize) -> c_int;
+        let proc = symbol(library("kernel32.dll"), "VirtualLock");
+        if proc.is_null() {
+            return false;
+        }
+        let lock: VirtualLockFn = unsafe { std::mem::transmute(proc) };
+        unsafe { lock(ptr as *const c_void, len) != FALSE }
+    }
+
+    /// Releases pages previously locked with [`virtual_lock`].
+    pub fn virtual_unlock(ptr: *const u8, len: usize) {
+        if ptr.is_null() || len == 0 {
+            return;
+        }
+        type VirtualUnlockFn = unsafe extern "system" fn(*const c_void, usize) -> c_int;
+        let proc = symbol(library("kernel32.dll"), "VirtualUnlock");
+        if proc.is_null() {
+            return;
+        }
+        let unlock: VirtualUnlockFn = unsafe { std::mem::transmute(proc) };
+        unsafe { unlock(ptr as *const c_void, len) };
+    }
+
+    /// Resolves the current Windows user's SID string (e.g. `S-1-5-21-...`).
+    pub fn current_user_sid() -> Option<String> {
+        type GetCurrentProcessFn = unsafe extern "system" fn() -> *mut c_void;
+        type OpenProcessTokenFn =
+            unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> c_int;
+        type GetTokenInformationFn =
+            unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut u32) -> c_int;
+        type ConvertSidToStringSidWFn =
+            unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> c_int;
+
+        let k32 = library("kernel32.dll");
+        let adv = advapi32();
+        let current_proc = symbol(k32, "GetCurrentProcess");
+        let open_token_proc = symbol(adv, "OpenProcessToken");
+        let get_info_proc = symbol(adv, "GetTokenInformation");
+        let convert_sid_proc = symbol(adv, "ConvertSidToStringSidW");
+        if current_proc.is_null()
+            || open_token_proc.is_null()
+            || get_info_proc.is_null()
+            || convert_sid_proc.is_null()
+        {
+            return None;
+        }
+        let get_current_process: GetCurrentProcessFn =
+            unsafe { std::mem::transmute(current_proc) };
+        let open_token: OpenProcessTokenFn = unsafe { std::mem::transmute(open_token_proc) };
+        let get_info: GetTokenInformationFn = unsafe { std::mem::transmute(get_info_proc) };
+        let convert_sid: ConvertSidToStringSidWFn =
+            unsafe { std::mem::transmute(convert_sid_proc) };
+
+        let mut token: *mut c_void = std::ptr::null_mut();
+        if unsafe { open_token(get_current_process(), TOKEN_QUERY, &mut token) } == FALSE
+            || token.is_null()
+        {
+            return None;
+        }
+        let _token_guard = RawHandleGuard(token);
+
+        let mut needed = 0u32;
+        unsafe {
+            get_info(
+                token,
+                TOKEN_USER_CLASS,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+        }
+        if needed == 0 {
+            return None;
+        }
+        let word_size = std::mem::size_of::<usize>();
+        let mut buffer = vec![0usize; (needed as usize).div_ceil(word_size)];
+        let buf_bytes = u32::try_from(buffer.len().checked_mul(word_size)?).ok()?;
+        let ok = unsafe {
+            get_info(
+                token,
+                TOKEN_USER_CLASS,
+                buffer.as_mut_ptr() as *mut c_void,
+                buf_bytes,
+                &mut needed,
+            )
+        };
+        if ok == FALSE || (needed as usize) < std::mem::size_of::<TokenUser>() {
+            return None;
+        }
+        let token_user = unsafe { &*(buffer.as_ptr() as *const TokenUser) };
+        let mut sid_wide: *mut u16 = std::ptr::null_mut();
+        if unsafe { convert_sid(token_user.user.sid, &mut sid_wide) } == FALSE
+            || sid_wide.is_null()
+        {
+            return None;
+        }
+        let mut len = 0usize;
+        let text = unsafe {
+            while *sid_wide.add(len) != 0 {
+                len += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(sid_wide, len))
+        };
+        local_free(sid_wide as *mut c_void);
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    /// Builds an owner-only protected SDDL pinned to the current user's SID (not `OW`, which
+    /// grants access to `BUILTIN\Administrators` when running elevated under UAC).
+    fn owner_only_sddl(inherit_children: bool) -> String {
+        if let Some(sid) = current_user_sid() {
+            let flags = if inherit_children { "OICI" } else { "" };
+            format!("D:P(A;{flags};FA;;;{sid})")
+        } else if inherit_children {
+            OWNER_ONLY_SDDL.to_string()
+        } else {
+            OWNER_ONLY_FILE_SDDL.to_string()
+        }
+    }
+
+    fn open_bcrypt_alg(name: &str, flags: u32) -> Result<AlgHandle, String> {
+        type OpenAlgFn =
+            unsafe extern "system" fn(*mut *mut c_void, *const u16, *const u16, u32) -> i32;
+        let proc = symbol(library("bcrypt.dll"), "BCryptOpenAlgorithmProvider");
+        if proc.is_null() {
+            return Err("bcrypt.dll is missing BCryptOpenAlgorithmProvider".into());
+        }
+        let open: OpenAlgFn = unsafe { std::mem::transmute(proc) };
+        let name_w = wide(name);
+        let mut alg: *mut c_void = std::ptr::null_mut();
+        let status = unsafe { open(&mut alg, name_w.as_ptr(), std::ptr::null(), flags) };
+        if status < 0 || alg.is_null() {
+            return Err(format!(
+                "BCryptOpenAlgorithmProvider({name}) failed (0x{status:08x})"
+            ));
+        }
+        Ok(AlgHandle(alg))
+    }
+
+    fn bcrypt_u32_property(alg: &AlgHandle, prop: &str) -> Result<u32, String> {
+        type GetPropFn =
+            unsafe extern "system" fn(*mut c_void, *const u16, *mut u8, u32, *mut u32, u32) -> i32;
+        let proc = symbol(library("bcrypt.dll"), "BCryptGetProperty");
+        if proc.is_null() {
+            return Err("bcrypt.dll is missing BCryptGetProperty".into());
+        }
+        let get_prop: GetPropFn = unsafe { std::mem::transmute(proc) };
+        let prop_w = wide(prop);
+        let mut value = 0u32;
+        let mut copied = 0u32;
+        let status = unsafe {
+            get_prop(
+                alg.0,
+                prop_w.as_ptr(),
+                &mut value as *mut u32 as *mut u8,
+                std::mem::size_of::<u32>() as u32,
+                &mut copied,
+                0,
+            )
+        };
+        if status < 0 {
+            return Err(format!("BCryptGetProperty({prop}) failed (0x{status:08x})"));
+        }
+        Ok(value)
+    }
+
+    /// Derives a key with Windows CNG `BCryptDeriveKeyPBKDF2` (HMAC-SHA256).
+    pub fn pbkdf2_hmac_sha256(
+        password: &[u8],
+        salt: &[u8],
+        iterations: u32,
+        out: &mut [u8],
+    ) -> Result<(), String> {
+        if !(KDF_ITERATIONS_MIN..=KDF_ITERATIONS_MAX).contains(&iterations) || out.is_empty() {
+            return Err("Invalid PBKDF2 key derivation parameters".into());
+        }
+        type Pbkdf2Fn = unsafe extern "system" fn(
+            *mut c_void,
+            *const u8,
+            u32,
+            *const u8,
+            u32,
+            u64,
+            *mut u8,
+            u32,
+            u32,
+        ) -> i32;
+        let proc = symbol(library("bcrypt.dll"), "BCryptDeriveKeyPBKDF2");
+        if proc.is_null() {
+            return Err("bcrypt.dll is missing BCryptDeriveKeyPBKDF2".into());
+        }
+        let derive: Pbkdf2Fn = unsafe { std::mem::transmute(proc) };
+        let alg = open_bcrypt_alg("SHA256", BCRYPT_ALG_HANDLE_HMAC_FLAG)?;
+        let pass_len = u32::try_from(password.len()).map_err(|_| "passphrase too long")?;
+        let salt_len = u32::try_from(salt.len()).map_err(|_| "salt too long")?;
+        let out_len = u32::try_from(out.len()).map_err(|_| "derived key too long")?;
+        let status = unsafe {
+            derive(
+                alg.0,
+                password.as_ptr(),
+                pass_len,
+                salt.as_ptr(),
+                salt_len,
+                u64::from(iterations),
+                out.as_mut_ptr(),
+                out_len,
+                0,
+            )
+        };
+        if status < 0 {
+            wipe_bytes(out);
+            return Err(format!("BCryptDeriveKeyPBKDF2 failed (0x{status:08x})"));
+        }
+        Ok(())
+    }
+
+    fn open_aes_gcm_key(key: &[u8; 32]) -> Result<AesKeyHandle, String> {
+        type SetPropFn =
+            unsafe extern "system" fn(*mut c_void, *const u16, *const u8, u32, u32) -> i32;
+        type GenKeyFn = unsafe extern "system" fn(
+            *mut c_void,
+            *mut *mut c_void,
+            *mut u8,
+            u32,
+            *const u8,
+            u32,
+            u32,
+        ) -> i32;
+        let lib = library("bcrypt.dll");
+        let set_proc = symbol(lib, "BCryptSetProperty");
+        let gen_proc = symbol(lib, "BCryptGenerateSymmetricKey");
+        if set_proc.is_null() || gen_proc.is_null() {
+            return Err("bcrypt.dll is missing AES-GCM entry points".into());
+        }
+        let set_prop: SetPropFn = unsafe { std::mem::transmute(set_proc) };
+        let gen_key: GenKeyFn = unsafe { std::mem::transmute(gen_proc) };
+        let alg = open_bcrypt_alg("AES", 0)?;
+        let prop_w = wide("ChainingMode");
+        let chain_w = wide("ChainingModeGCM");
+        let chain_bytes = u32::try_from(chain_w.len().saturating_mul(2))
+            .map_err(|_| "chaining mode too large")?;
+        let status = unsafe {
+            set_prop(
+                alg.0,
+                prop_w.as_ptr(),
+                chain_w.as_ptr() as *const u8,
+                chain_bytes,
+                0,
+            )
+        };
+        if status < 0 {
+            return Err(format!("could not enable AES-GCM mode (0x{status:08x})"));
+        }
+        let obj_len = bcrypt_u32_property(&alg, "ObjectLength")?;
+        let mut obj = vec![0u8; obj_len as usize];
+        let mut hkey: *mut c_void = std::ptr::null_mut();
+        let status = unsafe {
+            gen_key(
+                alg.0,
+                &mut hkey,
+                obj.as_mut_ptr(),
+                obj_len,
+                key.as_ptr(),
+                key.len() as u32,
+                0,
+            )
+        };
+        if status < 0 || hkey.is_null() {
+            wipe_bytes(&mut obj);
+            return Err(format!(
+                "BCryptGenerateSymmetricKey failed (0x{status:08x})"
+            ));
+        }
+        Ok(AesKeyHandle {
+            key: KeyHandle(hkey),
+            _obj: WipedVec(obj),
+            _alg: alg,
+        })
+    }
+
+    fn gcm_info(
+        nonce: &mut [u8],
+        tag: &mut [u8],
+        aad: &mut [u8],
+    ) -> Result<BCryptAuthenticatedCipherModeInfo, String> {
+        let (pb_auth_data, cb_auth_data) = if aad.is_empty() {
+            (std::ptr::null_mut(), 0)
+        } else {
+            let len = u32::try_from(aad.len()).map_err(|_| "AAD too large")?;
+            (aad.as_mut_ptr(), len)
+        };
+        Ok(BCryptAuthenticatedCipherModeInfo {
+            cb_size: std::mem::size_of::<BCryptAuthenticatedCipherModeInfo>() as u32,
+            dw_info_version: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
+            pb_nonce: nonce.as_mut_ptr(),
+            cb_nonce: u32::try_from(nonce.len()).map_err(|_| "nonce too large")?,
+            pb_auth_data,
+            cb_auth_data,
+            pb_tag: tag.as_mut_ptr(),
+            cb_tag: u32::try_from(tag.len()).map_err(|_| "tag too large")?,
+            pb_mac_context: std::ptr::null_mut(),
+            cb_mac_context: 0,
+            cb_aad: 0,
+            cb_data: 0,
+            dw_flags: 0,
+        })
+    }
+
+    /// Encrypts `plaintext` with AES-256-GCM via Windows CNG, returning `(ciphertext, tag)`.
+    pub fn aes256_gcm_encrypt(
+        key: &[u8; 32],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<(Vec<u8>, [u8; 16]), String> {
+        type EncryptFn = unsafe extern "system" fn(
+            *mut c_void,
+            *const u8,
+            u32,
+            *mut c_void,
+            *mut u8,
+            u32,
+            *mut u8,
+            u32,
+            *mut u32,
+            u32,
+        ) -> i32;
+        let proc = symbol(library("bcrypt.dll"), "BCryptEncrypt");
+        if proc.is_null() {
+            return Err("bcrypt.dll is missing BCryptEncrypt".into());
+        }
+        let encrypt: EncryptFn = unsafe { std::mem::transmute(proc) };
+        let plain_len = u32::try_from(plaintext.len()).map_err(|_| "plaintext too large")?;
+        let aes = open_aes_gcm_key(key)?;
+        let mut nonce_buf = *nonce;
+        let mut tag = [0u8; 16];
+        let mut aad_buf = aad.to_vec();
+        let mut info = gcm_info(&mut nonce_buf, &mut tag, &mut aad_buf)?;
+        let mut ciphertext = vec![0u8; plaintext.len().max(1)];
+        let cipher_cap = u32::try_from(ciphertext.len()).map_err(|_| "ciphertext too large")?;
+        let mut written = 0u32;
+        let status = unsafe {
+            encrypt(
+                aes.key.0,
+                plaintext.as_ptr(),
+                plain_len,
+                (&mut info as *mut BCryptAuthenticatedCipherModeInfo) as *mut c_void,
+                std::ptr::null_mut(),
+                0,
+                ciphertext.as_mut_ptr(),
+                cipher_cap,
+                &mut written,
+                0,
+            )
+        };
+        if status < 0 {
+            return Err(format!("AES-256-GCM encryption failed (0x{status:08x})"));
+        }
+        ciphertext.truncate(written as usize);
+        Ok((ciphertext, tag))
+    }
+
+    /// Decrypts `ciphertext` with AES-256-GCM via Windows CNG, verifying `tag` and `aad`.
+    pub fn aes256_gcm_decrypt(
+        key: &[u8; 32],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        ciphertext: &[u8],
+        tag: &[u8; 16],
+    ) -> Result<Vec<u8>, String> {
+        type DecryptFn = unsafe extern "system" fn(
+            *mut c_void,
+            *const u8,
+            u32,
+            *mut c_void,
+            *mut u8,
+            u32,
+            *mut u8,
+            u32,
+            *mut u32,
+            u32,
+        ) -> i32;
+        let proc = symbol(library("bcrypt.dll"), "BCryptDecrypt");
+        if proc.is_null() {
+            return Err("bcrypt.dll is missing BCryptDecrypt".into());
+        }
+        let decrypt: DecryptFn = unsafe { std::mem::transmute(proc) };
+        let cipher_len = u32::try_from(ciphertext.len()).map_err(|_| "ciphertext too large")?;
+        let aes = open_aes_gcm_key(key)?;
+        let mut nonce_buf = *nonce;
+        let mut tag_buf = *tag;
+        let mut aad_buf = aad.to_vec();
+        let mut info = gcm_info(&mut nonce_buf, &mut tag_buf, &mut aad_buf)?;
+        let mut plaintext = vec![0u8; ciphertext.len().max(1)];
+        let plain_cap = u32::try_from(plaintext.len()).map_err(|_| "plaintext too large")?;
+        let mut written = 0u32;
+        let status = unsafe {
+            decrypt(
+                aes.key.0,
+                ciphertext.as_ptr(),
+                cipher_len,
+                (&mut info as *mut BCryptAuthenticatedCipherModeInfo) as *mut c_void,
+                std::ptr::null_mut(),
+                0,
+                plaintext.as_mut_ptr(),
+                plain_cap,
+                &mut written,
+                0,
+            )
+        };
+        if status < 0 {
+            wipe_bytes(&mut plaintext);
+            return Err(format!("AES-256-GCM decryption failed (0x{status:08x})"));
+        }
+        plaintext.truncate(written as usize);
+        Ok(plaintext)
+    }
+
+    /// Creates a brand-new file with a SID-pinned owner-only protected DACL from birth so
+    /// sensitive bytes are never exposed under inherited directory ACLs.
+    pub fn create_owner_only_file_new(path: &std::path::Path) -> Result<std::fs::File, String> {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::FromRawHandle;
+
+        type ConvertFn =
+            unsafe extern "system" fn(*const u16, u32, *mut *mut c_void, *mut u32) -> i32;
+        type CreateFileWFn = unsafe extern "system" fn(
+            *const u16,
+            u32,
+            u32,
+            *const SecurityAttributes,
+            u32,
+            u32,
+            *mut c_void,
+        ) -> *mut c_void;
+
+        let convert_proc = symbol(
+            advapi32(),
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+        );
+        let create_proc = symbol(library("kernel32.dll"), "CreateFileW");
+        if convert_proc.is_null() || create_proc.is_null() {
+            return Err("Win32 secure file creation API is unavailable".into());
+        }
+        let convert: ConvertFn = unsafe { std::mem::transmute(convert_proc) };
+        let create_file: CreateFileWFn = unsafe { std::mem::transmute(create_proc) };
+
+        let sddl = wide(&owner_only_sddl(false));
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        let mut sd_size = 0u32;
+        if unsafe { convert(sddl.as_ptr(), 1, &mut sd, &mut sd_size) } == 0 || sd.is_null() {
+            return Err("could not create owner-only security descriptor".into());
+        }
+        let _sd_guard = SecurityDescriptorGuard(sd);
+        let sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: sd,
+            b_inherit_handle: 0,
+        };
+        let path_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let handle = unsafe {
+            create_file(
+                path_w.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                &sa,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        let invalid = -1isize as *mut c_void;
+        if handle.is_null() || handle == invalid {
+            return Err(format!(
+                "could not create owner-only file {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+    }
+
+    /// Writes `bytes` durably and atomically via a CSPRNG-named sibling created with an
+    /// owner-only DACL from birth, then commits via `ReplaceFileW` or `MoveFileExW`.
+    pub fn durable_write_atomic_owner_only(
+        target: &std::path::Path,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        use std::io::Write;
+        if is_reparse_point(target) {
+            return Err(format!("refused to overwrite reparse point: {}", target.display()));
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("umayu_secret");
+        let seq = DURABLE_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut rnd = [0u8; 8];
+        random_bytes(&mut rnd)?;
+        let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+        let tmp_path = target.with_file_name(format!(
+            ".{name}.{}.{seq}.{hex}.umayutmp",
+            std::process::id()
+        ));
+
+        let write_res = (|| -> Result<(), String> {
+            let mut file = create_owner_only_file_new(&tmp_path)?;
+            file.write_all(bytes).map_err(|e| e.to_string())?;
+            file.sync_all().map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = overwrite_and_remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        let replace_res = replace_file_durable(&tmp_path, target);
+        if replace_res.is_err() {
+            let _ = overwrite_and_remove_file(&tmp_path);
+        }
+        replace_res
+    }
+
+    fn replace_file_durable(tmp: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+        use std::os::windows::ffi::OsStrExt;
+        type ReplaceFileWFn = unsafe extern "system" fn(
+            *const u16,
+            *const u16,
+            *const u16,
+            u32,
+            *mut c_void,
+            *mut c_void,
+        ) -> c_int;
+        type MoveFileExWFn = unsafe extern "system" fn(*const u16, *const u16, u32) -> c_int;
+
+        let k32 = library("kernel32.dll");
+        let replace_proc = symbol(k32, "ReplaceFileW");
+        let move_proc = symbol(k32, "MoveFileExW");
+        if move_proc.is_null() {
+            return Err("kernel32.dll is missing MoveFileExW".into());
+        }
+        let move_ex: MoveFileExWFn = unsafe { std::mem::transmute(move_proc) };
+        let replace_w = (!replace_proc.is_null())
+            .then(|| unsafe { std::mem::transmute::<_, ReplaceFileWFn>(replace_proc) });
+        let tmp_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+        let target_w: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+
+        let mut last_code = 0u32;
+        for attempt in 0..=DURABLE_REPLACE_RETRY_DELAYS_MS.len() {
+            let ok = if target.exists() {
+                if let Some(replace) = replace_w {
+                    unsafe {
+                        replace(
+                            target_w.as_ptr(),
+                            tmp_w.as_ptr(),
+                            std::ptr::null(),
+                            REPLACEFILE_WRITE_THROUGH,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                        )
+                    }
+                } else {
+                    unsafe {
+                        move_ex(
+                            tmp_w.as_ptr(),
+                            target_w.as_ptr(),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                        )
+                    }
+                }
+            } else {
+                unsafe {
+                    move_ex(
+                        tmp_w.as_ptr(),
+                        target_w.as_ptr(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                    )
+                }
+            };
+            if ok != FALSE {
+                return Ok(());
+            }
+            last_code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
+            let transient = matches!(
+                last_code,
+                ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_ACCESS_DENIED
+            );
+            let Some(&delay_ms) = DURABLE_REPLACE_RETRY_DELAYS_MS.get(attempt) else {
+                break;
+            };
+            if !transient {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        Err(format!(
+            "atomic replace failed for {} (code {last_code})",
+            target.display()
+        ))
+    }
+
+    /// Overwrites a secret-bearing regular file with zeros and deletes it.
+    /// Refuses symlinks and NTFS reparse points so a planted link cannot redirect the wipe.
+    pub fn overwrite_and_remove_file(path: &std::path::Path) -> Result<(), String> {
+        use std::io::Write;
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        };
+        if meta.file_type().is_symlink() || is_reparse_point(path) {
+            return Err(format!(
+                "refused to wipe symlink or reparse point: {}",
+                path.display()
+            ));
+        }
+        if !meta.is_file() {
+            return Ok(());
+        }
+        let len = usize::try_from(meta.len()).unwrap_or(0);
+        if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(path) {
+            let zeros = [0u8; 8192];
+            let mut remaining = len;
+            while remaining > 0 {
+                let chunk = remaining.min(zeros.len());
+                if file.write_all(&zeros[..chunk]).is_err() {
+                    break;
+                }
+                remaining -= chunk;
+            }
+            let _ = file.sync_all();
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
 
     /// `BCryptGenRandom` from `bcrypt.dll`: the OS CSPRNG, straight into `buf`.
     pub fn random_bytes(buf: &mut [u8]) -> Result<(), String> {
@@ -1569,7 +2478,8 @@ mod imp {
         // ConvertStringSecurityDescriptorToSecurityDescriptorW takes four arguments: the SDDL
         // string, its revision, the descriptor it allocates, and a size out-parameter. Declaring
         // only three leaves the fourth register holding garbage and the call writes through it.
-        type ConvertFn = unsafe extern "system" fn(*const u16, u32, *mut *mut c_void, *mut u32) -> i32;
+        type ConvertFn =
+            unsafe extern "system" fn(*const u16, u32, *mut *mut c_void, *mut u32) -> i32;
         type GetDaclFn =
             unsafe extern "system" fn(*mut c_void, *mut c_int, *mut *mut c_void, *mut c_int) -> i32;
         type SetNamedSecurityInfoWFn = unsafe extern "system" fn(
@@ -1615,7 +2525,7 @@ mod imp {
             set_info(
                 name.as_mut_ptr(),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 acl,
@@ -1624,19 +2534,158 @@ mod imp {
         };
         local_free(descriptor);
         if status != 0 {
-            return Err(format!("could not set the folder's permissions (0x{status:08x})"));
+            return Err(format!(
+                "could not set the folder's permissions (0x{status:08x})"
+            ));
         }
         Ok(())
     }
 
-    /// An owner-only protected ACL on a folder, inherited by everything created inside it.
+    /// An owner-only protected ACL on a folder, pinned to the current user's SID when available.
     pub fn restrict_dir_to_current_user(dir: &std::path::Path) -> Result<(), String> {
-        restrict_path_to_current_user(dir, OWNER_ONLY_SDDL)
+        let sddl = owner_only_sddl(true);
+        restrict_path_to_current_user(dir, &sddl)
     }
 
-    /// An owner-only protected ACL on one file.
+    /// An owner-only protected ACL on one file, pinned to the current user's SID when available.
     pub fn restrict_file_to_current_user(file: &std::path::Path) -> Result<(), String> {
-        restrict_path_to_current_user(file, OWNER_ONLY_FILE_SDDL)
+        let sddl = owner_only_sddl(false);
+        restrict_path_to_current_user(file, &sddl)
+    }
+
+    /// `SetInformationJobObject` class for extended limit flags.
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: c_int = 9;
+    /// Kill every process still in the job when the last handle to it closes.
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    struct IO_COUNTERS {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        basic_limit_information: JOBOBJECT_BASIC_LIMIT_INFORMATION,
+        io_info: IO_COUNTERS,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    /// RAII handle to a Windows Job Object configured with `KILL_ON_JOB_CLOSE`.
+    ///
+    /// Assigning a spawned CLI (such as OpenCode) keeps its descendant processes (including
+    /// `umayu.exe --mcp`) tied to this handle so terminating or dropping it cleans up the entire
+    /// tree and releases inherited pipe handles immediately.
+    pub struct ProcessJob {
+        // Stored as `usize` so the handle is naturally `Send + Sync`; Win32 job handles are
+        // safe to terminate and close from any thread.
+        handle: usize,
+    }
+
+    impl ProcessJob {
+        /// Creates a kill-on-close Job Object and assigns `child` to it.
+        /// Returns `None` if Windows refuses creation, limits or assignment.
+        pub fn assign_child(child: &std::process::Child) -> Option<Self> {
+            use std::os::windows::io::AsRawHandle;
+
+            type CreateJobObjectWFn =
+                unsafe extern "system" fn(*mut c_void, *const u16) -> *mut c_void;
+            type SetInformationJobObjectFn =
+                unsafe extern "system" fn(*mut c_void, c_int, *const c_void, u32) -> c_int;
+            type AssignProcessToJobObjectFn =
+                unsafe extern "system" fn(*mut c_void, *mut c_void) -> c_int;
+            type CloseHandleFn = unsafe extern "system" fn(*mut c_void) -> c_int;
+
+            let k32 = library("kernel32.dll");
+            let create_proc = symbol(k32, "CreateJobObjectW");
+            let set_proc = symbol(k32, "SetInformationJobObject");
+            let assign_proc = symbol(k32, "AssignProcessToJobObject");
+            let close_proc = symbol(k32, "CloseHandle");
+            if create_proc.is_null()
+                || set_proc.is_null()
+                || assign_proc.is_null()
+                || close_proc.is_null()
+            {
+                return None;
+            }
+            let create: CreateJobObjectWFn = unsafe { std::mem::transmute(create_proc) };
+            let set_info: SetInformationJobObjectFn = unsafe { std::mem::transmute(set_proc) };
+            let assign: AssignProcessToJobObjectFn = unsafe { std::mem::transmute(assign_proc) };
+            let close: CloseHandleFn = unsafe { std::mem::transmute(close_proc) };
+
+            let job = unsafe { create(std::ptr::null_mut(), std::ptr::null()) };
+            if job.is_null() {
+                return None;
+            }
+
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let configured = unsafe {
+                set_info(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    &info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *const c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if configured == FALSE {
+                unsafe { close(job) };
+                return None;
+            }
+
+            let assigned = unsafe { assign(job, child.as_raw_handle() as *mut c_void) };
+            if assigned == FALSE {
+                unsafe { close(job) };
+                return None;
+            }
+
+            Some(Self {
+                handle: job as usize,
+            })
+        }
+
+        /// Terminates every process currently assigned to this job.
+        pub fn terminate(&self) {
+            type TerminateJobObjectFn = unsafe extern "system" fn(*mut c_void, u32) -> c_int;
+            let proc = symbol(library("kernel32.dll"), "TerminateJobObject");
+            if proc.is_null() {
+                return;
+            }
+            let terminate: TerminateJobObjectFn = unsafe { std::mem::transmute(proc) };
+            unsafe { terminate(self.handle as *mut c_void, 1) };
+        }
+    }
+
+    impl Drop for ProcessJob {
+        fn drop(&mut self) {
+            type CloseHandleFn = unsafe extern "system" fn(*mut c_void) -> c_int;
+            let proc = symbol(library("kernel32.dll"), "CloseHandle");
+            if proc.is_null() {
+                return;
+            }
+            let close: CloseHandleFn = unsafe { std::mem::transmute(proc) };
+            unsafe { close(self.handle as *mut c_void) };
+        }
     }
 }
 
@@ -1827,10 +2876,7 @@ mod fallback {
     }
 
     /// No dynamic library loading off Windows.
-    pub fn symbol(
-        _lib: *mut std::os::raw::c_void,
-        _name: &str,
-    ) -> *mut std::os::raw::c_void {
+    pub fn symbol(_lib: *mut std::os::raw::c_void, _name: &str) -> *mut std::os::raw::c_void {
         std::ptr::null_mut()
     }
 
@@ -1863,6 +2909,116 @@ mod fallback {
     /// No Windows ACLs off Windows.
     pub fn restrict_file_to_current_user(_file: &std::path::Path) -> Result<(), String> {
         Err("Windows permissions need Windows".into())
+    }
+
+    /// Block size used by Win32 RAM sealing.
+    pub const CRYPTPROTECTMEMORY_BLOCK_SIZE: usize = 16;
+
+    /// Best-effort volatile wipe of initialized bytes in `buf`.
+    pub fn wipe_bytes(buf: &mut [u8]) {
+        for byte in buf {
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Best-effort volatile wipe of live bytes and spare capacity in `secret`.
+    pub fn wipe_string(secret: &mut String) {
+        let mut bytes = std::mem::take(secret).into_bytes();
+        wipe_bytes(&mut bytes);
+        for slot in bytes.spare_capacity_mut() {
+            unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn protect_memory(_buf: &mut [u8]) -> Result<(), String> {
+        Err("RAM sealing needs Windows".into())
+    }
+
+    pub fn unprotect_memory(_buf: &mut [u8]) -> Result<(), String> {
+        Err("RAM sealing needs Windows".into())
+    }
+
+    pub fn virtual_lock(_ptr: *const u8, _len: usize) -> bool {
+        false
+    }
+
+    pub fn virtual_unlock(_ptr: *const u8, _len: usize) {}
+
+    pub fn current_user_sid() -> Option<String> {
+        None
+    }
+
+    pub fn pbkdf2_hmac_sha256(
+        _password: &[u8],
+        _salt: &[u8],
+        _iterations: u32,
+        _out: &mut [u8],
+    ) -> Result<(), String> {
+        Err("Windows CNG needs Windows".into())
+    }
+
+    pub fn aes256_gcm_encrypt(
+        _key: &[u8; 32],
+        _nonce: &[u8; 12],
+        _aad: &[u8],
+        _plaintext: &[u8],
+    ) -> Result<(Vec<u8>, [u8; 16]), String> {
+        Err("Windows CNG needs Windows".into())
+    }
+
+    pub fn aes256_gcm_decrypt(
+        _key: &[u8; 32],
+        _nonce: &[u8; 12],
+        _aad: &[u8],
+        _ciphertext: &[u8],
+        _tag: &[u8; 16],
+    ) -> Result<Vec<u8>, String> {
+        Err("Windows CNG needs Windows".into())
+    }
+
+    pub fn create_owner_only_file_new(path: &std::path::Path) -> Result<std::fs::File, String> {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn durable_write_atomic_owner_only(
+        target: &std::path::Path,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        use std::io::Write;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let tmp = target.with_extension("umayutmp");
+        let mut f = create_owner_only_file_new(&tmp)?;
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        drop(f);
+        std::fs::rename(&tmp, target).map_err(|e| e.to_string())
+    }
+
+    pub fn overwrite_and_remove_file(path: &std::path::Path) -> Result<(), String> {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// No-op Job Object stub off Windows.
+    pub struct ProcessJob;
+
+    impl ProcessJob {
+        pub fn assign_child(_child: &std::process::Child) -> Option<Self> {
+            None
+        }
+
+        pub fn terminate(&self) {}
     }
 }
 

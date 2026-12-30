@@ -51,14 +51,12 @@ pub const APP_SHORTCUTS: &[Shortcut] = &[
     Shortcut::new("Ctrl+,", "Open Settings"),
     Shortcut::new("Ctrl+F", "Jump to the page's search box"),
     Shortcut::new("Ctrl+S", "Save the plan (on Career → Plan)"),
+    Shortcut::new("Ctrl+N", "Start a new chat (on the Ask tab)"),
     Shortcut::new(
         "Ctrl+Shift+L",
         "Arrange UmaYu, the 3D windows and the control windows",
     ),
-    Shortcut::new(
-        "F5",
-        "Reload your roster, game data and plans from disk",
-    ),
+    Shortcut::new("F5", "Reload your roster, game data and plans from disk"),
     Shortcut::new("Esc", "Close Help, a dialog, or the details panel"),
     Shortcut::new("?", "Open this Help"),
 ];
@@ -72,10 +70,7 @@ pub const LIVE_SHORTCUTS: &[Shortcut] = &[
     Shortcut::new("M", "Mute / unmute the live audio"),
     Shortcut::new("L", "Toggle the lyrics overlay"),
     Shortcut::new("C", "Cycle the 3D camera presets"),
-    Shortcut::new(
-        "F11",
-        "Toggle borderless fullscreen / windowed",
-    ),
+    Shortcut::new("F11", "Toggle borderless fullscreen / windowed"),
     Shortcut::new("F12", "Capture a Live 3D screenshot (PNG)"),
     Shortcut::new("F9", "Start / stop Live 3D video recording"),
 ];
@@ -119,20 +114,20 @@ const MUSIC_NOTES: &[&str] = &[
 fn tab_switch_shortcut(gameaudio: bool, gamelive: bool) -> Shortcut {
     match (gameaudio, gamelive) {
         (true, true) => Shortcut::new(
-            "Ctrl+1 … Ctrl+6",
-            "Switch tabs: Home, Collection, Career, Ask, Music, Live",
+            "Ctrl+1 … Ctrl+7",
+            "Switch tabs: Home, Collection, Encyclopedia, Career, Ask, Music, Live",
         ),
         (true, false) => Shortcut::new(
-            "Ctrl+1 … Ctrl+5",
-            "Switch tabs: Home, Collection, Career, Ask, Music",
+            "Ctrl+1 … Ctrl+6",
+            "Switch tabs: Home, Collection, Encyclopedia, Career, Ask, Music",
         ),
         (false, true) => Shortcut::new(
-            "Ctrl+1 … Ctrl+5",
-            "Switch tabs: Home, Collection, Career, Ask, Live",
+            "Ctrl+1 … Ctrl+6",
+            "Switch tabs: Home, Collection, Encyclopedia, Career, Ask, Live",
         ),
         (false, false) => Shortcut::new(
-            "Ctrl+1 … Ctrl+4",
-            "Switch tabs: Home, Collection, Career, Ask",
+            "Ctrl+1 … Ctrl+5",
+            "Switch tabs: Home, Collection, Encyclopedia, Career, Ask",
         ),
     }
 }
@@ -428,7 +423,11 @@ pub fn apply_live_3d_key(
         }
         LiveKey::ToggleRecording => {
             let music_id = unity.last_loaded.map_or(0, |l| l.music_id);
-            crate::gamelive::recording_ui::toggle_recording(unity, &mut live_tab.recording, music_id);
+            crate::gamelive::recording_ui::toggle_recording(
+                unity,
+                &mut live_tab.recording,
+                music_id,
+            );
         }
         other => apply_live_3d_transport_key(other, unity),
     }
@@ -550,7 +549,10 @@ mod tests {
         }
         assert_eq!(seen, ["stage", "face", "fov", "live", "auto"]);
         // Free camera is not part of the cycle; pressing C returns to the song's timeline.
-        assert_eq!(next_camera_mode(UnityCameraMode::Free), UnityCameraMode::Auto);
+        assert_eq!(
+            next_camera_mode(UnityCameraMode::Free),
+            UnityCameraMode::Auto
+        );
     }
 
     #[test]
@@ -601,6 +603,6 @@ mod tests {
         let groups = shortcut_groups(false, false);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].title, "App navigation");
-        assert_eq!(groups[0].entries[0].keys, "Ctrl+1 … Ctrl+4");
+        assert_eq!(groups[0].entries[0].keys, "Ctrl+1 … Ctrl+5");
     }
 }

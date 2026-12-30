@@ -8,14 +8,15 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use eframe::egui;
+use eframe::egui::{self, RichText};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::App;
 use crate::gameaudio::PlaybackState;
 use crate::lang;
-use crate::ui_util::ToastKind;
+use crate::theme;
+use crate::ui_util::{self, ToastKind};
 use crate::window_icon;
 
 /// A command from the tray icon or its menu, consumed by the app loop each tick.
@@ -42,6 +43,38 @@ const ID_QUIT: &str = "umayu_quit";
 
 /// How often the background tick runs while the window is hidden (low CPU, responsive tray).
 const HIDDEN_TICK: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// What the window's close button does, saved as `close_action` in settings.json.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum CloseBehavior {
+    /// Show the close prompt every time.
+    #[default]
+    Ask,
+    /// Hide the window to the system tray.
+    HideToTray,
+    /// Exit the app completely.
+    ExitApp,
+}
+
+impl CloseBehavior {
+    /// The value saved under `"close_action"`.
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            CloseBehavior::Ask => "ask",
+            CloseBehavior::HideToTray => "tray",
+            CloseBehavior::ExitApp => "exit",
+        }
+    }
+
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "ask" => Some(CloseBehavior::Ask),
+            "tray" => Some(CloseBehavior::HideToTray),
+            "exit" => Some(CloseBehavior::ExitApp),
+            _ => None,
+        }
+    }
+}
 
 /// The system tray icon, its menu, and the shared command queue from the OS callbacks.
 pub(crate) struct Tray {
@@ -244,6 +277,7 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             self.tray_window_hidden = false;
         } else {
+            self.commit_gameaudio_paths_if_changed();
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.tray_window_hidden = true;
         }
@@ -258,29 +292,58 @@ impl App {
         }
     }
 
-    /// Quit from the tray menu: the next close request goes through to the full cleanup in
-    /// `on_exit` (stop the Ask processes, shut the Unity bridge down) like a normal close.
+    /// Quit from the tray menu: run the same graceful teardown as a normal exit, off the UI thread.
     fn tray_exit(&mut self, ctx: &egui::Context) {
-        self.tray_allow_close = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-    }
-
-    /// The close button hides the window to the tray (music keeps playing) unless a real exit
-    /// was asked for, the setting is off, or there is no tray to restore the window from.
-    pub(crate) fn tray_intercept_close(&mut self, ctx: &egui::Context) {
-        if !ctx.input(|i| i.viewport().close_requested()) {
+        if self.factory_reset.is_active() {
             return;
         }
-        if self.tray_allow_close
-            || !self.tray_enabled
-            || !self.tray_close_to_tray
-            || self.tray.is_none()
-        {
-            return; // a real close: eframe closes and `on_exit` cleans up as before
+        self.close_prompt_open = false;
+        self.begin_shutdown(ctx);
+    }
+
+    /// Whether a close request still needs the app's own handling: a real exit was asked for,
+    /// the window is already hidden, or a headless screenshot run is closing the app.
+    fn close_intercept_active(&self) -> bool {
+        !self.tray_allow_close
+            && !self.tray_window_hidden
+            && std::env::var_os("UMALORD_SCREENSHOT").is_none()
+    }
+
+    /// Saves a close policy and keeps the legacy `tray_close_to_tray` key synchronized.
+    pub(crate) fn remember_close_behavior(&mut self, behavior: CloseBehavior) {
+        self.close_behavior = behavior;
+        let _ = crate::settings::set("close_action", serde_json::json!(behavior.key()));
+        self.tray_close_to_tray = behavior == CloseBehavior::HideToTray;
+        let _ = crate::settings::set(
+            "tray_close_to_tray",
+            serde_json::json!(self.tray_close_to_tray),
+        );
+    }
+
+    /// Closes the close prompt without exiting or hiding the window.
+    pub(crate) fn cancel_close_prompt(&mut self) {
+        self.close_prompt_open = false;
+    }
+
+    /// Hides the window to the tray, creating and showing the tray icon on demand. Answers
+    /// `false` when the OS refuses a tray icon, so the caller can keep the window visible
+    /// instead of stranding an invisible app.
+    fn hide_to_tray(&mut self, ctx: &egui::Context) -> bool {
+        if !self.tray_enabled {
+            self.tray_enabled = true;
+            let _ = crate::settings::set("tray_enabled", serde_json::json!(true));
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if self.tray.is_none() {
+            self.init_tray(ctx);
+        }
+        let Some(tray) = self.tray.as_ref() else {
+            return false;
+        };
+        tray.set_visible(true);
+        self.commit_gameaudio_paths_if_changed();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         self.tray_window_hidden = true;
+        self.close_prompt_open = false;
         // The one-time hint toast queues here and shows when the window is shown again.
         let seen = crate::settings::get("tray_toast_seen")
             .and_then(|v| v.as_bool())
@@ -292,5 +355,272 @@ impl App {
                 ToastKind::Info,
             );
         }
+        true
+    }
+
+    /// The window close request: exit, hide to the tray, or show the close prompt, following
+    /// `close_behavior`. Runs from both `App::logic` and `App::frame`, so it must be idempotent
+    /// while the prompt is open, and must never trap an invisible window in a modal.
+    pub(crate) fn tray_intercept_close(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.shutdown.is_done() || self.tray_allow_close {
+            return;
+        }
+        if self.shutdown.is_running() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
+        }
+        if self.factory_reset.is_active() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
+        }
+        if std::env::var_os("UMALORD_SCREENSHOT").is_some() {
+            return;
+        }
+        if self.close_prompt_open {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
+        }
+        if self.tray_window_hidden {
+            // A close request on a hidden-to-tray window is a real exit: the shutdown pipeline
+            // runs silently unless a heavy service keeps the UI on screen.
+            self.begin_shutdown(ctx);
+            return;
+        }
+        if !self.close_intercept_active() {
+            return;
+        }
+        match self.close_behavior {
+            CloseBehavior::ExitApp => self.begin_shutdown(ctx),
+            CloseBehavior::HideToTray => {
+                // Without a tray icon there is no way back, so this stays a real exit.
+                if !self.tray_enabled || self.tray.is_none() {
+                    self.begin_shutdown(ctx);
+                    return;
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.hide_to_tray(ctx);
+            }
+            CloseBehavior::Ask => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_prompt_open = true;
+                self.close_prompt_remember = false;
+            }
+        }
+    }
+
+    /// The first-time close confirmation modal: exit completely or hide to the tray, either
+    /// just this once or remembered in Settings.
+    pub(crate) fn close_prompt_modal(&mut self, ctx: &egui::Context) {
+        if !self.close_prompt_open
+            || self.tray_window_hidden
+            || std::env::var_os("UMALORD_SCREENSHOT").is_some()
+        {
+            return;
+        }
+        let mut choice: Option<ClosePromptChoice> = None;
+        let modal = egui::Modal::new(egui::Id::unique("close_prompt_modal")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            let p = theme::pal(ui);
+            ui.label(ui_util::semibold(t!("⏻ Close UmaYu?"), theme::size::MD));
+            ui.add_space(theme::space(theme::gap::XS));
+            ui.label(t!(
+                "What should the close button do? Exit UmaYu completely, or hide it to the system tray (taskbar notification area) so music and daily schedule notifications keep running."
+            ));
+            ui.add_space(theme::space(theme::gap::SM));
+            ui.radio_value(
+                &mut self.close_prompt_remember,
+                false,
+                t!("Just this once"),
+            );
+            ui.radio_value(
+                &mut self.close_prompt_remember,
+                true,
+                t!("Always (remember my choice)"),
+            );
+            ui.add_space(theme::space(theme::gap::XS));
+            ui.label(
+                RichText::new(t!(
+                    "You can change this anytime in Settings → Appearance → System tray & Startup."
+                ))
+                .size(theme::size::SM)
+                .color(p.weak),
+            );
+            ui.add_space(theme::space(theme::gap::MD));
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(t!("🔽 Hide to system tray")).color(p.on_accent),
+                        )
+                        .fill(p.accent),
+                    )
+                    .clicked()
+                {
+                    choice = Some(ClosePromptChoice::HideToTray);
+                }
+                if ui.button(t!("✖ Exit app")).clicked() {
+                    choice = Some(ClosePromptChoice::ExitApp);
+                }
+                if ui.button(t!("Cancel")).clicked() {
+                    choice = Some(ClosePromptChoice::Cancel);
+                }
+            });
+        });
+        if let Some(choice) = choice {
+            self.apply_close_choice(ctx, choice);
+        } else if modal.should_close() {
+            self.cancel_close_prompt();
+        }
+    }
+
+    /// Carries out the close prompt's choice, saving the policy only when "Always" is picked.
+    fn apply_close_choice(&mut self, ctx: &egui::Context, choice: ClosePromptChoice) {
+        match choice {
+            ClosePromptChoice::Cancel => self.cancel_close_prompt(),
+            ClosePromptChoice::HideToTray => {
+                if self.close_prompt_remember {
+                    self.remember_close_behavior(CloseBehavior::HideToTray);
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if self.hide_to_tray(ctx) {
+                    return;
+                }
+                self.close_prompt_open = false;
+                self.toast(
+                    t!("UmaYu couldn't create the system tray icon, so the window stays open."),
+                    ToastKind::Warn,
+                );
+            }
+            ClosePromptChoice::ExitApp => {
+                if self.close_prompt_remember {
+                    self.remember_close_behavior(CloseBehavior::ExitApp);
+                }
+                self.close_prompt_open = false;
+                self.begin_shutdown(ctx);
+            }
+        }
+    }
+}
+
+/// The action picked in the close prompt modal.
+#[derive(Clone, Copy)]
+enum ClosePromptChoice {
+    HideToTray,
+    ExitApp,
+    Cancel,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{self, TestSettingsPath};
+
+    fn scratch() -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "umayu-close-behavior-{}-{}",
+            std::process::id(),
+            crate::ask_history::now_secs()
+        ));
+        std::fs::create_dir_all(&root).expect("scratch dir");
+        root
+    }
+
+    #[test]
+    fn close_behavior_keys_round_trip() {
+        assert_eq!(CloseBehavior::default(), CloseBehavior::Ask);
+        for behavior in [
+            CloseBehavior::Ask,
+            CloseBehavior::HideToTray,
+            CloseBehavior::ExitApp,
+        ] {
+            assert_eq!(CloseBehavior::from_key(behavior.key()), Some(behavior));
+        }
+        assert_eq!(CloseBehavior::from_key(" nope "), None);
+    }
+
+    #[test]
+    fn remembering_a_choice_persists_both_keys() {
+        let root = scratch();
+        let _redirect = TestSettingsPath::redirect(&root.join("settings.json"));
+        let mut a = App::for_tests();
+
+        a.remember_close_behavior(CloseBehavior::HideToTray);
+        assert_eq!(a.close_behavior, CloseBehavior::HideToTray);
+        assert!(a.tray_close_to_tray);
+        assert_eq!(
+            settings::get("close_action").and_then(|v| v.as_str().map(str::to_owned)),
+            Some("tray".to_string())
+        );
+        assert_eq!(
+            settings::get("tray_close_to_tray").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        a.remember_close_behavior(CloseBehavior::ExitApp);
+        assert_eq!(a.close_behavior, CloseBehavior::ExitApp);
+        assert!(!a.tray_close_to_tray);
+        assert_eq!(
+            settings::get("close_action").and_then(|v| v.as_str().map(str::to_owned)),
+            Some("exit".to_string())
+        );
+        assert_eq!(
+            settings::get("tray_close_to_tray").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cancel_and_just_this_once_keep_the_saved_policy() {
+        let root = scratch();
+        let _redirect = TestSettingsPath::redirect(&root.join("settings.json"));
+        let ctx = egui::Context::default();
+        let mut a = App::for_tests();
+        a.close_prompt_open = true;
+        a.close_prompt_remember = false;
+        a.apply_close_choice(&ctx, ClosePromptChoice::Cancel);
+
+        assert!(!a.close_prompt_open);
+        assert_eq!(a.close_behavior, CloseBehavior::Ask);
+        assert_eq!(settings::get("close_action"), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn exit_always_persists_and_starts_the_graceful_close() {
+        let root = scratch();
+        let _redirect = TestSettingsPath::redirect(&root.join("settings.json"));
+        let ctx = egui::Context::default();
+        let mut a = App::for_tests();
+        a.close_prompt_open = true;
+        a.close_prompt_remember = true;
+        a.apply_close_choice(&ctx, ClosePromptChoice::ExitApp);
+
+        assert!(!a.close_prompt_open);
+        assert!(!a.tray_allow_close);
+        assert!(a.shutdown.is_running());
+        assert_eq!(a.close_behavior, CloseBehavior::ExitApp);
+        assert_eq!(
+            settings::get("close_action").and_then(|v| v.as_str().map(str::to_owned)),
+            Some("exit".to_string())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn hidden_or_quitting_windows_never_open_a_prompt() {
+        let mut a = App::for_tests();
+        assert!(a.close_intercept_active());
+
+        a.tray_window_hidden = true;
+        assert!(!a.close_intercept_active());
+
+        a.tray_window_hidden = false;
+        a.tray_allow_close = true;
+        assert!(!a.close_intercept_active());
     }
 }

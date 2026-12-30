@@ -298,7 +298,12 @@ fn split_horizontal(zone: PixelRect, left_w: i32, gap: i32) -> (PixelRect, Pixel
 fn split_off_right(zone: PixelRect, right_w: i32, gap: i32) -> (PixelRect, PixelRect) {
     let right_w = right_w.clamp(0, zone.width());
     let right = PixelRect::new(zone.right - right_w, zone.top, zone.right, zone.bottom);
-    let rest = PixelRect::new(zone.left, zone.top, (right.left - gap).max(zone.left), zone.bottom);
+    let rest = PixelRect::new(
+        zone.left,
+        zone.top,
+        (right.left - gap).max(zone.left),
+        zone.bottom,
+    );
     (rest, right)
 }
 
@@ -342,7 +347,12 @@ fn stack_vertical(zone: PixelRect, desired: &[i32], gap: i32) -> Vec<PixelRect> 
         } else {
             (*want).clamp(0, limit)
         };
-        out.push(PixelRect::new(zone.left, cursor, zone.right, cursor + height));
+        out.push(PixelRect::new(
+            zone.left,
+            cursor,
+            zone.right,
+            cursor + height,
+        ));
         cursor += height + gap;
     }
     out
@@ -362,7 +372,12 @@ fn stack_horizontal(zone: PixelRect, desired: &[i32], gap: i32) -> Vec<PixelRect
         } else {
             (*want).clamp(0, limit)
         };
-        out.push(PixelRect::new(cursor, zone.top, cursor + width, zone.bottom));
+        out.push(PixelRect::new(
+            cursor,
+            zone.top,
+            cursor + width,
+            zone.bottom,
+        ));
         cursor += width + gap;
     }
     out
@@ -560,7 +575,8 @@ fn place_stages(
             let movable = !placement.skip_os_move;
             placements.insert(*role, placement);
             if toolbar_height > 0 && movable {
-                let (default_width, _) = scaled_size(LIVE_TOOLBAR_DEFAULT_LOGICAL, monitor.dpi_scale);
+                let (default_width, _) =
+                    scaled_size(LIVE_TOOLBAR_DEFAULT_LOGICAL, monitor.dpi_scale);
                 let width = outer.width().min(default_width);
                 let left = outer.left + (outer.width() - width) / 2;
                 let rect = PixelRect::new(
@@ -577,8 +593,8 @@ fn place_stages(
             }
         }
         _ => {
-            let band = (zone.width() - gap * (stages.len() as i32 - 1)).max(0)
-                / stages.len() as i32;
+            let band =
+                (zone.width() - gap * (stages.len() as i32 - 1)).max(0) / stages.len() as i32;
             let bands = stack_horizontal(zone, &vec![band; stages.len()], gap);
             for ((role, spec), slot) in stages.iter().zip(bands) {
                 placements.insert(*role, stage_placement(spec, monitor, slot));
@@ -608,7 +624,10 @@ fn place_controls_column(
     }
     let bands = stack_vertical(column, &desired, gap);
     for (role, band) in roles.iter().zip(bands) {
-        let (width, height) = scaled_size(control_size(*role).unwrap_or((320.0, 200.0)), monitor.dpi_scale);
+        let (width, height) = scaled_size(
+            control_size(*role).unwrap_or((320.0, 200.0)),
+            monitor.dpi_scale,
+        );
         let rect = PixelRect::new(band.left, band.top, band.left + width, band.top + height);
         if let Some(placement) = control_placement(*role, monitor, column, rect) {
             placements.insert(*role, placement);
@@ -677,14 +696,7 @@ fn layout_single(
             let (app_zone, rest) = split_horizontal(work, app_width, gap);
             let (stage_zone, column) = split_off_right(rest, column_width, gap);
             placements.insert(WindowRole::MainApp, main_app_placement(monitor, app_zone));
-            place_stages(
-                monitor,
-                stage_zone,
-                &stages,
-                wants_toolbar,
-                gap,
-                placements,
-            );
+            place_stages(monitor, stage_zone, &stages, wants_toolbar, gap, placements);
             place_controls_column(monitor, column, &control_roles, gap, placements);
             "single_super_ultrawide_3col"
         }
@@ -699,7 +711,11 @@ fn layout_single(
             if wants_devtools && work.height() >= scaled(CONTROLS_COLUMN_MIN_STACK_LOGICAL, dpi) {
                 control_roles.push(WindowRole::LiveDevTools);
             }
-            let column_width = if control_roles.is_empty() { 0 } else { popup_width };
+            let column_width = if control_roles.is_empty() {
+                0
+            } else {
+                popup_width
+            };
             let app_width = (work.width() as f32 * ULTRAWIDE_APP_SHARE) as i32;
             let (app_zone, rest) = split_horizontal(work, app_width, gap);
             let (stage_zone, column) = split_off_right(rest, column_width, gap);
@@ -755,7 +771,11 @@ fn layout_single(
                 }
                 let (stage_zone, column) = split_off_right(
                     stage_zone_raw,
-                    if control_roles.is_empty() { 0 } else { popup_width },
+                    if control_roles.is_empty() {
+                        0
+                    } else {
+                        popup_width
+                    },
                     gap,
                 );
                 placements.insert(WindowRole::MainApp, main_app_placement(monitor, app_zone));
@@ -785,7 +805,8 @@ fn layout_single(
                 control_roles.push(WindowRole::RacePopup);
             }
             let column_can_stack = work.height()
-                >= popup_height + scaled(CONTROLS_COLUMN_MIN_STACK_LOGICAL, dpi).min(devtools_height);
+                >= popup_height
+                    + scaled(CONTROLS_COLUMN_MIN_STACK_LOGICAL, dpi).min(devtools_height);
             let mut zone = work;
             if wants_devtools && !column_can_stack {
                 let (rail, rest) = split_off_left(zone, devtools_width.min(zone.width() / 3), gap);
@@ -832,14 +853,8 @@ fn layout_multi(
             (Some(live), Some(race)) => {
                 let band = (slot.width() - stage_gap) / 2;
                 let bands = stack_horizontal(slot, &[band, band], stage_gap);
-                placements.insert(
-                    WindowRole::Live3d,
-                    stage_placement(live, monitor, bands[0]),
-                );
-                placements.insert(
-                    WindowRole::Race3d,
-                    stage_placement(race, monitor, bands[1]),
-                );
+                placements.insert(WindowRole::Live3d, stage_placement(live, monitor, bands[0]));
+                placements.insert(WindowRole::Race3d, stage_placement(race, monitor, bands[1]));
             }
             (Some(live), None) => {
                 placements.insert(WindowRole::Live3d, stage_placement(live, monitor, slot));
@@ -890,7 +905,9 @@ fn layout_multi(
 
     // Hug the edge that faces the stage display so the mouse travels the shortest distance.
     let stage_is_right = stage_index
-        .map(|index| topology.monitors[index].monitor_rect.center().0 > app_monitor.monitor_rect.center().0)
+        .map(|index| {
+            topology.monitors[index].monitor_rect.center().0 > app_monitor.monitor_rect.center().0
+        })
         .unwrap_or(false);
     let (popup_width, _) = scaled_size(LIVE_POPUP_DEFAULT_LOGICAL, app_monitor.dpi_scale);
     let column_width = popup_width.min(app_zone_full.width() / 2);
@@ -900,7 +917,10 @@ fn layout_multi(
         let (rail, rest) = split_off_left(app_zone_full, column_width, gap);
         (rest, rail)
     };
-    placements.insert(WindowRole::MainApp, main_app_placement(app_monitor, app_zone));
+    placements.insert(
+        WindowRole::MainApp,
+        main_app_placement(app_monitor, app_zone),
+    );
     place_controls_column(app_monitor, column, &control_roles, gap, placements);
     match topology.topology_class {
         TopologyClass::TriplePlusMonitor => "multi_triple_popup_column",
@@ -1070,7 +1090,10 @@ mod tests {
         assert!(!stage.intersects(popup), "stage covers the pop-up");
         assert!(!stage.intersects(toolbar), "stage covers the toolbar");
         assert!(!popup.intersects(toolbar), "pop-up covers the toolbar");
-        assert!(toolbar.top >= stage.bottom - 1, "toolbar must sit under the stage");
+        assert!(
+            toolbar.top >= stage.bottom - 1,
+            "toolbar must sit under the stage"
+        );
     }
 
     #[test]
@@ -1136,7 +1159,10 @@ mod tests {
         let app = plan.placement(WindowRole::MainApp).unwrap().outer_px;
         let stage = plan.placement(WindowRole::Live3d).unwrap().outer_px;
         let popup = plan.placement(WindowRole::LivePopup).unwrap().outer_px;
-        assert!(app.right <= stage.left, "app column must be left of the stage");
+        assert!(
+            app.right <= stage.left,
+            "app column must be left of the stage"
+        );
         assert!(!stage.intersects(popup));
     }
 
@@ -1240,7 +1266,10 @@ mod tests {
         let plan = solve(&req);
         assert_inside(&plan, &topology);
         let stage = plan.placement(WindowRole::Live3d).unwrap();
-        assert!(stage.outer_px.left < 0, "stage must sit on the left display");
+        assert!(
+            stage.outer_px.left < 0,
+            "stage must sit on the left display"
+        );
     }
 
     #[test]
@@ -1266,10 +1295,7 @@ mod tests {
         assert_eq!(plan.app_monitor_index, 0);
         assert_eq!(plan.live_monitor_index, Some(1));
         assert_eq!(plan.race_monitor_index, Some(2));
-        assert_eq!(
-            plan.placement(WindowRole::Race3d).unwrap().monitor_index,
-            2
-        );
+        assert_eq!(plan.placement(WindowRole::Race3d).unwrap().monitor_index, 2);
     }
 
     #[test]
@@ -1293,14 +1319,18 @@ mod tests {
         assert_stage_is_16x9(&plan);
         let live = plan.placement(WindowRole::Live3d).unwrap().outer_px;
         let race = plan.placement(WindowRole::Race3d).unwrap().outer_px;
-        assert!(!live.intersects(race), "the two stages must not cover each other");
+        assert!(
+            !live.intersects(race),
+            "the two stages must not cover each other"
+        );
     }
 
     #[test]
     fn fixed_resolution_preset_is_honoured_and_clamped() {
         let topology = single([0, 0, 1920, 1080], 1.0);
         let config = config();
-        let spec = StageWindowSpec::from_preset(UnityWindowMode::Windowed, UnityResolutionPreset::Uhd4k);
+        let spec =
+            StageWindowSpec::from_preset(UnityWindowMode::Windowed, UnityResolutionPreset::Uhd4k);
         assert_eq!(spec.fixed_resolution, Some((3840, 2160)));
         let req = LayoutRequest {
             topology: &topology,
@@ -1313,10 +1343,17 @@ mod tests {
         };
         let plan = solve(&req);
         assert_inside(&plan, &topology);
-        let client = plan.placement(WindowRole::Live3d).unwrap().client_px.unwrap();
+        let client = plan
+            .placement(WindowRole::Live3d)
+            .unwrap()
+            .client_px
+            .unwrap();
         let ratio = client.width() as f32 / client.height() as f32;
         assert!((ratio - STAGE_ASPECT_16_9).abs() < 0.01);
-        assert!(client.width() < 3840, "4K must be clamped into a 1080p window");
+        assert!(
+            client.width() < 3840,
+            "4K must be clamped into a 1080p window"
+        );
     }
 
     #[test]
@@ -1394,9 +1431,8 @@ mod tests {
             raw("\\\\.\\DISPLAY2", [2560, 0, 4480, 1080], 1.0, false),
         ]);
         let mut config = config();
-        config.preferred_stage_monitor = crate::window_layout::PreferredStageMonitor::Device(
-            "\\\\.\\DISPLAY2".to_string(),
-        );
+        config.preferred_stage_monitor =
+            crate::window_layout::PreferredStageMonitor::Device("\\\\.\\DISPLAY2".to_string());
         let req = live_only(&topology, &config, LiveControlMode::Dock);
         let plan = solve(&req);
         assert_eq!(plan.live_monitor_index, Some(1));
@@ -1407,9 +1443,8 @@ mod tests {
     fn disconnected_pinned_monitor_falls_back_to_auto() {
         let topology = single([0, 0, 1920, 1080], 1.0);
         let mut config = config();
-        config.preferred_stage_monitor = crate::window_layout::PreferredStageMonitor::Device(
-            "\\\\.\\DISPLAY9".to_string(),
-        );
+        config.preferred_stage_monitor =
+            crate::window_layout::PreferredStageMonitor::Device("\\\\.\\DISPLAY9".to_string());
         let req = live_only(&topology, &config, LiveControlMode::Dock);
         let plan = solve(&req);
         assert_eq!(plan.live_monitor_index, Some(0));

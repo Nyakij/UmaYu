@@ -116,8 +116,12 @@ impl PixelRect {
     pub fn clamp_rect(self, inner: PixelRect) -> PixelRect {
         let width = inner.width().min(self.width()).max(0);
         let height = inner.height().min(self.height()).max(0);
-        let left = inner.left.clamp(self.left, (self.right - width).max(self.left));
-        let top = inner.top.clamp(self.top, (self.bottom - height).max(self.top));
+        let left = inner
+            .left
+            .clamp(self.left, (self.right - width).max(self.left));
+        let top = inner
+            .top
+            .clamp(self.top, (self.bottom - height).max(self.top));
         PixelRect {
             left,
             top,
@@ -205,7 +209,10 @@ impl AspectClass {
 
     /// A display wide enough to host a 16:9 stage and controls side by side.
     pub fn is_wide(self) -> bool {
-        matches!(self, Self::Standard | Self::Ultrawide | Self::SuperUltrawide)
+        matches!(
+            self,
+            Self::Standard | Self::Ultrawide | Self::SuperUltrawide
+        )
     }
 }
 
@@ -505,7 +512,10 @@ mod tests {
         assert_eq!(AspectClass::classify(1.6), AspectClass::Standard);
         assert_eq!(AspectClass::classify(16.0 / 9.0), AspectClass::Standard);
         assert_eq!(AspectClass::classify(21.0 / 9.0), AspectClass::Ultrawide);
-        assert_eq!(AspectClass::classify(32.0 / 9.0), AspectClass::SuperUltrawide);
+        assert_eq!(
+            AspectClass::classify(32.0 / 9.0),
+            AspectClass::SuperUltrawide
+        );
     }
 
     #[test]
@@ -543,7 +553,9 @@ mod tests {
         assert_eq!(topology.topology_class, TopologyClass::DualMonitor);
         assert_eq!(topology.primary().device_name, "\\\\.\\DISPLAY1");
         assert_eq!(
-            topology.monitor_by_device("\\\\.\\DISPLAY2").map(|m| m.index),
+            topology
+                .monitor_by_device("\\\\.\\DISPLAY2")
+                .map(|m| m.index),
             Some(1)
         );
         assert_eq!(topology.monitor_at_point(-10, 100).index, 1);

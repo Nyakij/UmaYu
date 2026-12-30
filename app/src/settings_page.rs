@@ -8,9 +8,12 @@ use eframe::egui::{
 };
 
 use crate::gamelive::installer;
+use crate::plugin_gate;
 use crate::theme::{self, Look, pal, size};
 use crate::ui_util::UiExt;
-use crate::ui_util::{ToastKind, badge, card, chibi, primary_button, segmented, semibold, web_link};
+use crate::ui_util::{
+    ToastKind, badge, card, chibi, primary_button, segmented, semibold, web_link,
+};
 use crate::window_layout::{LayoutStrategy, PreferredStageMonitor, TopologyClass};
 use crate::{App, Tab, lang, settings};
 
@@ -90,7 +93,7 @@ impl SettingsPage {
 }
 
 /// User-facing application name and version label displayed across Settings UI surfaces.
-pub const APP_DISPLAY_VERSION: &str = "UmaYu 0.8.2_beta";
+pub const APP_DISPLAY_VERSION: &str = "UmaYu 0.9.0_beta";
 
 /// Target setting updated when a background folder picker completes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +116,8 @@ pub(crate) enum FolderPickTarget {
     UmaYuLiveWorkDir,
     /// Local `UmaYuLive` add-on folder, used instead of downloading the kit.
     UmaYuLiveAddonDir,
+    /// The user-chosen `UmaYuChi.exe` launcher path.
+    UmaYuChiExe,
 }
 
 #[derive(Default)]
@@ -211,7 +216,9 @@ pub(crate) struct UnitySetupState {
 impl UnitySetupState {
     /// Whether a run is in flight.
     fn is_running(&self) -> bool {
-        self.job.as_ref().is_some_and(installer::SetupJob::is_running)
+        self.job
+            .as_ref()
+            .is_some_and(installer::SetupJob::is_running)
     }
 
     /// Stop the running download or Unity build now.
@@ -667,6 +674,9 @@ impl App {
         if !self.settings.open {
             return;
         }
+        // The `TEST` pass listens on the Settings window itself; text boxes and sliders keep
+        // their own arrow keys (`wants_keyboard_input`).
+        self.capture_test_pass(ctx);
         if !self.settings.name_loaded {
             self.settings.name = self.roster.profile.clone().unwrap_or_default();
             self.settings.name_loaded = true;
@@ -805,6 +815,9 @@ impl App {
                                         .on_hover_text(t!(what))
                                         .clicked()
                                     {
+                                        if page != self.settings.page {
+                                            self.commit_gameaudio_paths_if_changed();
+                                        }
                                         self.settings.page = page;
                                         self.settings.banner_stats_page = None;
                                     }
@@ -888,6 +901,7 @@ impl App {
         if close || modal.should_close() {
             self.save_trainer_name();
             self.commit_gameaudio_paths_if_changed();
+            self.clear_secret_input_drafts(ctx);
             self.settings.open = false;
             self.settings.paths_loaded = false;
             self.settings.global_path_dirty = false;
@@ -954,8 +968,7 @@ impl App {
         {
             self.settings.global_path_buf = self.gameaudio.global.game_path.clone();
         }
-        if !self.settings.jp_path_dirty
-            && self.settings.jp_path_buf != self.gameaudio.jp.game_path
+        if !self.settings.jp_path_dirty && self.settings.jp_path_buf != self.gameaudio.jp.game_path
         {
             self.settings.jp_path_buf = self.gameaudio.jp.game_path.clone();
         }
@@ -988,10 +1001,9 @@ impl App {
         if !self.settings.ffmpeg_dirty && self.settings.ffmpeg_path_buf != ffmpeg {
             self.settings.ffmpeg_path_buf = ffmpeg;
         }
-        let editor =
-            crate::settings::get(crate::gamelive::installer::SETTING_UNITY_EDITOR_EXE)
-                .and_then(|v| v.as_str().map(String::from))
-                .unwrap_or_default();
+        let editor = crate::settings::get(crate::gamelive::installer::SETTING_UNITY_EDITOR_EXE)
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_default();
         if !self.settings.unity_editor_dirty && self.settings.unity_editor_buf != editor {
             self.settings.unity_editor_buf = editor;
         }
@@ -1098,7 +1110,10 @@ impl App {
         if trimmed.is_empty() {
             crate::settings::set(installer::SETTING_ADDON_LOCAL_DIR, serde_json::Value::Null);
         } else {
-            crate::settings::set(installer::SETTING_ADDON_LOCAL_DIR, serde_json::json!(trimmed));
+            crate::settings::set(
+                installer::SETTING_ADDON_LOCAL_DIR,
+                serde_json::json!(trimmed),
+            );
         }
     }
 
@@ -1184,10 +1199,7 @@ impl App {
             }
             Err(err) => {
                 let reason = setup_error_text(&err);
-                self.toast(
-                    tf!("Automatic setup failed: {}", reason),
-                    ToastKind::Error,
-                );
+                self.toast(tf!("Automatic setup failed: {}", reason), ToastKind::Error);
                 self.setup.outcome = Some(Err(err));
             }
         }
@@ -1291,14 +1303,12 @@ impl App {
                         FolderPickTarget::GlobalDir => {
                             self.settings.global_path_buf = norm.clone();
                             self.settings.global_path_dirty = false;
-                            self.gameaudio
-                                .set_region_path(crate::gameaudio::GameRegion::Global, norm);
+                            self.save_region_path(crate::gameaudio::GameRegion::Global, norm);
                         }
                         FolderPickTarget::JpDir => {
                             self.settings.jp_path_buf = norm.clone();
                             self.settings.jp_path_dirty = false;
-                            self.gameaudio
-                                .set_region_path(crate::gameaudio::GameRegion::Jp, norm);
+                            self.save_region_path(crate::gameaudio::GameRegion::Jp, norm);
                         }
                         FolderPickTarget::ExportDir => {
                             self.settings.export_dir_buf = norm.clone();
@@ -1348,6 +1358,12 @@ impl App {
                             self.settings.addon_local_dir_dirty = false;
                             self.apply_addon_local_dir(norm);
                         }
+                        FolderPickTarget::UmaYuChiExe => {
+                            crate::settings::set(
+                                plugin_gate::LAUNCHER_SETTINGS_KEY,
+                                serde_json::json!(norm),
+                            );
+                        }
                     }
                 }
                 ctx.request_repaint();
@@ -1361,8 +1377,20 @@ impl App {
         }
     }
 
-    /// Persist any user-edited game audio paths on modal close (ignoring unmodified buffers).
-    fn commit_gameaudio_paths_if_changed(&mut self) {
+    /// Persist a region directory through the Settings UI and warn when the file could not be written.
+    fn save_region_path(&mut self, region: crate::gameaudio::GameRegion, path: String) -> bool {
+        let saved = self.gameaudio.set_region_path(region, path);
+        if !saved {
+            self.toast(
+                t!(crate::gameaudio::SETTINGS_WRITE_WARNING),
+                ToastKind::Warn,
+            );
+        }
+        saved
+    }
+
+    /// Persist any user-edited game audio paths on modal close or page/lifecycle boundaries.
+    pub(crate) fn commit_gameaudio_paths_if_changed(&mut self) {
         if !self.settings.paths_loaded {
             return;
         }
@@ -1372,18 +1400,15 @@ impl App {
             self.settings.global_path_buf = global_norm.clone();
             self.settings.global_path_dirty = false;
             if global_norm != self.gameaudio.global.game_path {
-                self.gameaudio
-                    .set_region_path(crate::gameaudio::GameRegion::Global, global_norm);
+                self.save_region_path(crate::gameaudio::GameRegion::Global, global_norm);
             }
         }
         if self.settings.jp_path_dirty {
-            let jp_norm =
-                crate::gameaudio::gamedir::normalize_path_str(&self.settings.jp_path_buf);
+            let jp_norm = crate::gameaudio::gamedir::normalize_path_str(&self.settings.jp_path_buf);
             self.settings.jp_path_buf = jp_norm.clone();
             self.settings.jp_path_dirty = false;
             if jp_norm != self.gameaudio.jp.game_path {
-                self.gameaudio
-                    .set_region_path(crate::gameaudio::GameRegion::Jp, jp_norm);
+                self.save_region_path(crate::gameaudio::GameRegion::Jp, jp_norm);
             }
         }
         if self.settings.export_dir_dirty {
@@ -1421,7 +1446,8 @@ impl App {
             let subtitle_trimmed = self.settings.subtitle_dir_buf.trim().to_string();
             self.settings.subtitle_dir_buf = subtitle_trimmed.clone();
             self.settings.subtitle_dir_dirty = false;
-            let current = crate::gamelive::subtitles::configured_subtitles_dir().unwrap_or_default();
+            let current =
+                crate::gamelive::subtitles::configured_subtitles_dir().unwrap_or_default();
             if subtitle_trimmed != current {
                 self.apply_subtitle_dir(subtitle_trimmed);
             }
@@ -1633,6 +1659,26 @@ impl App {
                     ui.label(semibold(t!("Start over"), size::BODY));
                     ui.add(
                         egui::Label::new(RichText::new(t!("Back this account up to profiles/backups, then empty the app for a new one. You'll be asked to confirm.")).size(size::SM).color(p.weak))
+                            .wrap(),
+                    );
+                });
+            });
+        });
+        ui.add_space(8.0);
+        egui::Frame::new().stroke(Stroke::new(1.0, p.bad.gamma_multiply(0.7))).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(12)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let b = egui::Button::new(RichText::new(t!("🗑 Reset app to factory defaults")).color(Color32::WHITE)).fill(p.bad).min_size(vec2(0.0, 30.0));
+                if ui.add(b).clicked() {
+                    self.factory_reset.confirm_open = true;
+                    self.factory_reset.typed.clear();
+                    *close = true;
+                }
+                ui.add_space(12.0);
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.label(semibold(t!("Factory reset"), size::BODY));
+                    ui.add(
+                        egui::Label::new(RichText::new(t!("Permanently delete all user data, settings, caches, chat history, saved API keys and the auto-start entry, then return to first-launch setup. You'll be asked to confirm by typing RESET.")).size(size::SM).color(p.weak))
                             .wrap(),
                     );
                 });
@@ -1862,6 +1908,7 @@ impl App {
             "Choose which tabs appear in the top bar. Home is always shown.",
             |ui| {
                 let mut show_collection = !self.hidden_tabs.contains("collection");
+                let mut show_gallery = !self.hidden_tabs.contains("card_gallery");
                 let mut show_career = !self.hidden_tabs.contains("career");
                 let mut show_ask = !self.hidden_tabs.contains("ask");
                 let mut show_music = !self.hidden_tabs.contains("music");
@@ -1875,6 +1922,13 @@ impl App {
                         .changed()
                     {
                         self.set_tab_hidden("collection", !show_collection);
+                    }
+                    if ui
+                        .tick(&mut show_gallery, t!("📖 Encyclopedia"))
+                        .on_hover_text(t!("Show or hide the Encyclopedia tab"))
+                        .changed()
+                    {
+                        self.set_tab_hidden("card_gallery", !show_gallery);
                     }
                     if ui
                         .tick(&mut show_career, t!("🏇 Career"))
@@ -1973,19 +2027,41 @@ impl App {
                         tray.set_visible(false);
                     }
                 }
-                if ui
-                    .tick(
-                        &mut self.tray_close_to_tray,
-                        t!("Close window → minimize to tray"),
-                    )
-                    .on_hover_text(t!(
-                        "Closing the window hides the app to the tray and keeps music playing; quit from the tray menu."
-                    ))
-                    .changed()
-                {
-                    crate::settings::set(
-                        "tray_close_to_tray",
-                        serde_json::json!(self.tray_close_to_tray),
+                ui.add_space(6.0);
+                ui.label(RichText::new(t!("When closing the window")).size(size::SM));
+                let mut behavior = self.close_behavior;
+                for (value, label) in [
+                    (crate::tray::CloseBehavior::Ask, t!("Ask every time")),
+                    (
+                        crate::tray::CloseBehavior::HideToTray,
+                        t!("Hide to system tray"),
+                    ),
+                    (
+                        crate::tray::CloseBehavior::ExitApp,
+                        t!("Exit app completely"),
+                    ),
+                ] {
+                    if ui.radio_value(&mut behavior, value, label).changed() {
+                        self.remember_close_behavior(value);
+                        if value == crate::tray::CloseBehavior::HideToTray && !self.tray_enabled {
+                            self.tray_enabled = true;
+                            crate::settings::set("tray_enabled", serde_json::json!(true));
+                            if self.tray.is_none() {
+                                self.init_tray(ui.ctx());
+                            }
+                            if let Some(tray) = self.tray.as_ref() {
+                                tray.set_visible(true);
+                            }
+                        }
+                    }
+                }
+                if !self.tray_enabled {
+                    ui.label(
+                        RichText::new(t!(
+                            "The tray icon is off, so closing the window cannot hide UmaYu until it is turned on above."
+                        ))
+                        .size(size::SM)
+                        .color(theme::pal(ui).warn),
                     );
                 }
             },
@@ -2055,6 +2131,34 @@ impl App {
             },
         );
         self.settings_window_layout(ui);
+        let p = pal(ui);
+        heading(ui, "Advanced (Developer mode)");
+        card(ui, |ui| {
+            let mut dev = crate::settings::developer_mode();
+            ui.horizontal_wrapped(|ui| {
+                if ui.checkbox(&mut dev, t!("Developer mode")).changed() {
+                    crate::settings::set_developer_mode(dev);
+                    if dev {
+                        self.toast(t!("Developer mode enabled."), ToastKind::Info);
+                    } else if self.stop_developer_race3d() {
+                        self.toast(
+                            t!("Developer mode turned off and Race 3D stopped."),
+                            ToastKind::Info,
+                        );
+                    } else {
+                        self.toast(t!("Developer mode turned off."), ToastKind::Info);
+                    }
+                }
+                let _ = badge(ui, t!("Developer"), p.warn);
+            });
+            ui.label(
+                RichText::new(t!(
+                    "Enable to reveal experimental developer features such as 3D Race Simulation (UmaYuLive) in Race sim."
+                ))
+                .size(size::XS)
+                .color(p.weak),
+            );
+        });
     }
 
     /// The Window & Monitor Layout section of Appearance: what the engine detects, how it should
@@ -2076,7 +2180,7 @@ impl App {
                 if plan.live_monitor_index == Some(monitor.index) {
                     roles.push(("3D Stage", p.good));
                 }
-                if plan.race_monitor_index == Some(monitor.index) {
+                if crate::settings::developer_mode() && plan.race_monitor_index == Some(monitor.index) {
                     roles.push(("Race 3D", p.gold));
                 }
             }
@@ -2166,8 +2270,7 @@ impl App {
                 {
                     self.window_layout.set_strategy(picked);
                 }
-                if self.window_layout.config().strategy
-                    == LayoutStrategy::MultiMonitorDedicated
+                if self.window_layout.config().strategy == LayoutStrategy::MultiMonitorDedicated
                     && self.window_layout.topology().topology_class == TopologyClass::SingleMonitor
                 {
                     ui.label(
@@ -2424,18 +2527,12 @@ impl App {
                     let mut offset = crate::time_sync::manual_offset_mins();
                     let before = offset;
                     egui::ComboBox::from_id_salt("notif_manual_offset")
-                        .selected_text(
-                            RichText::new(crate::live::tz_label(offset)).size(size::SM),
-                        )
+                        .selected_text(RichText::new(crate::live::tz_label(offset)).size(size::SM))
                         .width(120.0)
                         .show_ui(ui, |ui| {
                             let mut mins = -12 * 60;
                             while mins <= 14 * 60 {
-                                ui.selectable_value(
-                                    &mut offset,
-                                    mins,
-                                    crate::live::tz_label(mins),
-                                );
+                                ui.selectable_value(&mut offset, mins, crate::live::tz_label(mins));
                                 mins += 15;
                             }
                         });
@@ -2459,9 +2556,7 @@ impl App {
                     );
                     if ui
                         .add(egui::Button::new(t!("↻ Sync now")))
-                        .on_hover_text(t!(
-                            "Re-sync the clock and re-detect the timezone right now"
-                        ))
+                        .on_hover_text(t!("Re-sync the clock and re-detect the timezone right now"))
                         .clicked()
                     {
                         let ctx = ui.ctx().clone();
@@ -2478,7 +2573,7 @@ impl App {
         setting_row(
             ui,
             "Today's notification",
-            "Exactly what the next notification will say.",
+            "Exactly what the next notification will say: the day's top items, one line each.",
             |ui| match preview.as_ref() {
                 Some(digest) => {
                     ui.label(semibold(&digest.title, size::BODY));
@@ -2506,7 +2601,9 @@ impl App {
                 ui.label(RichText::new(t!("Sending…")).color(p.weak));
             } else if ui
                 .add(egui::Button::new(t!("🔔 Send test notification")))
-                .on_hover_text(t!("Post today's schedule to the Windows notification centre now"))
+                .on_hover_text(t!(
+                    "Post today's schedule to the Windows notification centre now"
+                ))
                 .clicked()
             {
                 let ctx = ui.ctx().clone();
@@ -2514,10 +2611,18 @@ impl App {
             }
             match &last {
                 Some(Ok(msg)) => {
-                    ui.label(RichText::new(format!("✔ {msg}")).size(size::SM).color(p.good));
+                    ui.label(
+                        RichText::new(format!("✔ {msg}"))
+                            .size(size::SM)
+                            .color(p.good),
+                    );
                 }
                 Some(Err(err)) => {
-                    ui.label(RichText::new(format!("✖ {err}")).size(size::SM).color(p.bad));
+                    ui.label(
+                        RichText::new(format!("✖ {err}"))
+                            .size(size::SM)
+                            .color(p.bad),
+                    );
                 }
                 None => {}
             }
@@ -2547,10 +2652,7 @@ impl App {
                                 .unwrap_or_default(),
                         );
                     if ui
-                        .add_enabled(
-                            !empty,
-                            egui::Button::new(t!("🗑 Clear banner cache")),
-                        )
+                        .add_enabled(!empty, egui::Button::new(t!("🗑 Clear banner cache")))
                         .on_hover_text(t!("Delete every cached banner image"))
                         .clicked()
                     {
@@ -2647,6 +2749,26 @@ impl App {
                 }
             },
         );
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(semibold(
+                    t!("🧪 Recommended decks & Inheritance (Beta)"),
+                    size::BODY,
+                ));
+                ui.add_space(4.0);
+                badge(ui, t!("Beta"), p.accent);
+            });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(t!(
+                    "Recommended decks and Inheritance in the Encyclopedia are currently in Beta. Both advisors run only when you ask; simulation scoring, spark plans, and AI suggestions are still being tuned."
+                ))
+                .size(size::SM)
+                .color(p.weak),
+            );
+        });
+        ui.add_space(theme::space(theme::gap::XS));
+        self.umamoe_settings(ui);
         heading(ui, "Refreshing it");
         ui.label(
             RichText::new(t!("Install Python 3, then run one of these in PowerShell from the UmaYu folder, and press 🔄 Reload (F5). The meta sheet changes most often."))
@@ -2671,6 +2793,154 @@ impl App {
                 let _ = std::process::Command::new("explorer").arg(root.join("knowledge").join("data")).spawn();
             }
         });
+    }
+
+    fn umamoe_settings(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        setting_row(
+            ui,
+            "uma.moe API",
+            "Optional key for uma.moe's inheritance API. Public versioned resources sync without a key; the key is stored only in the Windows Credential Vault (DPAPI) and never written to settings.json. Environment fallback: UMA_MOE_API_KEY.",
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(self.umamoe.key_source_label())
+                            .size(size::SM)
+                            .color(if self.umamoe.saved_key.is_some() {
+                                p.good
+                            } else {
+                                p.weak
+                            }),
+                    );
+                    if let Some(hint) = self.umamoe.masked_hint() {
+                        ui.label(
+                            RichText::new(hint)
+                                .size(size::SM)
+                                .color(p.weak)
+                                .monospace(),
+                        );
+                    }
+                });
+                if let Some(err) = self.umamoe.key_error.clone() {
+                    ui.label(RichText::new(format!("⚠ {err}")).size(size::SM).color(p.warn));
+                }
+                let (_, enter_save) = crate::ask::secret_input_row(
+                    ui,
+                    "umamoe_api_key_input",
+                    t!("Paste your uma.moe API key"),
+                    &mut self.umamoe.key_input,
+                    &mut self.umamoe.key_revealed,
+                    &mut self.umamoe.key_revealed_until,
+                );
+                ui.horizontal(|ui| {
+                    let save_clicked = ui
+                        .button(t!("💾 Save key"))
+                        .on_hover_text(t!("Encrypt the key with DPAPI and store it in vault.dat"))
+                        .clicked();
+                    if save_clicked || (enter_save && !self.umamoe.key_input.trim().is_empty()) {
+                        match self.umamoe.save_key() {
+                            Ok(()) => {
+                                crate::ask::clear_text_edit_undoer(
+                                    ui.ctx(),
+                                    "umamoe_api_key_input",
+                                );
+                                self.toast(
+                                    t!("Saved the uma.moe API key in encrypted vault.dat."),
+                                    ToastKind::Success,
+                                );
+                            }
+                            Err(err) => self.toast(err, ToastKind::Warn),
+                        }
+                    }
+                    if (self.umamoe.saved_key.is_some()
+                        || crate::ai_security::vault_has_umamoe_key())
+                        && ui
+                            .button(t!("Forget saved key"))
+                            .on_hover_text(t!("Remove the uma.moe API key from vault.dat"))
+                            .clicked()
+                    {
+                        match self.umamoe.clear_key() {
+                            Ok(()) => {
+                                crate::ask::clear_text_edit_undoer(
+                                    ui.ctx(),
+                                    "umamoe_api_key_input",
+                                );
+                                self.toast(
+                                    t!("Forgot the saved uma.moe API key."),
+                                    ToastKind::Success,
+                                );
+                            }
+                            Err(err) => self.toast(err, ToastKind::Warn),
+                        }
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if self.umamoe.syncing {
+                        ui.spinner();
+                        ui.label(RichText::new(t!("Syncing…")).color(p.weak));
+                    } else if ui
+                        .add(egui::Button::new(t!("🔌 Verify & Sync")))
+                        .on_hover_text(t!(
+                            "Fetch the versioned uma.moe resources, verify the key when set, and refresh the 24-hour cache"
+                        ))
+                        .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        self.umamoe.start_verify_and_sync(&ctx, true);
+                    }
+                    if ui
+                        .button(t!("↻ Refresh cache stats"))
+                        .on_hover_text(t!("Re-read the uma.moe cache size from disk"))
+                        .clicked()
+                    {
+                        self.umamoe.cache_info = crate::umamoe::cache_info();
+                    }
+                    if ui
+                        .button(t!("🗑 Clear cache"))
+                        .on_hover_text(t!("Delete every cached uma.moe resource file"))
+                        .clicked()
+                    {
+                        match crate::umamoe::clear_cache() {
+                            Ok(()) => {
+                                self.umamoe.snapshot = None;
+                                self.umamoe.cache_info = crate::umamoe::cache_info();
+                                self.toast(
+                                    t!("Cleared the uma.moe cache."),
+                                    ToastKind::Success,
+                                );
+                            }
+                            Err(err) => self.toast(err, ToastKind::Warn),
+                        }
+                    }
+                    crate::ui_util::web_link(ui, "🌐 uma.moe", "https://uma.moe");
+                });
+                let info = self.umamoe.cache_info.clone();
+                let cache_line = if info.files == 0 {
+                    t!("No cached uma.moe data yet.").to_string()
+                } else {
+                    tf!(
+                        "{} cached files · {}",
+                        info.files,
+                        crate::gamelive::format_byte_size(info.bytes)
+                    )
+                };
+                ui.label(RichText::new(cache_line).size(size::SM).color(p.weak));
+                if let Some((note, ok)) = self.umamoe.verify_note.clone() {
+                    ui.label(
+                        RichText::new(format!("{} {note}", if ok { "✔" } else { "✖" }))
+                            .size(size::SM)
+                            .color(if ok { p.good } else { p.warn }),
+                    );
+                }
+                ui.label(
+                    RichText::new(t!(
+                        "Public resources (character, affinity, factors) sync without a key. The API key is optional and only used for inheritance candidate queries."
+                    ))
+                    .size(size::XS)
+                    .color(p.weak),
+                );
+            },
+        );
     }
 
     pub(crate) fn gameaudio_music_prefs(&mut self, ui: &mut egui::Ui) {
@@ -2868,7 +3138,9 @@ impl App {
         let fraction = if finished {
             1.0
         } else {
-            stage.map_or(0.0, |s| s.number() as f32 / installer::SetupStage::COUNT as f32)
+            stage.map_or(0.0, |s| {
+                s.number() as f32 / installer::SetupStage::COUNT as f32
+            })
         };
         let label = match (stage, &self.setup.outcome) {
             (_, Some(Ok(_))) => t!("✔ Finished").to_string(),
@@ -2991,12 +3263,7 @@ impl App {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         for line in &lines {
-                            ui.label(
-                                RichText::new(line)
-                                    .monospace()
-                                    .size(size::XS)
-                                    .color(p.weak),
-                            );
+                            ui.label(RichText::new(line).monospace().size(size::XS).color(p.weak));
                         }
                     });
             });
@@ -3121,11 +3388,7 @@ impl App {
                 _ => t!("Unity Editor").to_string(),
             };
             prereq_badge(ui, report.as_ref().map(|_| editor.is_some()), &editor_label);
-            prereq_badge(
-                ui,
-                report.as_ref().map(|r| r.il2cpp),
-                t!("IL2CPP module"),
-            );
+            prereq_badge(ui, report.as_ref().map(|r| r.il2cpp), t!("IL2CPP module"));
             prereq_badge(
                 ui,
                 report.as_ref().map(|r| r.vs_cpp_tools),
@@ -3203,10 +3466,11 @@ impl App {
                         let trimmed = self.settings.unity_editor_buf.trim().to_string();
                         self.settings.unity_editor_buf = trimmed.clone();
                         self.settings.unity_editor_dirty = false;
-                        let saved =
-                            crate::settings::get(crate::gamelive::installer::SETTING_UNITY_EDITOR_EXE)
-                                .and_then(|v| v.as_str().map(String::from))
-                                .unwrap_or_default();
+                        let saved = crate::settings::get(
+                            crate::gamelive::installer::SETTING_UNITY_EDITOR_EXE,
+                        )
+                        .and_then(|v| v.as_str().map(String::from))
+                        .unwrap_or_default();
                         if trimmed != saved {
                             self.apply_unity_editor(trimmed);
                         }
@@ -3239,11 +3503,7 @@ impl App {
                             .color(p.warn),
                     );
                 } else {
-                    ui.label(
-                        RichText::new(&detected)
-                            .size(size::XS)
-                            .color(p.weak),
-                    );
+                    ui.label(RichText::new(&detected).size(size::XS).color(p.weak));
                 }
             },
         );
@@ -3291,13 +3551,9 @@ impl App {
                     None => t!("Not measured").to_string(),
                 };
                 ui.label(
-                    RichText::new(tf!(
-                        "{} · {} free",
-                        workspace.display(),
-                        free_text
-                    ))
-                    .size(size::XS)
-                    .color(p.weak),
+                    RichText::new(tf!("{} · {} free", workspace.display(), free_text))
+                        .size(size::XS)
+                        .color(p.weak),
                 );
                 match report.as_ref().map(|r| &r.installed_exe) {
                     Some(crate::gamelive::installer::InstalledExe::Ready(_)) => {
@@ -3527,8 +3783,7 @@ impl App {
                         if self.settings.screenshot_dir_dirty
                             && (resp.lost_focus() || (resp.has_focus() && enter_pressed))
                         {
-                            let trimmed =
-                                self.settings.live_screenshot_dir_buf.trim().to_string();
+                            let trimmed = self.settings.live_screenshot_dir_buf.trim().to_string();
                             self.settings.live_screenshot_dir_buf = trimmed.clone();
                             self.settings.screenshot_dir_dirty = false;
                             if trimmed != self.live_tab.screenshot_dir.as_deref().unwrap_or("") {
@@ -4044,7 +4299,10 @@ impl App {
                         .width(240.0)
                         .show_ui(ui, |ui| {
                             for preset in crate::gamelive::UnityResolutionPreset::ALL {
-                                if ui.selectable_label(picked == preset, t!(preset.label())).clicked() {
+                                if ui
+                                    .selectable_label(picked == preset, t!(preset.label()))
+                                    .clicked()
+                                {
                                     picked = preset;
                                 }
                             }
@@ -4086,141 +4344,154 @@ impl App {
                 },
             );
 
-            setting_row(
-                ui,
-                "Race 3D start",
-                "When a Race 3D run sends the start command to the Unity window: after the pre-race moment on the gate has finished, or only when you press Play.",
-                |ui| {
-                    let mut mode = crate::race3d::configured_start_mode();
-                    let options = [
-                        (
-                            crate::race3d::RaceStartMode::AfterStaging,
-                            t!("Automatic after the pre-race moment").to_string(),
-                            t!(
-                                "The entry board and its countdown play out, then the race starts on its own"
-                            ),
-                        ),
-                        (
-                            crate::race3d::RaceStartMode::Manual,
-                            t!("Wait for Play").to_string(),
-                            t!(
-                                "Every trace loads first and the pre-race moment stays up until you press Play"
-                            ),
-                        ),
-                    ];
-                    segmented(ui, &mut mode, &options);
-                    if mode != crate::race3d::configured_start_mode() {
-                        crate::race3d::set_start_mode(mode);
-                    }
-                },
-            );
+            if crate::settings::developer_mode() {
+                ui.add_space(theme::space(theme::gap::XS));
+                ui.horizontal(|ui| {
+                    ui.label(semibold(t!("🏁 Race 3D"), size::BODY));
+                    let _ = badge(ui, t!("Developer"), p.warn);
+                });
 
-            setting_row(
-                ui,
-                "Race 3D choice at Run",
-                "Ask 2D or 3D every time you press Run in Race sim, instead of always simulating in this window.",
-                |ui| {
-                    let mut enabled = crate::race3d::race_enabled();
-                    if ui
-                        .checkbox(&mut enabled, t!("Ask 2D or 3D at Run"))
-                        .on_hover_text(t!(
-                            "When off, Run always simulates in this window and Race 3D is only reachable from the simulator's own setup"
-                        ))
-                        .changed()
-                    {
-                        crate::settings::set("gamelive_race_enabled", serde_json::json!(enabled));
-                    }
-                },
-            );
+                setting_row(
+                    ui,
+                    "Race 3D start",
+                    "When a Race 3D run sends the start command to the Unity window: after the pre-race moment on the gate has finished, or only when you press Play.",
+                    |ui| {
+                        let mut mode = crate::race3d::configured_start_mode();
+                        let options = [
+                            (
+                                crate::race3d::RaceStartMode::AfterStaging,
+                                t!("Automatic after the pre-race moment").to_string(),
+                                t!(
+                                    "The entry board and its countdown play out, then the race starts on its own"
+                                ),
+                            ),
+                            (
+                                crate::race3d::RaceStartMode::Manual,
+                                t!("Wait for Play").to_string(),
+                                t!(
+                                    "Every trace loads first and the pre-race moment stays up until you press Play"
+                                ),
+                            ),
+                        ];
+                        segmented(ui, &mut mode, &options);
+                        if mode != crate::race3d::configured_start_mode() {
+                            crate::race3d::set_start_mode(mode);
+                        }
+                    },
+                );
 
-            setting_row(
-                ui,
-                "Race 3D field size",
-                "How many umas line up in the 3D race: the two Race sim umas, plus generated rivals. The Run popup starts from this value.",
-                |ui| {
-                    let mut count = crate::race3d::configured_uma_count();
-                    ui.horizontal(|ui| {
+                setting_row(
+                    ui,
+                    "Race 3D choice at Run",
+                    "Ask 2D or 3D every time you press Run in Race sim, instead of always simulating in this window.",
+                    |ui| {
+                        let mut enabled = crate::race3d::race_enabled();
                         if ui
-                            .add(
-                                egui::Slider::new(&mut count, 2..=18)
-                                    .clamping(egui::SliderClamping::Always),
-                            )
+                            .checkbox(&mut enabled, t!("Ask 2D or 3D at Run"))
+                            .on_hover_text(t!(
+                                "When off, Run always simulates in this window and Race 3D is only reachable from the simulator's own setup"
+                            ))
                             .changed()
                         {
-                            crate::race3d::set_uma_count(count);
+                            crate::settings::set(
+                                "gamelive_race_enabled",
+                                serde_json::json!(enabled),
+                            );
                         }
-                        ui.label(
-                            RichText::new(if count == 2 {
-                                t!("Uma 1 vs Uma 2").to_string()
-                            } else {
-                                tf!("2 umas + {} rivals", count - 2)
-                            })
-                            .size(size::SM)
-                            .color(p.weak),
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Race 3D field size",
+                    "How many umas line up in the 3D race: the two Race sim umas, plus generated rivals. The Run popup starts from this value.",
+                    |ui| {
+                        let mut count = crate::race3d::configured_uma_count();
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut count, 2..=18)
+                                        .clamping(egui::SliderClamping::Always),
+                                )
+                                .changed()
+                            {
+                                crate::race3d::set_uma_count(count);
+                            }
+                            ui.label(
+                                RichText::new(if count == 2 {
+                                    t!("Uma 1 vs Uma 2").to_string()
+                                } else {
+                                    tf!("2 umas + {} rivals", count - 2)
+                                })
+                                .size(size::SM)
+                                .color(p.weak),
+                            );
+                        });
+                    },
+                );
+
+                setting_row(
+                    ui,
+                    "Race 3D pre-race",
+                    "The pre-race moment shown before the gate: the entry board, or the paddock when this install has one.",
+                    |ui| {
+                        let mut staging = crate::race3d::configured_staging();
+                        segmented(
+                            ui,
+                            &mut staging,
+                            &[
+                                (
+                                    "entry",
+                                    t!("Entry board").to_string(),
+                                    t!("List the field on the entry board, then the gate"),
+                                ),
+                                (
+                                    "paddock",
+                                    t!("Paddock").to_string(),
+                                    t!(
+                                        "The paddock view when this install has one; it falls back to the entry board and says so"
+                                    ),
+                                ),
+                            ],
                         );
-                    });
-                },
-            );
+                        if staging != crate::race3d::configured_staging() {
+                            crate::race3d::set_staging(staging);
+                        }
+                    },
+                );
 
-            setting_row(
-                ui,
-                "Race 3D pre-race",
-                "The pre-race moment shown before the gate: the entry board, or the paddock when this install has one.",
-                |ui| {
-                    let mut staging = crate::race3d::configured_staging();
-                    segmented(
-                        ui,
-                        &mut staging,
-                        &[
-                            (
-                                "entry",
-                                t!("Entry board").to_string(),
-                                t!("List the field on the entry board, then the gate"),
-                            ),
-                            (
-                                "paddock",
-                                t!("Paddock").to_string(),
-                                t!(
-                                    "The paddock view when this install has one; it falls back to the entry board and says so"
+                setting_row(
+                    ui,
+                    "Race 3D course intro",
+                    "The opening flyover shown before the gate: the game's own title camera, or nothing at all.",
+                    |ui| {
+                        let mut intro = crate::race3d::configured_intro_key();
+                        segmented(
+                            ui,
+                            &mut intro,
+                            &[
+                                (
+                                    "camera",
+                                    t!("Course camera").to_string(),
+                                    t!(
+                                        "Fly over the course with the game's own title camera, or a procedural aerial sweep when this install has no clip"
+                                    ),
                                 ),
-                            ),
-                        ],
-                    );
-                    if staging != crate::race3d::configured_staging() {
-                        crate::race3d::set_staging(staging);
-                    }
-                },
-            );
-
-            setting_row(
-                ui,
-                "Race 3D course intro",
-                "The opening flyover shown before the gate: the game's own title camera, or nothing at all.",
-                |ui| {
-                    let mut intro = crate::race3d::configured_intro_key();
-                    segmented(
-                        ui,
-                        &mut intro,
-                        &[
-                            (
-                                "camera",
-                                t!("Course camera").to_string(),
-                                t!(
-                                    "Fly over the course with the game's own title camera, or a procedural aerial sweep when this install has no clip"
+                                (
+                                    "off",
+                                    t!("No intro").to_string(),
+                                    t!(
+                                        "Skip the flyover and go straight from the entry board to the gate"
+                                    ),
                                 ),
-                            ),
-                            (
-                                "off",
-                                t!("No intro").to_string(),
-                                t!("Skip the flyover and go straight from the entry board to the gate"),
-                            ),
-                        ],
-                    );
-                    if intro != crate::race3d::configured_intro_key() {
-                        crate::race3d::set_intro(intro);
-                    }
-                },
-            );
+                            ],
+                        );
+                        if intro != crate::race3d::configured_intro_key() {
+                            crate::race3d::set_intro(intro);
+                        }
+                    },
+                );
+            }
 
             setting_row(
                 ui,
@@ -4376,8 +4647,7 @@ impl App {
                             self.settings.global_path_buf = norm.clone();
                             self.settings.global_path_dirty = false;
                             if norm != self.gameaudio.global.game_path {
-                                self.gameaudio
-                                    .set_region_path(crate::gameaudio::GameRegion::Global, norm);
+                                self.save_region_path(crate::gameaudio::GameRegion::Global, norm);
                             }
                         }
                         if ui
@@ -4400,6 +4670,7 @@ impl App {
                             ))
                             .clicked()
                         {
+                            self.commit_gameaudio_paths_if_changed();
                             self.gameaudio
                                 .start_load_region(crate::gameaudio::GameRegion::Global);
                         }
@@ -4488,8 +4759,7 @@ impl App {
                             self.settings.jp_path_buf = norm.clone();
                             self.settings.jp_path_dirty = false;
                             if norm != self.gameaudio.jp.game_path {
-                                self.gameaudio
-                                    .set_region_path(crate::gameaudio::GameRegion::Jp, norm);
+                                self.save_region_path(crate::gameaudio::GameRegion::Jp, norm);
                             }
                         }
                         if ui
@@ -4510,6 +4780,7 @@ impl App {
                             .on_hover_text(t!("Reload JP manifest and master databases from disk"))
                             .clicked()
                         {
+                            self.commit_gameaudio_paths_if_changed();
                             self.gameaudio
                                 .start_load_region(crate::gameaudio::GameRegion::Jp);
                         }
@@ -4647,7 +4918,7 @@ impl App {
                                 self.settings.jp_path_dirty = false;
                             }
                         }
-                        self.gameaudio.set_region_path(reg, norm);
+                        self.save_region_path(reg, norm);
                     }
                 });
             },
@@ -4756,6 +5027,16 @@ impl App {
                         "🔑 Claude API · your key",
                         "Claude with your own Anthropic API key; use is billed to that key.",
                     ),
+                    (
+                        crate::ask::Backend::GoogleApi,
+                        "✨ Google Gemini API · your key",
+                        "Google Gemini with your own API key; use is billed to that key.",
+                    ),
+                    (
+                        crate::ask::Backend::CommandCode,
+                        "⚡ Command Code API · your key",
+                        "Access curated Claude, GPT, Gemini, and open models via Command Code Provider API with your key.",
+                    ),
                 ];
                 ui.add_enabled_ui(!busy, |ui| {
                     if let Some(b) = big_choice(ui, self.ask.backend, &options) {
@@ -4781,10 +5062,14 @@ impl App {
         ui.set_max_width(ui.available_width().min(560.0));
         let root = self.root.clone();
         let exe_missing = self.ask.oc.exe.is_none();
-        match self.ask.backend {
-            crate::ask::Backend::OpenCode if exe_missing => self.opencode_install_ui(ui),
+        let key_toast = match self.ask.backend {
+            crate::ask::Backend::OpenCode if exe_missing => {
+                self.opencode_install_ui(ui);
+                None
+            }
             crate::ask::Backend::OpenCode => {
-                App::opencode_settings(ui, &mut self.ask, root.as_deref(), busy)
+                App::opencode_settings(ui, &mut self.ask, root.as_deref(), busy);
+                None
             }
             crate::ask::Backend::Ollama => {
                 // OpenCode is the local bridge for Ollama too, so it still has to be installed.
@@ -4795,12 +5080,28 @@ impl App {
                     ui.add_space(6.0);
                 }
                 App::ollama_settings(ui, &mut self.ask, busy);
+                None
             }
             crate::ask::Backend::ClaudeApi => App::claude_api_settings(ui, &mut self.ask),
+            crate::ask::Backend::GoogleApi => App::google_api_settings(ui, &mut self.ask),
+            crate::ask::Backend::CommandCode => App::commandcode_api_settings(ui, &mut self.ask),
+        };
+        if let Some((msg, kind)) = key_toast {
+            self.toast(msg, kind);
         }
         ui.add_space(8.0);
         self.settings_privacy(ui);
         App::agent_permissions(ui, &mut self.ask);
+        ui.add_space(8.0);
+        App::chat_history_settings(ui, &mut self.ask);
+        let privacy = self.privacy_options();
+        App::chat_log_settings(ui, &mut self.ask, &privacy);
+        App::thinking_settings_ui(ui, &mut self.ask);
+        if let Some((msg, kind)) = App::search_settings_ui(ui, &mut self.ask) {
+            self.toast(msg, kind);
+        }
+        App::followups_settings_ui(ui, &mut self.ask);
+        crate::ask_beta_ui::beta_settings_ui(ui, &mut self.ask);
     }
 
     /// Settings → AI assistant: what protects the backend in use, and the switches behind it.
@@ -4811,6 +5112,8 @@ impl App {
         heading(ui, "🛡 Privacy & Security");
         let (posture, all_on) = self.ask.security_posture();
         badge(ui, posture, if all_on { p.good } else { p.warn });
+        ui.add_space(6.0);
+        self.vault_security_settings(ui);
         ui.add_space(6.0);
 
         let mut secrets = crate::ai_security::redact_cloud_secrets();
@@ -4892,6 +5195,22 @@ impl App {
                 ui.add_space(10.0);
                 ui.label(semibold(APP_DISPLAY_VERSION, size::XL));
                 ui.label(RichText::new(t!("Your Uma Musume: Pretty Derby (Global) companion. Plan careers on the community meta, race them in a real simulator, and keep your whole collection at hand.")).color(p.weak));
+                if let Some(report) = &self.startup.report {
+                    let details = report
+                        .stages()
+                        .iter()
+                        .map(|(id, duration)| {
+                            format!("{}: {} ms", t!(id.label()), duration.as_millis())
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ui.label(
+                        RichText::new(tf!("Last startup: {} ms", report.total_ms()))
+                            .size(size::XS)
+                            .color(p.weak),
+                    )
+                    .on_hover_text(details);
+                }
             });
         });
         ui.add_space(6.0);
@@ -4972,11 +5291,191 @@ impl App {
         ui.label(RichText::new(t!("GPL-3.0-or-later: the race simulator ports Moomoolator, which is GPL-3.0-or-later. The source is on GitHub and in the app folder.")).color(p.weak));
         ui.label(RichText::new(t!("Uma Musume: Pretty Derby is © Cygames, Inc. UmaYu is an unofficial fan project, not affiliated with or endorsed by Cygames.")).size(size::SM).color(p.weak));
         heading(ui, "Keyboard shortcuts");
-        let groups = crate::shortcuts::shortcut_groups(
-            self.gameaudio.enabled,
-            self.gamelive.enabled,
-        );
+        let groups =
+            crate::shortcuts::shortcut_groups(self.gameaudio.enabled, self.gamelive.enabled);
         crate::shortcuts::draw_reference(ui, &groups);
+        self.settings_test_gate(ui);
+    }
+
+    /// Feeds arrow keys into the `TEST` pass while Settings holds the keyboard and the switch is
+    /// on. `plugin_gate` keeps at most the last eight keys, so an early press costs nothing.
+    /// Only a focused text box takes the arrow keys away; a clicked button keeps focus in egui,
+    /// and stealing the pass right after the switch would make the gate unusable.
+    fn capture_test_pass(&mut self, ctx: &egui::Context) {
+        if !self.gate.is_enabled() || self.gate.is_unlocked() || ctx.text_edit_focused() {
+            return;
+        }
+        let pressed: Vec<plugin_gate::ArrowKey> = ctx.input(|input| {
+            input
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    } => plugin_gate::ArrowKey::from_egui_key(*key),
+                    _ => None,
+                })
+                .collect()
+        });
+        for key in pressed {
+            match self.gate.press(key) {
+                plugin_gate::PressOutcome::Unlocked => {
+                    self.toast(t!("TEST enabled"), ToastKind::Success);
+                    ctx.request_repaint();
+                }
+                plugin_gate::PressOutcome::Error(message) => {
+                    self.toast(message, ToastKind::Error);
+                }
+                plugin_gate::PressOutcome::Idle | plugin_gate::PressOutcome::Progress => {}
+            }
+        }
+    }
+
+    /// The `TEST` block at the bottom of About: the unofficial plug-in switch, how far the pass
+    /// has come, and — only once unlocked — the launcher.
+    fn settings_test_gate(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        heading(ui, "TEST (unofficial plug-in)");
+        ui.label(
+            RichText::new(t!("Access to the unofficial UmaYuChi companion. Turn TEST on, then press the arrow-key pass while this window holds the keyboard."))
+                .size(size::SM)
+                .color(p.weak),
+        );
+        ui.add_space(4.0);
+        setting_row(
+            ui,
+            "TEST",
+            "Off keeps the plug-in locked and forgets the pass; On waits for the arrow-key pass in this window.",
+            |ui| {
+                let mut on = self.gate.is_enabled();
+                let options = [
+                    (false, "Off".to_string(), t!("UmaYuChi stays locked")),
+                    (true, "On".to_string(), t!("Wait for the arrow-key pass")),
+                ];
+                segmented(ui, &mut on, &options);
+                if on != self.gate.is_enabled() {
+                    match self.gate.set_enabled(on) {
+                        Ok(()) if !on => self.toast(
+                            t!("TEST is off: UmaYuChi is locked again and the pass is forgotten."),
+                            ToastKind::Info,
+                        ),
+                        Ok(()) => {}
+                        Err(message) => self.toast(message, ToastKind::Error),
+                    }
+                }
+            },
+        );
+        if self.gate.is_enabled() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if self.gate.is_unlocked() {
+                    badge(ui, t!("Unlocked"), p.good);
+                    if ui
+                        .add(primary_button(ui, t!("Open UmaYuChi"), size::BODY))
+                        .clicked()
+                    {
+                        match plugin_gate::launch(&self.gate) {
+                            Ok(()) => self.toast(t!("UmaYuChi is starting."), ToastKind::Info),
+                            Err(message) => self.toast(message, ToastKind::Error),
+                        }
+                    }
+                } else {
+                    badge(ui, t!("Locked"), p.weak);
+                    ui.label(
+                        RichText::new(tf!("Arrow-key pass: {} of 8", self.gate.captured()))
+                            .size(size::SM)
+                            .color(p.weak),
+                    );
+                }
+            });
+        }
+        self.plugin_launcher_row(ui);
+    }
+
+    /// Where the plug-in executable is resolved from: the saved path, the copy beside UmaYu, or
+    /// the reason the saved value cannot be used. The picker runs on a background thread.
+    fn plugin_launcher_row(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        let saved = settings::get(plugin_gate::LAUNCHER_SETTINGS_KEY)
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let lookup = plugin_gate::launcher_lookup();
+        let has_saved = !saved.trim().is_empty();
+        setting_row(
+            ui,
+            "UmaYuChi.exe location",
+            "Where UmaYuChi.exe is looked for. Leave empty to use the copy beside UmaYu.",
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    match &lookup {
+                        plugin_gate::LauncherLookup::Found(location) => {
+                            let label = match location.source {
+                                plugin_gate::LauncherSource::Beside => {
+                                    t!("Beside UmaYu").to_owned()
+                                }
+                                _ => location.path.display().to_string(),
+                            };
+                            ui.label(RichText::new(label).size(size::SM).color(p.text));
+                        }
+                        plugin_gate::LauncherLookup::SavedInvalid { path, .. } => {
+                            ui.label(RichText::new(path).size(size::SM).color(p.warn));
+                        }
+                        plugin_gate::LauncherLookup::NotFound => {
+                            ui.label(RichText::new(t!("Not found")).size(size::SM).color(p.warn));
+                        }
+                    }
+                    if ui
+                        .button(t!("Choose…"))
+                        .on_hover_text(t!("Select UmaYuChi.exe"))
+                        .clicked()
+                    {
+                        let cur = saved.trim().to_string();
+                        self.spawn_file_picker(
+                            ui.ctx(),
+                            FolderPickTarget::UmaYuChiExe,
+                            t!("Select UmaYuChi.exe").to_string(),
+                            "UmaYuChi",
+                            &cur,
+                        );
+                    }
+                    let reset = ui
+                        .add_enabled(has_saved, egui::Button::new(t!("Use beside UmaYu")))
+                        .on_hover_text(t!("Clear the saved path and use the copy beside UmaYu"));
+                    if reset.clicked() {
+                        crate::settings::set(
+                            plugin_gate::LAUNCHER_SETTINGS_KEY,
+                            serde_json::json!(""),
+                        );
+                    }
+                });
+                let (status, color) = match &lookup {
+                    plugin_gate::LauncherLookup::Found(location) => match location.source {
+                        plugin_gate::LauncherSource::Saved => {
+                            (t!("Saved path is valid.").to_owned(), p.good)
+                        }
+                        plugin_gate::LauncherSource::Beside => {
+                            (t!("Using the copy beside UmaYu.").to_owned(), p.good)
+                        }
+                        #[cfg(debug_assertions)]
+                        plugin_gate::LauncherSource::Environment => (
+                            t!("Using the UMAYUCHI_EXE development override.").to_owned(),
+                            p.good,
+                        ),
+                    },
+                    plugin_gate::LauncherLookup::SavedInvalid { path, reason } => {
+                        (plugin_gate::saved_path_error(path, *reason), p.warn)
+                    }
+                    plugin_gate::LauncherLookup::NotFound => {
+                        (t!("No UmaYuChi.exe found beside UmaYu.").to_owned(), p.warn)
+                    }
+                };
+                ui.label(RichText::new(status).size(size::XS).color(color));
+            },
+        );
     }
 }
 
@@ -5014,26 +5513,17 @@ mod tests {
 
     #[test]
     fn autodetect_sync_and_close_preserves_unmodified_paths() {
-        struct RestoreSettings {
-            prev_global: Option<serde_json::Value>,
-            prev_jp: Option<serde_json::Value>,
-        }
-        impl Drop for RestoreSettings {
-            fn drop(&mut self) {
-                crate::settings::set(
-                    "game_path",
-                    self.prev_global.take().unwrap_or(serde_json::Value::Null),
-                );
-                crate::settings::set(
-                    "gameaudio_jp_path",
-                    self.prev_jp.take().unwrap_or(serde_json::Value::Null),
-                );
-            }
-        }
-        let _restore = RestoreSettings {
-            prev_global: crate::settings::get("game_path"),
-            prev_jp: crate::settings::get("gameaudio_jp_path"),
-        };
+        let scratch_dir = std::env::temp_dir().join(format!(
+            "umayu_settings_page_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&scratch_dir).expect("scratch dir");
+        let _settings_path =
+            crate::settings::TestSettingsPath::redirect(&scratch_dir.join("settings.json"));
 
         let mut a = App::for_tests();
         a.gameaudio.enabled = false;
@@ -5084,5 +5574,100 @@ mod tests {
             a.gameaudio.global.game_path,
             crate::gameaudio::gamedir::normalize_path_str(r"D:\Custom\Global")
         );
+        let _ = std::fs::remove_dir_all(&scratch_dir);
+    }
+
+    #[test]
+    fn region_paths_round_trip_and_empty_global_removes_the_key() {
+        let scratch_dir = std::env::temp_dir().join(format!(
+            "umayu_settings_page_region_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&scratch_dir).expect("scratch dir");
+        let settings_file = scratch_dir.join("settings.json");
+        let _settings_path = crate::settings::TestSettingsPath::redirect(&settings_file);
+
+        let mut a = App::for_tests();
+        a.gameaudio.enabled = false;
+        a.gameaudio.global.game_path.clear();
+        a.gameaudio.jp.game_path.clear();
+
+        let global = r"C:\Users\Test\AppData\LocalLow\Cygames\umamusume";
+        let jp = r"D:\Games\UmamusumeJP";
+        assert!(a.gameaudio.set_region_path(
+            crate::gameaudio::GameRegion::Global,
+            format!("\"{global}\"")
+        ));
+        assert!(
+            a.gameaudio
+                .set_region_path(crate::gameaudio::GameRegion::Jp, jp.to_string())
+        );
+
+        let saved: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&settings_file).expect("settings written"),
+        )
+        .expect("json");
+        assert_eq!(
+            saved.get("game_path").and_then(|v| v.as_str()),
+            Some(global)
+        );
+        assert_eq!(
+            saved.get("gameaudio_jp_path").and_then(|v| v.as_str()),
+            Some(jp)
+        );
+
+        assert!(
+            a.gameaudio
+                .set_region_path(crate::gameaudio::GameRegion::Global, "   ".to_string())
+        );
+        let saved: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&settings_file).expect("settings written again"),
+        )
+        .expect("json");
+        assert!(saved.get("game_path").is_none());
+        assert_eq!(
+            saved.get("gameaudio_jp_path").and_then(|v| v.as_str()),
+            Some(jp)
+        );
+        assert!(crate::settings::get("game_path").is_none());
+
+        let _ = std::fs::remove_dir_all(&scratch_dir);
+    }
+
+    #[test]
+    fn dirty_path_buffers_flush_on_exit() {
+        let scratch_dir = std::env::temp_dir().join(format!(
+            "umayu_settings_page_exit_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&scratch_dir).expect("scratch dir");
+        let settings_file = scratch_dir.join("settings.json");
+        let _settings_path = crate::settings::TestSettingsPath::redirect(&settings_file);
+
+        let mut a = App::for_tests();
+        a.open_settings(SettingsPage::GameAudio);
+        a.settings.paths_loaded = true;
+        a.settings.global_path_buf = r" D:\Custom\Global\ ".to_string();
+        a.settings.global_path_dirty = true;
+
+        a.flush_settings_paths();
+
+        let saved: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&settings_file).expect("settings written on exit"),
+        )
+        .expect("json");
+        assert_eq!(
+            saved.get("game_path").and_then(|v| v.as_str()),
+            Some(r"D:\Custom\Global")
+        );
+        let _ = std::fs::remove_dir_all(&scratch_dir);
     }
 }

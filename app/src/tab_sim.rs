@@ -1097,6 +1097,10 @@ impl App {
 
     /// The ▶ Run popup: pick 2D or 3D and, for 3D, the field size and the pre-race level.
     pub(crate) fn run_choice_modal(&mut self, ctx: &egui::Context) {
+        if !crate::settings::developer_mode() {
+            self.sim.run_choice = None;
+            return;
+        }
         let Some(mut choice) = self.sim.run_choice.take() else {
             return;
         };
@@ -1634,7 +1638,9 @@ impl App {
                         run = ui.add(b).on_hover_text(t!("Start the simulation. It runs in the background; you can keep using the app.")).clicked();
                     }
                 }
-                if let Some(job) = &self.sim.field_job {
+                if crate::settings::developer_mode()
+                    && let Some(job) = &self.sim.field_job
+                {
                     if ui
                         .small_btn("✖")
                         .on_hover_text(t!("Stop the 3D race"))
@@ -1667,7 +1673,7 @@ impl App {
             let ctx = ui.ctx().clone();
             // Compare is the only mode with a field to render, so it is the only one that offers
             // the 2D/3D choice; every other mode keeps its one-click Run.
-            if self.sim.mode == Mode::Compare && race3d::race_enabled() {
+            if self.sim.mode == Mode::Compare && race3d::race_3d_available() {
                 self.open_run_choice();
             } else {
                 self.sim_start(&ctx);
@@ -1711,6 +1717,9 @@ impl App {
     /// the launch, load and failure states are reported here instead: progress with a Stop
     /// button, or the failure reason with Dismiss.
     fn race3d_inline_status(&mut self, ui: &mut egui::Ui) {
+        if !crate::settings::developer_mode() {
+            return;
+        }
         // A failure has no window and no dock, so it must still reach this card; every other
         // inactive phase (Idle/Closed) has nothing to say.
         if self.race_dock_plugin.is_open
@@ -1804,6 +1813,12 @@ impl App {
         let Some(data) = self.sim_data.clone() else {
             return;
         };
+        let outfit = self.sim.umas.get(i).and_then(|uma| uma.outfit);
+        if let Some(id) = outfit
+            && !self.uma_art.contains(&id)
+        {
+            self.queue_uma_art([id]);
+        }
         let p = pal(ui);
         let dark = ui.visuals().dark_mode;
         let title = if self.sim.mode == Mode::Compare {

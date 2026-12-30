@@ -6,12 +6,9 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
 use crate::App;
-use crate::knowledge::{EventPreset, Style};
+use crate::knowledge::{EventPreset, Knowledge, Style};
 use crate::live::{Announcement, Kind};
 use crate::tab_planner::{PLAN_MARKER, Plan, Purpose};
-
-/// Width of one calendar day column of "Coming up", in points.
-pub(crate) const DAY_COL_W: f32 = 124.0;
 
 /// The rolling window spans two months, and grows in the same step (the timeline's edges page it
 /// forward and back by one chunk).
@@ -22,7 +19,7 @@ const INITIAL_PAST_DAYS: i64 = WINDOW_CHUNK_DAYS / 2;
 const INITIAL_FUTURE_DAYS: i64 = WINDOW_CHUNK_DAYS / 2;
 
 /// How much of a prepended chunk stays in view: the rail is shifted this far short of its old
-/// position, so the new days peek in at the left instead of the viewport jumping to them.
+/// position, so the new columns peek in at the left instead of the viewport jumping to them.
 pub(crate) const PEEK_PX: f32 = 56.0;
 
 /// The shortest a chunk that needs no network shows its loading state, so an expansion that is
@@ -34,6 +31,13 @@ const STEM_WORDS: usize = 5;
 
 /// How many milestone ticks an event bar shows before its list is truncated.
 const MAX_MILESTONES: usize = 4;
+
+/// Maximum combined featured Umamusume/Support Card entities attached to a scout card.
+const MAX_FEATURED_ENTITIES: usize = 6;
+
+/// Release-date proximity window (days) used when a scout announcement names a character without
+/// an explicit `[Title]` bracket.
+const FEATURED_RELEASE_WINDOW_DAYS: i64 = 60;
 
 /// What kind of event a timeline bar is; each has a fixed series colour.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -78,18 +82,6 @@ impl Cat {
             Cat::Heroes => 6,
         }
     }
-
-    /// The glyph its fallback banner shows when there is no artwork to draw.
-    pub fn icon(self) -> &'static str {
-        match self {
-            Cat::Cm => "🏆",
-            Cat::Legend => "🏇",
-            Cat::Heroes => "🎖",
-            Cat::Event => "📖",
-            Cat::Scouts => "🎴",
-            Cat::Campaign => "🎉",
-        }
-    }
 }
 
 /// One bar on the "Coming up" timeline.
@@ -113,101 +105,16 @@ pub(crate) struct TimelineItem {
     /// The event's own milestones — a CM's League Selection, Round 1 and end, a Legend Race's
     /// parts — as (label, when), soonest first.
     pub milestones: Vec<(String, i64)>,
-}
-
-/// Where an event sits relative to now, from its exact start and end.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum TimelineStatus {
-    /// Its end is behind us.
-    Ended,
-    /// It runs right now.
-    Live,
-    /// It starts ahead.
-    Upcoming,
-}
-
-impl TimelineStatus {
-    /// "Ended", "Live now" or "Upcoming".
-    pub fn label(self) -> &'static str {
-        match self {
-            TimelineStatus::Ended => t!("Ended"),
-            TimelineStatus::Live => t!("Live now"),
-            TimelineStatus::Upcoming => t!("Upcoming"),
-        }
-    }
-}
-
-impl TimelineItem {
-    /// Whether the event has ended, runs now, or is still ahead of `now`.
-    pub fn status(&self, now: i64) -> TimelineStatus {
-        if self.end <= now {
-            TimelineStatus::Ended
-        } else if self.start <= now {
-            TimelineStatus::Live
-        } else {
-            TimelineStatus::Upcoming
-        }
-    }
-}
-
-/// One event's place on the day-by-day canvas: the swimlane it was packed into and the exact span
-/// its start and end cover.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct TimelineBar {
-    /// Index into the timeline.
-    pub idx: usize,
-    /// The swimlane it sits in, 0 at the top.
-    pub lane: usize,
-    /// Left edge, at its exact start.
-    pub x0: f32,
-    /// Right edge, at its exact end.
-    pub x1: f32,
-    /// Right edge of the drawn card: `x1`, widened so a short event stays legible.
-    pub card_x1: f32,
-}
-
-/// Packs `indices` onto a day-by-day canvas: each event runs from its exact start to its exact
-/// end, and overlapping ones stack into the shallowest swimlane that is free at that time, so no
-/// bar ever covers another.
-pub(crate) fn pack_swimlanes(
-    items: &[TimelineItem],
-    indices: &[usize],
-    window_start: i64,
-    day_col_w: f32,
-    min_bar_w: f32,
-) -> Vec<TimelineBar> {
-    let x_of = |t: i64| ((t - window_start) as f64 / 86_400.0 * f64::from(day_col_w)) as f32;
-    let mut order: Vec<usize> = indices.to_vec();
-    order.sort_by_key(|k| {
-        items
-            .get(*k)
-            .map_or((0, 0, 0), |i| (i.start, i.end, i.cat.slot()))
-    });
-    let mut lane_ends: Vec<f32> = Vec::new();
-    let mut out = Vec::with_capacity(order.len());
-    for k in order {
-        let Some(item) = items.get(k) else {
-            continue;
-        };
-        let x0 = x_of(item.start).max(0.0);
-        let x1 = x_of(item.end).max(x0 + 1.0);
-        let lane = match (0..lane_ends.len()).find(|l| lane_ends[*l] <= x0) {
-            Some(l) => l,
-            None => {
-                lane_ends.push(0.0);
-                lane_ends.len() - 1
-            }
-        };
-        lane_ends[lane] = x1.max(x0 + min_bar_w);
-        out.push(TimelineBar {
-            idx: k,
-            lane,
-            x0,
-            x1,
-            card_x1: x1.max(x0 + min_bar_w),
-        });
-    }
-    out
+    /// Refined event subtype shown in the card eyebrow (e.g. `"Character scout"`).
+    pub subtype_label: &'static str,
+    /// Glyph paired with `subtype_label`.
+    pub subtype_icon: &'static str,
+    /// Data-driven qualifiers inferred from `estimated` and title keywords (e.g. `"Rerun"`).
+    pub qualifiers: Vec<&'static str>,
+    /// Matched featured Umamusume outfit ids for Scout cards (longest-name-first, deduplicated).
+    pub featured_umas: Vec<u32>,
+    /// Matched featured Support Card ids for Scout cards.
+    pub featured_cards: Vec<u32>,
 }
 
 /// The layout "Coming up" is drawn in: columns of dates left to right, or date sections stacked.
@@ -218,6 +125,50 @@ pub(crate) enum TimelineLayout {
     Horizontal,
     /// Date sections stacked top to bottom, cards wrapped a few per row.
     Vertical,
+}
+
+/// Event status filter for "Coming up": all events, only ongoing, or only ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum TimelineStatusFilter {
+    /// Shows ongoing, ended, and upcoming events.
+    #[default]
+    All,
+    /// Shows only events currently running (`start <= now < end`).
+    Live,
+    /// Shows only events that have already ended (`end <= now`).
+    Ended,
+}
+
+impl TimelineStatusFilter {
+    pub const ALL: [TimelineStatusFilter; 3] = [
+        TimelineStatusFilter::All,
+        TimelineStatusFilter::Live,
+        TimelineStatusFilter::Ended,
+    ];
+
+    pub fn matches(self, item: &TimelineItem, now: i64) -> bool {
+        match self {
+            TimelineStatusFilter::All => true,
+            TimelineStatusFilter::Live => now >= item.start && now < item.end,
+            TimelineStatusFilter::Ended => item.end <= now,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TimelineStatusFilter::All => "Show both",
+            TimelineStatusFilter::Live => "Live now",
+            TimelineStatusFilter::Ended => "Ended",
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            TimelineStatusFilter::All => "Show both ongoing and ended events (plus upcoming)",
+            TimelineStatusFilter::Live => "Show only events currently running",
+            TimelineStatusFilter::Ended => "Show only events that have ended",
+        }
+    }
 }
 
 /// One date column of "Coming up": the local day its events start on, and those events.
@@ -312,6 +263,8 @@ pub(crate) struct HomeState {
     /// "Coming up": the category pill that filters the timeline (and, in vertical mode, one date
     /// section's events) — `None` = all.
     pub timeline_filter: Option<Cat>,
+    /// "Coming up": filters by event lifecycle status (all/both, live, or ended).
+    pub timeline_status: TimelineStatusFilter,
     /// "Coming up": the quick search over titles, categories and details.
     pub timeline_search: String,
     /// Date columns left to right, or date sections stacked.
@@ -338,6 +291,9 @@ pub(crate) struct HomeState {
     pub timeline_max_offset: f32,
     /// Whole days prepended at the left whose width the rail has not been shifted by yet.
     pub timeline_anchor_days: i64,
+    /// Horizontal board content width recorded last frame, used to anchor scroll when earlier
+    /// date columns are prepended.
+    pub timeline_prev_content_w: f32,
     /// Set while the middle button is held after a press that began over the rail, so a pan keeps
     /// following the pointer once it leaves the rail.
     pub timeline_panning: bool,
@@ -475,6 +431,260 @@ fn category(a: &Announcement) -> Option<Cat> {
     })
 }
 
+/// Infers a specific eyebrow label and icon from category and announcement title keywords.
+pub(crate) fn classify_subtype(cat: Cat, title: &str) -> (&'static str, &'static str) {
+    let lower = title.to_ascii_lowercase();
+    match cat {
+        Cat::Cm => ("Champions Meeting", "🏆"),
+        Cat::Legend => ("Legend Race", "🏇"),
+        Cat::Heroes => ("League of Heroes", "🎖"),
+        Cat::Event if lower.contains("story") => ("Story event", "📖"),
+        Cat::Event => ("Story and events", "📖"),
+        Cat::Scouts => {
+            let has_support = lower.contains("support") || lower.contains("card");
+            let has_char = lower.contains("pretty derby")
+                || lower.contains("trainee")
+                || lower.contains("character");
+            if has_support && !has_char {
+                ("Support scout", "🃏")
+            } else if has_char && !has_support {
+                ("Character scout", "👤")
+            } else {
+                ("Scouts (banners)", "🎴")
+            }
+        }
+        Cat::Campaign if lower.contains("mission") => ("Mission campaign", "🎁"),
+        Cat::Campaign => ("Campaigns", "🎉"),
+    }
+}
+
+/// Infers compact qualifier labels from announcement uncertainty and title keywords.
+pub(crate) fn classify_qualifiers(title: &str, estimated: bool) -> Vec<&'static str> {
+    let lower = title.to_ascii_lowercase();
+    let mut out = Vec::new();
+    if estimated {
+        out.push("Estimated");
+    } else if lower.contains("predicted") {
+        out.push("Predicted");
+    }
+    if lower.contains("rerun")
+        || lower.contains("re-run")
+        || lower.contains("encore")
+        || lower.contains("revival")
+    {
+        out.push("Rerun");
+    }
+    if lower.contains("guaranteed")
+        || lower.contains("pick-up guaranteed")
+        || lower.contains("paid carat")
+    {
+        out.push("Guaranteed");
+    }
+    out
+}
+
+/// Finds the first word-bounded occurrence of `needle` inside `haystack` (both already lowercased).
+fn find_phrase_ci(haystack: &str, needle: &str) -> Option<(usize, usize)> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let mut offset = 0usize;
+    while let Some(pos) = haystack[offset..].find(needle) {
+        let start = offset + pos;
+        let end = start + needle.len();
+        let left_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            return Some((start, end));
+        }
+        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+        offset = start + step;
+    }
+    None
+}
+
+fn spans_overlap(covered: &[(usize, usize)], start: usize, end: usize) -> bool {
+    covered.iter().any(|&(a, b)| start < b && a < end)
+}
+
+fn release_distance_days(release: &str, event_epoch: i64) -> Option<i64> {
+    if release.len() < 10 {
+        return None;
+    }
+    let rel = crate::live::date_epoch(&release[..10])?;
+    Some((rel - event_epoch).abs() / 86_400)
+}
+
+fn rarity_rank(rarity: &str) -> u8 {
+    match rarity {
+        "SSR" => 3,
+        "SR" => 2,
+        "R" => 1,
+        _ => 0,
+    }
+}
+
+/// Data-driven name matching against `kb.umas` and `kb.cards` for Scout cards so banners display
+/// real featured thumbnails without hard-coding character or card IDs.
+pub(crate) fn attach_featured_entities(
+    items: &mut [TimelineItem],
+    news: &[Announcement],
+    kb: &Knowledge,
+) {
+    if kb.umas.is_empty() && kb.cards.is_empty() {
+        return;
+    }
+    let mut umas: Vec<_> = kb.umas.values().collect();
+    umas.sort_by(|a, b| b.name.len().cmp(&a.name.len()).then(a.id.cmp(&b.id)));
+    let mut cards: Vec<_> = kb.cards.values().collect();
+    cards.sort_by(|a, b| b.uma.len().cmp(&a.uma.len()).then(a.id.cmp(&b.id)));
+
+    for item in items.iter_mut() {
+        if item.cat != Cat::Scouts {
+            continue;
+        }
+        let hint = item
+            .article
+            .and_then(|id| news.iter().find(|a| a.id == id))
+            .map(|a| a.featured_hint.as_str())
+            .unwrap_or("");
+        let haystack = if hint.is_empty() {
+            item.full_title.to_lowercase()
+        } else {
+            format!("{}\n{}", item.full_title, hint).to_lowercase()
+        };
+        let want_umas = item.subtype_label != "Support scout";
+        let want_cards = item.subtype_label != "Character scout";
+
+        let mut matched_umas: Vec<u32> = Vec::new();
+        if want_umas {
+            // Candidate tuple: (pos, exact_outfit, release_dist, id, chara_key, span)
+            let mut candidates: Vec<(usize, bool, i64, u32, u32, (usize, usize))> = Vec::new();
+            for u in &umas {
+                if u.name.chars().count() < 3 {
+                    continue;
+                }
+                let name_lower = u.name.to_lowercase();
+                let Some(span) = find_phrase_ci(&haystack, &name_lower) else {
+                    continue;
+                };
+                let exact_outfit = !u.outfit.is_empty()
+                    && haystack.contains(&format!("[{}]", u.outfit.to_lowercase()));
+                let dist = release_distance_days(&u.release, item.start).unwrap_or(i64::MAX);
+                if !exact_outfit && dist > FEATURED_RELEASE_WINDOW_DAYS {
+                    continue;
+                }
+                let chara_key = if u.chara_id != 0 { u.chara_id } else { u.id };
+                candidates.push((span.0, exact_outfit, dist, u.id, chara_key, span));
+            }
+            candidates.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then((b.5.1 - b.5.0).cmp(&(a.5.1 - a.5.0)))
+                    .then(a.2.cmp(&b.2))
+                    .then(a.0.cmp(&b.0))
+                    .then(a.3.cmp(&b.3))
+            });
+            let mut covered: Vec<(usize, usize)> = Vec::new();
+            let mut seen_chara: Vec<u32> = Vec::new();
+            for (_, _, _, id, chara_key, span) in candidates {
+                if seen_chara.contains(&chara_key) || spans_overlap(&covered, span.0, span.1) {
+                    continue;
+                }
+                seen_chara.push(chara_key);
+                covered.push(span);
+                matched_umas.push(id);
+                if matched_umas.len() >= MAX_FEATURED_ENTITIES {
+                    break;
+                }
+            }
+        }
+
+        let mut matched_cards: Vec<u32> = Vec::new();
+        if want_cards {
+            // Exact `[title]` matches first, then character-name matches closest to release date.
+            let mut candidates: Vec<(bool, i64, std::cmp::Reverse<u8>, u32, String, Option<(usize, usize)>)> =
+                Vec::new();
+            for card in &cards {
+                let title_lower = card.title.to_lowercase();
+                let bracket_match = card.title.chars().count() >= 4
+                    && haystack.contains(&format!("[{title_lower}]"));
+                let uma_lower = card.uma.to_lowercase();
+                let span = (card.uma.chars().count() >= 3)
+                    .then(|| find_phrase_ci(&haystack, &uma_lower))
+                    .flatten();
+                let exact_title = bracket_match && (span.is_some() || card.title.chars().count() >= 6);
+                if !exact_title && span.is_none() {
+                    continue;
+                }
+                let dist = release_distance_days(&card.release, item.start).unwrap_or(i64::MAX);
+                if !exact_title && dist > FEATURED_RELEASE_WINDOW_DAYS {
+                    continue;
+                }
+                candidates.push((
+                    exact_title,
+                    dist,
+                    std::cmp::Reverse(rarity_rank(&card.rarity)),
+                    card.id,
+                    uma_lower,
+                    span,
+                ));
+            }
+            candidates.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then(a.1.cmp(&b.1))
+                    .then(a.2.cmp(&b.2))
+                    .then(a.3.cmp(&b.3))
+            });
+            let mut seen_uma_name: Vec<String> = Vec::new();
+            let mut covered: Vec<(usize, usize)> = Vec::new();
+            for (exact_title, _, _, id, uma_lower, span) in candidates {
+                if matched_cards.contains(&id) {
+                    continue;
+                }
+                if !exact_title {
+                    if seen_uma_name.contains(&uma_lower) {
+                        continue;
+                    }
+                    if let Some(sp) = span
+                        && spans_overlap(&covered, sp.0, sp.1)
+                    {
+                        continue;
+                    }
+                    if let Some(sp) = span {
+                        covered.push(sp);
+                    }
+                    seen_uma_name.push(uma_lower);
+                }
+                matched_cards.push(id);
+                if matched_cards.len() >= MAX_FEATURED_ENTITIES {
+                    break;
+                }
+            }
+        }
+
+        // Keep both sides represented on combined scout banners while capping total at 6.
+        if !matched_umas.is_empty() && !matched_cards.is_empty() {
+            let max_total = MAX_FEATURED_ENTITIES;
+            if matched_umas.len() + matched_cards.len() > max_total {
+                let half = max_total / 2;
+                let u_keep = matched_umas.len().min(half);
+                let c_keep = matched_cards.len().min(max_total - u_keep);
+                let u_keep = matched_umas.len().min(max_total - c_keep);
+                matched_umas.truncate(u_keep);
+                matched_cards.truncate(c_keep);
+            }
+        }
+        item.featured_umas = matched_umas;
+        item.featured_cards = matched_cards;
+    }
+}
+
 /// The events that overlap `[window_start, window_end)`: Champions Meetings from the merged
 /// schedule (announced or estimated, past ones included so the canvas can show what ended), then
 /// everything in the news with a date range.
@@ -534,6 +744,8 @@ pub(crate) fn timeline_in_window(
             if let Some(en) = e.ends {
                 milestones.push((t!("Ends").to_string(), en));
             }
+            let (subtype_label, subtype_icon) = classify_subtype(Cat::Cm, &full_title);
+            let qualifiers = classify_qualifiers(&full_title, estimated);
             out.push(TimelineItem {
                 name: format!("CM: {}", e.name),
                 start,
@@ -546,6 +758,11 @@ pub(crate) fn timeline_in_window(
                 full_title,
                 periods,
                 milestones,
+                subtype_label,
+                subtype_icon,
+                qualifiers,
+                featured_umas: Vec::new(),
+                featured_cards: Vec::new(),
             });
         }
     }
@@ -623,8 +840,14 @@ pub(crate) fn timeline_in_window(
             if milestones.len() > dup.milestones.len() {
                 dup.milestones = milestones;
             }
+            let (sub_label, sub_icon) = classify_subtype(cat, &dup.full_title);
+            dup.subtype_label = sub_label;
+            dup.subtype_icon = sub_icon;
+            dup.qualifiers = classify_qualifiers(&dup.full_title, dup.estimated);
             continue;
         }
+        let (subtype_label, subtype_icon) = classify_subtype(cat, &a.title);
+        let qualifiers = classify_qualifiers(&a.title, false);
         out.push(TimelineItem {
             name,
             start,
@@ -637,6 +860,11 @@ pub(crate) fn timeline_in_window(
             full_title: a.title.clone(),
             periods,
             milestones,
+            subtype_label,
+            subtype_icon,
+            qualifiers,
+            featured_umas: Vec::new(),
+            featured_cards: Vec::new(),
         });
     }
     out.sort_by_key(|i| (i.start, i.end));
@@ -645,12 +873,7 @@ pub(crate) fn timeline_in_window(
 
 /// The `days` after `now` only: the window the timeline used before it had an axis.
 #[cfg(test)]
-fn timeline(
-    cms: &[&EventPreset],
-    news: &[Announcement],
-    now: i64,
-    days: i64,
-) -> Vec<TimelineItem> {
+fn timeline(cms: &[&EventPreset], news: &[Announcement], now: i64, days: i64) -> Vec<TimelineItem> {
     timeline_in_window(cms, news, now, now + days * 86_400)
 }
 
@@ -874,14 +1097,19 @@ impl App {
             .as_ref()
             .map(|d| d.announcements.clone())
             .unwrap_or_default();
-        let all_cms: Vec<&EventPreset> =
-            self.kb.umalator_presets.iter().filter(|e| e.is_cm()).collect();
+        let all_cms: Vec<&EventPreset> = self
+            .kb
+            .umalator_presets
+            .iter()
+            .filter(|e| e.is_cm())
+            .collect();
         c.timeline = timeline_in_window(
             &all_cms,
             &news,
             self.home.timeline_window_start,
             self.home.timeline_window_end,
         );
+        attach_featured_entities(&mut c.timeline, &news, &self.kb);
         // The stable.
         let released_umas = self
             .kb
@@ -1100,5 +1328,137 @@ mod tests {
             (crate::live::epoch(2026, 10, 27, 22, 0), false),
             "from league selection, announced"
         );
+    }
+
+    #[test]
+    fn classifies_subtypes_qualifiers_and_featured_entities() {
+        assert_eq!(
+            classify_subtype(Cat::Scouts, "Spotlight Pretty Derby Scout"),
+            ("Character scout", "👤")
+        );
+        assert_eq!(
+            classify_subtype(Cat::Scouts, "Spotlight Support Card Scout"),
+            ("Support scout", "🃏")
+        );
+        assert_eq!(
+            classify_subtype(
+                Cat::Scouts,
+                "Spotlight Pretty Derby and Support Card Scout"
+            ),
+            ("Scouts (banners)", "🎴")
+        );
+        assert_eq!(
+            classify_subtype(Cat::Event, "The story event Happy New Future"),
+            ("Story event", "📖")
+        );
+        assert_eq!(
+            classify_subtype(Cat::Campaign, "Special Mission Campaign"),
+            ("Mission campaign", "🎁")
+        );
+        assert_eq!(
+            classify_qualifiers("Guaranteed Rerun Scout", false),
+            vec!["Rerun", "Guaranteed"]
+        );
+        assert_eq!(classify_qualifiers("Predicted banner", true), vec!["Estimated"]);
+
+        let kb = crate::knowledge::Knowledge::load(Some(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap(),
+        ));
+        let some_uma = kb
+            .umas
+            .values()
+            .find(|u| u.name.chars().count() >= 5 && !u.outfit.is_empty())
+            .expect("uma fixture")
+            .clone();
+        let some_card = kb
+            .cards
+            .values()
+            .find(|c| c.rarity == "SSR" && c.title.chars().count() >= 6)
+            .expect("card fixture")
+            .clone();
+        let start = crate::live::epoch(2026, 10, 20, 22, 0);
+        let end = start + 10 * 86_400;
+        let news = vec![
+            crate::live::parse_announcement(
+                9001,
+                &format!("Spotlight Pretty Derby Scout: {}", some_uma.name),
+                &format!(
+                    "<h2>Availability Period</h2>10:00 p.m., Oct 20–9:59 p.m., Oct 30, 2026 (UTC)<br><h2>Featured Trainee</h2>• [{}] {}",
+                    some_uma.outfit, some_uma.name
+                ),
+                start - 86_400,
+            ),
+            crate::live::parse_announcement(
+                9002,
+                "Spotlight Support Card Scout",
+                &format!(
+                    "<h2>Availability Period</h2>10:00 p.m., Oct 20–9:59 p.m., Oct 30, 2026 (UTC)<br><h2>Featured Support Cards</h2>• SSR [{}] {}",
+                    some_card.title, some_card.uma
+                ),
+                start - 86_400,
+            ),
+        ];
+        assert!(!news[0].featured_hint.is_empty());
+        assert!(!news[1].featured_hint.is_empty());
+        let mut items = timeline_in_window(&[], &news, start - 86_400, end + 86_400);
+        attach_featured_entities(&mut items, &news, &kb);
+        let char_item = items
+            .iter()
+            .find(|i| i.article == Some(9001))
+            .expect("char scout item");
+        assert!(char_item.featured_umas.contains(&some_uma.id));
+        assert!(char_item.featured_cards.is_empty());
+        let card_item = items
+            .iter()
+            .find(|i| i.article == Some(9002))
+            .expect("card scout item");
+        assert!(card_item.featured_cards.contains(&some_card.id));
+        assert!(card_item.featured_umas.is_empty());
+    }
+
+    #[test]
+    fn timeline_status_filter_matches_boundaries() {
+        assert_eq!(TimelineStatusFilter::default(), TimelineStatusFilter::All);
+        let item = |start: i64, end: i64| TimelineItem {
+            name: "Test".into(),
+            start,
+            end,
+            cat: Cat::Event,
+            article: None,
+            detail: String::new(),
+            estimated: false,
+            image: None,
+            full_title: "Test".into(),
+            periods: Vec::new(),
+            milestones: Vec::new(),
+            subtype_label: "Event",
+            subtype_icon: "📅",
+            qualifiers: Vec::new(),
+            featured_umas: Vec::new(),
+            featured_cards: Vec::new(),
+        };
+        let ongoing = item(100, 200);
+        let starts_now = item(150, 200);
+        let ends_now = item(100, 150);
+        let ended = item(50, 100);
+        let upcoming = item(200, 300);
+        let now = 150;
+
+        for candidate in [&ongoing, &starts_now, &ends_now, &ended, &upcoming] {
+            assert!(TimelineStatusFilter::All.matches(candidate, now));
+        }
+        assert!(TimelineStatusFilter::Live.matches(&ongoing, now));
+        assert!(TimelineStatusFilter::Live.matches(&starts_now, now));
+        assert!(!TimelineStatusFilter::Live.matches(&ends_now, now));
+        assert!(!TimelineStatusFilter::Live.matches(&ended, now));
+        assert!(!TimelineStatusFilter::Live.matches(&upcoming, now));
+
+        assert!(!TimelineStatusFilter::Ended.matches(&ongoing, now));
+        assert!(!TimelineStatusFilter::Ended.matches(&starts_now, now));
+        assert!(TimelineStatusFilter::Ended.matches(&ends_now, now));
+        assert!(TimelineStatusFilter::Ended.matches(&ended, now));
+        assert!(!TimelineStatusFilter::Ended.matches(&upcoming, now));
     }
 }

@@ -449,6 +449,14 @@ impl App {
             );
             return;
         }
+        if kind == GridKind::Umas {
+            let missing: Vec<u32> = order
+                .iter()
+                .copied()
+                .filter(|id| !self.uma_art.contains(id))
+                .collect();
+            self.queue_uma_art(missing);
+        }
         let mut clicks: Vec<(u32, Hit, Modifiers)> = Vec::new();
         let mut menus: Vec<(u32, Menu)> = Vec::new();
         let mut add_all: Option<Vec<u32>> = None;
@@ -928,6 +936,9 @@ impl App {
         let Some(id) = self.onboarding.selected else {
             return;
         };
+        if kind == GridKind::Umas && !self.uma_art.contains(&id) {
+            self.queue_uma_art([id]);
+        }
         ui.horizontal(|ui| {
             ui.label(semibold(t!("Edit"), size::LG));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

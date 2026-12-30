@@ -1176,6 +1176,7 @@ pub enum TextureKey {
     Jacket { game_path: String, music_id: i32 },
     Avatar { game_path: String, chara_id: i32 },
     Dress { game_path: String, dress_id: i32 },
+    SupportCard { game_path: String, card_id: u32 },
 }
 
 impl TextureKey {
@@ -1194,6 +1195,7 @@ impl TextureKey {
                 game_path,
                 dress_id,
             } => format!("tex_drs_{game_path}_{dress_id}"),
+            Self::SupportCard { game_path, card_id } => format!("tex_gcd_{game_path}_{card_id}"),
         }
     }
 }
@@ -1642,6 +1644,70 @@ impl TextureManager {
         None
     }
 
+    /// Retrieves an already-loaded support card artwork handle, or queues a non-blocking
+    /// background decode. Prefers full/standard card art bundles under `supportcard/` and falls
+    /// back to packaged WebP art in `app/assets/cards/{id}.webp`.
+    pub fn get_or_request_support_card(
+        &mut self,
+        game_path: &str,
+        card_id: u32,
+        manifest: &[ManifestEntry],
+        packaged_root: Option<&Path>,
+    ) -> Option<&egui::TextureHandle> {
+        if card_id == 0 {
+            return None;
+        }
+        let key = TextureKey::SupportCard {
+            game_path: game_path.to_string(),
+            card_id,
+        };
+        if self.cache.contains_key(&key) {
+            self.touch_lru(&key);
+            return match self.cache.get(&key) {
+                Some(TextureSlot::Ready(handle)) => Some(handle),
+                _ => None,
+            };
+        }
+        if self.in_flight.contains(&key) {
+            return None;
+        }
+
+        if !game_path.is_empty() {
+            let game_dir = Path::new(game_path);
+            if let Some(entry) = find_support_card_entry_on_disk(card_id, manifest, game_dir) {
+                let path = entry.file_path(game_dir);
+                if path.is_file() {
+                    self.in_flight.insert(key.clone());
+                    self.cache.insert(key.clone(), TextureSlot::Loading);
+                    let _ = self.tx_req.send(TextureLoadRequest {
+                        key,
+                        file_path: path,
+                        encryption_key: entry.encryption_key,
+                        generation: self.generation,
+                    });
+                    return None;
+                }
+            }
+        }
+
+        if let Some(path) = find_packaged_card_art(card_id, packaged_root)
+            && path.is_file()
+        {
+            self.in_flight.insert(key.clone());
+            self.cache.insert(key.clone(), TextureSlot::Loading);
+            let _ = self.tx_req.send(TextureLoadRequest {
+                key,
+                file_path: path,
+                encryption_key: 0,
+                generation: self.generation,
+            });
+            return None;
+        }
+
+        self.mark_failed(key, "not_found".to_string());
+        None
+    }
+
     /// Clears cached failed jacket entries to allow retry after game readiness scan or download.
     pub fn clear_failed_jackets(&mut self) {
         self.failed_since
@@ -1767,6 +1833,165 @@ pub fn find_chara_icon_entry_on_disk<'a>(
     }
 
     find_chara_icon_entry(chara_id, manifest)
+}
+
+/// Finds an outfit icon bundle for `chara_id` + `dress_id` on disk (`chr_icon_####_######_02`,
+/// `_01`, then the base character icon).
+pub fn find_chara_icon_entry_for_dress_on_disk<'a>(
+    chara_id: i32,
+    dress_id: i32,
+    manifest: &'a [ManifestEntry],
+    game_dir: &Path,
+) -> Option<&'a ManifestEntry> {
+    if chara_id <= 0 {
+        return None;
+    }
+    let id_4 = format!("{chara_id:04}");
+    if dress_id > 0 {
+        for candidate in [
+            format!("chr_icon_{id_4}_{dress_id}_02"),
+            format!("chr_icon_{id_4}_{dress_id}_01"),
+            format!("chr_icon_{id_4}_{dress_id}"),
+        ] {
+            for entry in manifest
+                .iter()
+                .filter(|entry| is_valid_chara_icon_entry(&entry.name, &candidate, chara_id))
+            {
+                if entry.exists_on_disk(game_dir) {
+                    return Some(entry);
+                }
+            }
+        }
+    }
+    find_chara_icon_entry_on_disk(chara_id, manifest, game_dir)
+}
+
+fn decode_chara_icon_entry(
+    entry: &ManifestEntry,
+    game_dir: &Path,
+) -> Result<DecodedImage, String> {
+    let path = entry.file_path(game_dir);
+    let mut bytes = std::fs::read(&path)
+        .map_err(|e| format!("Could not read character icon {}: {e}", path.display()))?;
+    crate::gameaudio::meta::decrypt_bundle_in_place(&mut bytes, entry.encryption_key);
+    extract_texture_from_bundle(&bytes)
+}
+
+/// Extracts an outfit icon from the local game install and writes it atomically to
+/// `<cache_dir>/<uma_id>.png` for the UI's offline avatar cache.
+pub fn extract_uma_icon_to_cache(
+    chara_id: i32,
+    dress_id: i32,
+    manifest: &[ManifestEntry],
+    game_dir: &Path,
+    cache_dir: &Path,
+    uma_id: u32,
+) -> Result<PathBuf, String> {
+    if uma_id == 0 {
+        return Err("invalid uma id".to_string());
+    }
+    let entry = find_chara_icon_entry_for_dress_on_disk(chara_id, dress_id, manifest, game_dir)
+        .ok_or_else(|| "character icon not found in game assets".to_string())?;
+    let img = decode_chara_icon_entry(entry, game_dir)?;
+    let rgba = image::RgbaImage::from_raw(img.width, img.height, img.rgba)
+        .ok_or_else(|| "character icon dimensions do not match its pixels".to_string())?;
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(rgba)
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .map_err(|e| format!("encode character icon: {e}"))?;
+    let path = cache_dir.join(format!("{uma_id}.png"));
+    crate::settings::write_atomic_bytes(&path, encoded.get_ref())?;
+    Ok(path)
+}
+
+/// Returns support card art bundle candidates for `card_id`, best first
+/// (`support_card_s_*` full art, `tex_support_card_*`, then `support_thumb_*`).
+fn support_card_file_candidates(card_id: u32) -> [String; 3] {
+    [
+        format!("support_card_s_{card_id}"),
+        format!("tex_support_card_{card_id}"),
+        format!("support_thumb_{card_id}"),
+    ]
+}
+
+fn find_support_card_entry_matching<'a>(
+    card_id: u32,
+    manifest: &'a [ManifestEntry],
+    game_dir: Option<&Path>,
+) -> Option<&'a ManifestEntry> {
+    if card_id == 0 {
+        return None;
+    }
+    let dirs = [format!("support{card_id:05}"), format!("support{card_id}")];
+    for name in support_card_file_candidates(card_id) {
+        for dir in &dirs {
+            let exact = format!("supportcard/{dir}/{name}");
+            if let Some(entry) = manifest.iter().find(|e| {
+                e.name.eq_ignore_ascii_case(&exact) && game_dir.is_none_or(|d| e.exists_on_disk(d))
+            }) {
+                return Some(entry);
+            }
+        }
+        let suffix = format!("/{name}");
+        if let Some(entry) = manifest.iter().find(|e| {
+            let n = e.name.to_ascii_lowercase();
+            n.starts_with("supportcard/")
+                && (n == name || n.ends_with(&suffix))
+                && game_dir.is_none_or(|d| e.exists_on_disk(d))
+        }) {
+            return Some(entry);
+        }
+    }
+    None
+}
+
+/// Finds the preferred support card artwork bundle in the game manifest for `card_id`.
+pub fn find_support_card_entry<'a>(
+    card_id: u32,
+    manifest: &'a [ManifestEntry],
+) -> Option<&'a ManifestEntry> {
+    find_support_card_entry_matching(card_id, manifest, None)
+}
+
+/// Finds the preferred support card artwork bundle that physically exists on disk, falling back
+/// to a manifest-only match when no file is present.
+pub fn find_support_card_entry_on_disk<'a>(
+    card_id: u32,
+    manifest: &'a [ManifestEntry],
+    game_dir: &Path,
+) -> Option<&'a ManifestEntry> {
+    if let Some(entry) = find_support_card_entry_matching(card_id, manifest, Some(game_dir)) {
+        return Some(entry);
+    }
+    find_support_card_entry(card_id, manifest)
+}
+
+/// Locates packaged support card art in `app/assets/cards/{id}.webp` for fallback display.
+pub fn find_packaged_card_art(card_id: u32, root: Option<&Path>) -> Option<PathBuf> {
+    if card_id == 0 {
+        return None;
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let base_dirs = [
+        root.map(|r| r.join("app").join("assets").join("cards")),
+        root.map(|r| r.join("assets").join("cards")),
+        crate::data::find_root(None).map(|r| r.join("app").join("assets").join("cards")),
+        crate::data::find_root(None).map(|r| r.join("assets").join("cards")),
+        exe_dir
+            .as_ref()
+            .map(|d| d.join("app").join("assets").join("cards")),
+        exe_dir.as_ref().map(|d| d.join("assets").join("cards")),
+        Some(PathBuf::from("app/assets/cards")),
+        Some(PathBuf::from("assets/cards")),
+    ];
+    let file = format!("{card_id}.webp");
+    base_dirs
+        .iter()
+        .flatten()
+        .map(|dir| dir.join(&file))
+        .find(|path| path.is_file())
 }
 
 /// Locates a packaged character art image in `app/assets/umas/` for fallback display.

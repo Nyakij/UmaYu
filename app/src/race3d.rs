@@ -114,6 +114,12 @@ pub fn race_enabled() -> bool {
         .unwrap_or(true)
 }
 
+/// Whether Race 3D is currently available to the user: requires global Developer mode
+/// (`developer_mode`) and the inner `gamelive_race_enabled` preference to both be on.
+pub fn race_3d_available() -> bool {
+    crate::settings::developer_mode() && race_enabled()
+}
+
 /// The field size the Run popup starts from (`gamelive_race_npc_count`, clamped to 2..=18).
 pub fn configured_uma_count() -> usize {
     crate::settings::get("gamelive_race_npc_count")
@@ -1009,6 +1015,31 @@ impl Race3dSession {
         self.bridge.shutdown();
         self.trace_in_flight = None;
         self.phase = Race3dPhase::Idle;
+    }
+
+    /// Whether the race session or its Unity bridge still has work to shut down.
+    pub fn shutdown_needed(&self) -> bool {
+        self.phase.is_active() || self.bridge.shutdown_needed()
+    }
+
+    /// Sends `race_close` (best effort), detaches the Unity child for the shutdown worker and
+    /// ends the session without blocking the caller.
+    pub fn take_shutdown_handle(
+        &mut self,
+    ) -> Option<crate::gamelive::unity_bridge::UnityChildShutdown> {
+        if !self.shutdown_needed() {
+            return None;
+        }
+        if self.phase.is_active() {
+            let _ = self.bridge.send(json!({
+                "cmd": "race_close",
+                "session_id": self.setup.session_id,
+            }));
+        }
+        let handle = self.bridge.take_shutdown_handle();
+        self.trace_in_flight = None;
+        self.phase = Race3dPhase::Idle;
+        handle
     }
 
     /// Sends a control command only while Unity still accepts one, so a stale control never
@@ -2015,7 +2046,11 @@ mod tests {
             rows: 9,
             remaining_ms: if active { 6000.0 } else { 0.0 },
             active,
-            moment: if active { "entry".to_string() } else { "inactive".to_string() },
+            moment: if active {
+                "entry".to_string()
+            } else {
+                "inactive".to_string()
+            },
             reason: None,
         }
     }
@@ -2394,5 +2429,35 @@ mod tests {
             at(&timeline, "Streaming").is_some(),
             "the traces never loaded: {timeline:?}"
         );
+    }
+
+    #[test]
+    fn race_3d_available_requires_developer_mode_and_enabled() {
+        let dir = std::env::temp_dir().join(format!(
+            "umayu_race3d_gate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let p = dir.join("settings.json");
+        let _guard = crate::settings::TestSettingsPath::redirect(&p);
+
+        assert!(!crate::settings::developer_mode());
+        assert!(race_enabled());
+        assert!(!race_3d_available());
+
+        assert!(crate::settings::set_developer_mode(true));
+        assert!(race_3d_available());
+
+        assert!(crate::settings::set("gamelive_race_enabled", json!(false)));
+        assert!(!race_3d_available());
+
+        assert!(crate::settings::set("gamelive_race_enabled", json!(true)));
+        assert!(crate::settings::set_developer_mode(false));
+        assert!(!race_3d_available());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

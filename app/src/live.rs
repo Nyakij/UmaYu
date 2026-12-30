@@ -89,6 +89,9 @@ pub struct Announcement {
     pub disabled: Vec<String>,
     #[serde(default)]
     pub image: Option<String>,
+    /// Bounded snippet of featured entity lines extracted from the announcement body.
+    #[serde(default)]
+    pub featured_hint: String,
 }
 
 /// How fetching one source went.
@@ -402,24 +405,6 @@ const MONTH_FULL: [&str; 12] = [
     "November",
     "December",
 ];
-
-/// "Mon 7" / "T2 7": the daily tick over one calendar day column.
-pub fn fmt_day_tick(weekday: u32, d: u32) -> String {
-    let weekday = weekday as usize % 7;
-    if crate::lang::current() == crate::lang::Lang::Vi {
-        return format!("{} {d}", WEEKDAYS_VI[weekday]);
-    }
-    format!("{} {d}", WEEKDAYS[weekday])
-}
-
-/// "December 2026" / "Tháng 12, 2026": the month band over the day columns it spans.
-pub fn fmt_month_banner(y: i64, m: u32) -> String {
-    let m = (m as usize).clamp(1, 12);
-    if crate::lang::current() == crate::lang::Lang::Vi {
-        return format!("Tháng {m}, {y}");
-    }
-    format!("{} {y}", MONTH_FULL[m - 1])
-}
 
 /// "Dec 7, 05:00" / "7/12, 05:00": one exact moment, for a range line or a milestone.
 pub fn fmt_short_date_time(t: i64) -> String {
@@ -819,6 +804,84 @@ fn cup_name(title: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
+/// Upper bound on extracted featured-entity text stored on each cached announcement.
+const MAX_FEATURED_HINT_CHARS: usize = 512;
+
+/// Pulls concise lines naming featured trainees or support cards out of an announcement body so
+/// Home's scout cards can match thumbnails data-driven without storing full HTML.
+fn extract_featured_hint(title: &str, lines: &[&str]) -> String {
+    let is_scout = title.to_ascii_lowercase().contains("scout");
+    let mut heading = String::new();
+    let mut intro_count = 0usize;
+    let mut parts: Vec<String> = Vec::new();
+    let mut total_chars = 0usize;
+    for raw in lines {
+        let line = raw.trim();
+        if let Some(h) = line.strip_prefix("## ") {
+            heading = h.trim().to_ascii_lowercase();
+            continue;
+        }
+        if line.is_empty() || line.starts_with("http://") || line.starts_with("https://") {
+            continue;
+        }
+        let is_noise_heading = heading.contains("important information")
+            || heading.contains("availability period")
+            || heading.contains("schedule")
+            || heading.contains("rates")
+            || heading.contains("how to")
+            || heading.contains("notes");
+        let is_featured_heading = heading.contains("featured")
+            || heading.contains("spotlight")
+            || heading.contains("pick up")
+            || heading.contains("pickup")
+            || heading.contains("new trainee")
+            || heading.contains("new support")
+            || heading.contains("character scout")
+            || heading.contains("support card scout")
+            || heading.contains("guaranteed");
+        let bracketed = line.contains('[') && line.contains(']');
+        let take = if is_featured_heading && !is_noise_heading {
+            true
+        } else if is_scout && !is_noise_heading {
+            if bracketed {
+                true
+            } else if heading.is_empty() && intro_count < 3 {
+                intro_count += 1;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !take {
+            continue;
+        }
+        let cleaned = line
+            .trim_start_matches(['•', '・', '-', '*', ' '])
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cleaned.is_empty() || parts.iter().any(|p| p == &cleaned) {
+            continue;
+        }
+        let added = cleaned.chars().count() + usize::from(!parts.is_empty()) * 3;
+        if total_chars + added > MAX_FEATURED_HINT_CHARS {
+            let remaining = MAX_FEATURED_HINT_CHARS.saturating_sub(total_chars);
+            if remaining > 12 {
+                let prefix = if parts.is_empty() { 0 } else { 3 };
+                let take_n = remaining.saturating_sub(prefix);
+                let cut: String = cleaned.chars().take(take_n).collect();
+                parts.push(cut.trim_end().to_string());
+            }
+            break;
+        }
+        total_chars += added;
+        parts.push(cleaned);
+    }
+    parts.join(" | ")
+}
+
 /// Parse one news item.
 pub fn parse_announcement(id: u32, title: &str, message: &str, posted: i64) -> Announcement {
     let kind = if title.contains("Champions Meeting") {
@@ -841,6 +904,7 @@ pub fn parse_announcement(id: u32, title: &str, message: &str, posted: i64) -> A
     let year = civil_from_days(posted.div_euclid(86_400)).0;
     let text = html_to_text(message);
     let lines: Vec<&str> = text.lines().collect();
+    a.featured_hint = extract_featured_hint(title, &lines);
     let mut heading = String::new();
     let mut conditions: Option<String> = None;
     let mut in_conditions = false;
@@ -1259,6 +1323,7 @@ pub fn merge(kb: &Knowledge, bundled: &[EventPreset], live: &LiveData) -> Vec<Ev
 /// GET (or POST `body` as JSON) with Windows' curl.exe: no TLS crates needed.
 fn fetch(url: &str, body: Option<&str>) -> Result<String, String> {
     let mut cmd = std::process::Command::new("curl.exe");
+    crate::ai_security::strip_sensitive_env(&mut cmd);
     cmd.args([
         "-sSfL",
         "--max-time",
@@ -1803,36 +1868,63 @@ pub(crate) fn set_enabled(on: bool) {
     crate::settings::set("live_events", serde_json::json!(on));
 }
 
+/// Hydrates the live CM schedule from the local cache and decides whether to refresh. Shared
+/// by the synchronous boot and the background startup worker.
+pub(crate) fn hydrate_local(
+    kb: &mut Knowledge,
+    live: &mut LiveState,
+    key_memo: Option<&std::cell::Cell<Option<(u64, u64)>>>,
+    mode: Option<&str>,
+) {
+    live.bundled = kb.umalator_presets.clone();
+    if mode == Some("off") {
+        return;
+    }
+    if let Some(d) = load_cache() {
+        live.data = Some(d);
+        apply_live_to(kb, live, key_memo);
+    }
+    let stale = live
+        .data
+        .as_ref()
+        .is_none_or(|d| now() - d.checked_at > STALE_SECS);
+    live.start = match mode {
+        Some("fetch") => true,
+        Some("cache") => false,
+        _ => enabled() && stale,
+    };
+}
+
+/// Merges the cached/live presets into `kb` without needing an `App` instance.
+pub(crate) fn apply_live_to(
+    kb: &mut Knowledge,
+    live: &LiveState,
+    key_memo: Option<&std::cell::Cell<Option<(u64, u64)>>>,
+) {
+    if let Some(d) = &live.data {
+        let merged = merge(kb, &live.bundled, d);
+        kb.umalator_presets = merged;
+        if let Some(key_memo) = key_memo {
+            key_memo.set(None);
+        }
+    }
+}
+
 impl crate::App {
     /// Load the cache and decide whether to refresh. `UMALORD_LIVE=off` keeps to the bundled
     /// data, `cache` uses the cache without fetching (screenshots), `fetch` refreshes now.
     pub(crate) fn live_start(&mut self, mode: Option<&str>) {
-        self.live.bundled = self.kb.umalator_presets.clone();
-        if mode == Some("off") {
-            return;
-        }
-        if let Some(d) = load_cache() {
-            self.live.data = Some(d);
-            self.apply_live();
-        }
-        let stale = self
-            .live
-            .data
-            .as_ref()
-            .is_none_or(|d| now() - d.checked_at > STALE_SECS);
-        self.live.start = match mode {
-            Some("fetch") => true,
-            Some("cache") => false,
-            _ => enabled() && stale,
-        };
+        hydrate_local(
+            &mut self.kb,
+            &mut self.live,
+            Some(&self.planner.key_memo),
+            mode,
+        );
     }
 
     /// Merge the live data into the event list.
     pub(crate) fn apply_live(&mut self) {
-        if let Some(d) = &self.live.data {
-            self.kb.umalator_presets = merge(&self.kb, &self.live.bundled, d);
-            self.planner.key_memo.set(None);
-        }
+        apply_live_to(&mut self.kb, &self.live, Some(&self.planner.key_memo));
     }
 
     /// Fold a back-paginated batch of announcements into the cache: deduplicated by article id,

@@ -23,9 +23,9 @@ use crate::career::{
     self, CardStats, CareerInput, CareerResult, Common, Scenario, card_stats, effect_names,
     hint_discount,
 };
-use crate::data::Rarity;
-use crate::knowledge::{Distance, Style, Surface, grade_rank};
-use crate::tab_planner::Fit;
+use crate::data::{Rarity, Roster};
+use crate::knowledge::{Distance, Knowledge, Style, Surface, UmaInfo, grade_rank};
+use crate::tab_planner::{Fit, Plan};
 
 #[derive(Clone, Debug)]
 pub(crate) struct CardPick {
@@ -34,6 +34,58 @@ pub(crate) struct CardPick {
     /// How strongly the meta sheet backs it for this plan (0 = not at all); ranks before `score`.
     pub meta: f32,
     pub reason: String,
+}
+
+/// The goal inferred from one trainee's aptitudes when the user names no style, surface or distance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeckGoalInference {
+    pub surface: Surface,
+    pub distance: Distance,
+    pub style: Style,
+}
+
+impl DeckGoalInference {
+    pub(crate) fn into_tuple(self) -> (Surface, Distance, Style) {
+        (self.surface, self.distance, self.style)
+    }
+}
+
+/// One card slot of a recommended set: owned cards at their real level, or a Global pick at MLB.
+#[derive(Clone, Debug)]
+pub(crate) struct DeckSlotCard {
+    pub id: u32,
+    pub lb: u8,
+    pub level: u8,
+    pub owned: bool,
+    pub role_reason: String,
+    pub stat_summary: String,
+    pub skill_summary: String,
+    pub card_score: Option<f32>,
+    pub is_scenario_core: bool,
+}
+
+/// A complete 5 own cards + 1 Friend Borrow deck set for one trainee and goal.
+#[derive(Clone, Debug)]
+pub(crate) struct RecommendedDeckSet {
+    pub title: String,
+    pub uma_id: u32,
+    pub style: Style,
+    pub surface: Surface,
+    pub distance: Distance,
+    pub scenario: String,
+    pub inferred_goal: bool,
+    pub cards: Vec<DeckSlotCard>,
+    pub friend: Option<DeckSlotCard>,
+    pub expected_stats: Option<[f64; 5]>,
+    pub expected_sp: Option<f64>,
+    pub claim_basis: String,
+    pub deck_score: Option<f32>,
+    pub synergy_verdict: String,
+    pub strengths: Vec<String>,
+    pub warnings: Vec<String>,
+    pub top_skills: Vec<String>,
+    pub engine: crate::deck_advisor::DeckAnalysisEngine,
+    pub ai_notice: Option<String>,
 }
 
 /// Stat points a length is worth when nothing better is known (≈ +60 Speed per length).
@@ -73,7 +125,7 @@ pub(crate) struct RankContext {
 }
 
 impl RankContext {
-    fn stats(&self, id: u32, friend: bool) -> Option<&CardStats> {
+    pub(crate) fn stats(&self, id: u32, friend: bool) -> Option<&CardStats> {
         if friend {
             self.friend.get(&id)
         } else {
@@ -82,6 +134,15 @@ impl RankContext {
     }
 
     fn career(&self, deck: &[&CardStats]) -> Option<CareerResult> {
+        self.career_with(deck, RUNS, 7.0)
+    }
+
+    pub(crate) fn career_with(
+        &self,
+        deck: &[&CardStats],
+        runs: usize,
+        seed: f64,
+    ) -> Option<CareerResult> {
         let (common, scenario) = (self.common.as_ref()?, self.scenario.as_ref()?);
         Some(career::simulate(&CareerInput {
             common,
@@ -93,8 +154,8 @@ impl RankContext {
             target: self.target,
             objectives: self.objectives.clone(),
             uma_events: self.uma_events.clone(),
-            runs: RUNS,
-            seed: 7.0,
+            runs,
+            seed,
         }))
     }
 }
@@ -125,56 +186,40 @@ fn default_weights(distance: Distance, surface: Surface, style: Style) -> [f64; 
 impl App {
     /// The plan's stat priorities: its target stats, else defaults for its distance and style.
     pub(crate) fn plan_weights(&self) -> [f64; 5] {
-        let p = &self.planner.plan;
-        if p.target.iter().any(|v| *v > 0) {
-            let sum: f64 = p.target.iter().map(|v| f64::from(*v)).sum();
-            p.target.map(|v| f64::from(v) / sum * 5.0)
-        } else {
-            default_weights(p.distance, p.surface, p.style)
-        }
+        self.plan_weights_for(&self.planner.plan)
     }
 
-    /// The plan's scenario rules, if knowledge/scenarios.json has them.
-    pub(crate) fn plan_scenario(&self) -> Option<&Scenario> {
-        self.kb.scenarios.as_ref()?.get(&self.plan_scenario_name())
+    pub(crate) fn plan_weights_for(&self, p: &Plan) -> [f64; 5] {
+        weights_for(p)
+    }
+
+    /// The plan's scenario rules, if knowledge/scenarios.json has them. Unmodeled scenarios get a
+    /// model copied from the latest Global scenario so simulation stays enabled.
+    pub(crate) fn plan_scenario(&self) -> Option<Scenario> {
+        self.plan_scenario_for(&self.planner.plan)
+    }
+
+    pub(crate) fn plan_scenario_for(&self, p: &Plan) -> Option<Scenario> {
+        self.kb
+            .resolve_scenario_spec(&self.plan_scenario_name_for(p))
+            .map(|(scenario, _)| scenario)
     }
 
     /// Lengths a skill gains for this plan: simulated if the skill chart ran for it, else an
     /// estimate from how its conditions fit (gold 0.6 L, white 0.25 L if it fits; less if generic).
     pub(crate) fn skill_lengths(&self, id: u32) -> (f64, bool) {
-        if let Some(v) = self
-            .planner
-            .current_skill_values(self.plan_key())
-            .and_then(|v| v.rows.get(&id))
-        {
-            return (v.mean.max(0.0), true);
-        }
-        let Some(s) = self.kb.skills.get(&id) else {
-            return (0.0, false);
-        };
-        // Can it trigger on this course at all (direction, ground, weather, season, distance, style)?
-        if self.can_activate_on_plan(id) == Some(false) {
-            return (0.0, false);
-        }
-        let gold = s.rarity >= 2;
-        let v = match self.skill_fit(id) {
-            Fit::Target => {
-                if gold {
-                    0.6
-                } else {
-                    0.25
-                }
-            }
-            Fit::General => {
-                if gold {
-                    0.35
-                } else {
-                    0.12
-                }
-            }
-            Fit::Other => 0.0,
-        };
-        (v, false)
+        let key = self.plan_key();
+        self.skill_lengths_with_key(&self.planner.plan, key, id)
+    }
+
+    fn skill_lengths_with_key(&self, p: &Plan, key: u64, id: u32) -> (f64, bool) {
+        skill_lengths_in(
+            &self.kb,
+            self.sim_data.as_deref(),
+            p,
+            id,
+            self.planner.current_skill_values(key),
+        )
     }
 
     /// Whether a skill's conditions can be met on the plan's course and conditions, by the
@@ -189,35 +234,7 @@ impl App {
                 return *v;
             }
         }
-        let result = (|| {
-            // The plan's Champions Meeting turns some skills off.
-            if self.plan_disabled(id) {
-                return Some(false);
-            }
-            let data = self.sim_data.as_ref()?;
-            let setup = self.plan_race_setup();
-            let course = data.courses.get(&setup.course?)?;
-            let p = &self.planner.plan;
-            let conditions = [
-                setup.ground.unwrap_or(1),
-                setup.weather.unwrap_or(1),
-                setup.season.unwrap_or(1),
-                setup.time.unwrap_or(2),
-            ];
-            let stats = if p.target.iter().any(|v| *v > 0) {
-                p.target.map(f64::from)
-            } else {
-                [1000.0; 5]
-            };
-            skill_can_activate(
-                data,
-                course,
-                conditions,
-                stats,
-                crate::tab_sim::strategy_of(p.style),
-                id,
-            )
-        })();
+        let result = self.can_activate_for_plan(&self.planner.plan, id);
         let mut cache = self.planner.activation_cache.borrow_mut();
         if cache.0 != key {
             *cache = (key, HashMap::new());
@@ -226,104 +243,27 @@ impl App {
         result
     }
 
+    fn can_activate_for_plan(&self, p: &Plan, id: u32) -> Option<bool> {
+        can_activate_in(&self.kb, self.sim_data.as_deref(), p, id)
+    }
+
     pub(crate) fn rank_context(&self) -> RankContext {
-        let p = &self.planner.plan;
-        let names = effect_names(&self.kb);
-        let scenario = self.plan_scenario().cloned();
-        let info = p.trainee.and_then(|t| self.kb.umas.get(&t));
-        let (objectives, uma_events) = info
-            .map(|u| career::trainee_inputs(&self.kb, u))
-            .unwrap_or_default();
-        let friend_lb = p.friend_lb.min(4);
-        let mut owned = HashMap::new();
-        let mut friend = HashMap::new();
-        let mut kinds = HashMap::new();
-        let mut card_skills = HashMap::new();
-        let mut all_skills: BTreeSet<u32> = BTreeSet::new();
-        for c in &self.roster.cards {
-            if let Some(ci) = self.kb.cards.get(&c.id) {
-                owned.insert(
-                    c.id,
-                    card_stats(ci, u32::from(c.level), &names, scenario.as_ref()),
-                );
-            }
-        }
-        let today = crate::ui_util::today();
-        for ci in self
-            .kb
-            .cards
-            .values()
-            .filter(|c| c.rarity == "SSR" && c.released(&today))
-        {
-            let level = u32::from(Rarity::SSR.max_level(friend_lb));
-            friend.insert(ci.id, card_stats(ci, level, &names, scenario.as_ref()));
-        }
-        for ci in self.kb.cards.values() {
-            kinds.insert(ci.id, ci.kind.clone());
-            card_skills.insert(ci.id, (ci.hints.clone(), ci.event_skills.clone()));
-            if owned.contains_key(&ci.id) || friend.contains_key(&ci.id) {
-                all_skills.extend(ci.hints.iter().chain(&ci.event_skills).copied());
-            }
-        }
-        let mut trainee_skills = HashSet::new();
-        if let (Some(i), Some(o)) = (info, p.trainee.and_then(|t| self.owned_uma(t))) {
-            trainee_skills.extend(
-                i.skills
-                    .iter()
-                    .filter(|s| s.potential <= o.potential)
-                    .map(|s| s.id),
-            );
-            trainee_skills.extend(i.event_skills.iter().copied());
-        }
-        let mut link_gold = HashMap::new();
-        if let Some(sc) = &scenario {
-            for (uma, skill) in &sc.link_golds {
-                if let Some(id) = self.kb.skill_order.iter().find(|id| {
-                    self.kb.skills[*id].name == *skill && self.kb.skills[*id].rarity >= 2
-                }) {
-                    link_gold.insert(uma.clone(), *id);
-                    all_skills.insert(*id);
-                }
-            }
-        }
-        let mut skill_lengths = HashMap::new();
-        let mut simulated = false;
-        for id in &all_skills {
-            let (v, sim) = self.skill_lengths(*id);
-            simulated |= sim;
-            skill_lengths.insert(*id, v);
-        }
-        let values = self.planner.current_skill_values(self.plan_key());
-        let stats_per_length = values
-            .and_then(|v| v.stats_per_length)
-            .unwrap_or(DEFAULT_STATS_PER_LENGTH);
-        let skill_names = all_skills
-            .iter()
-            .map(|id| (*id, self.kb.skill_name(*id)))
-            .collect();
-        RankContext {
-            common: self.kb.scenarios.as_ref().map(|s| s.common.clone()),
-            scenario,
-            weights: self.plan_weights(),
-            target: p.target.map(f64::from),
-            growth: info.map_or([0.0; 5], |u| u.growth.map(f64::from)),
-            base: info.map_or([100.0; 5], |u| u.base.map(f64::from)),
-            objectives,
-            uma_events,
-            trainee: info.map(|u| u.name.clone()),
-            trainee_skills,
-            owned,
-            friend,
-            kinds,
-            card_skills,
-            skill_lengths,
-            simulated,
-            stats_per_length,
-            sp_value: values.and_then(|v| v.sp_value).unwrap_or(DEFAULT_SP_VALUE),
-            link_gold,
-            skill_names,
-            meta: self.plan_card_meta(),
-        }
+        self.rank_context_for_plan(&self.planner.plan, false)
+    }
+
+    fn rank_context_for_plan(&self, p: &Plan, include_unowned: bool) -> RankContext {
+        let key = self.plan_key_for(p);
+        let env = RecommendEnv {
+            kb: &self.kb,
+            roster: &self.roster,
+            sim_data: self.sim_data.as_deref(),
+        };
+        rank_context_in(
+            &env,
+            p,
+            include_unowned,
+            self.planner.current_skill_values(key),
+        )
     }
 
     fn deck6(&self) -> [Option<u32>; 6] {
@@ -419,36 +359,81 @@ impl App {
             .map(|c| (c.score, c.reason)))
     }
 
-    /// Fill the deck's empty slots (or all of them) with the best candidates, one slot at a time.
-    /// Returns the cards it put in.
+    /// Fill the deck's empty slots (or all of them) with the best candidates, then refine the
+    /// resulting 6-card deck with a fast 1-opt whole-deck swap search. Slots the user already
+    /// filled stay locked unless `replace_all` is set. Returns the cards it put in.
     pub(crate) fn recommend_deck(&mut self, replace_all: bool) -> Vec<CardPick> {
+        let mut plan = self.planner.plan.clone();
         if replace_all {
-            self.planner.plan.deck = [None; 5];
-            self.planner.plan.friend = None;
+            plan.deck = [None; 5];
+            plan.friend = None;
         }
-        let ctx = self.rank_context();
-        let p = &self.planner.plan;
-        let mut deck = [
-            p.deck[0], p.deck[1], p.deck[2], p.deck[3], p.deck[4], p.friend,
+        let deck = [
+            plan.deck[0],
+            plan.deck[1],
+            plan.deck[2],
+            plan.deck[3],
+            plan.deck[4],
+            plan.friend,
         ];
-        let mut filled = Vec::new();
-        for slot in 0..6 {
-            if deck[slot].is_some() {
-                continue;
-            }
-            let Some(best) = rank_slot(&ctx, &deck, slot).into_iter().next() else {
-                continue;
-            };
-            deck[slot] = Some(best.id);
-            filled.push(best);
-        }
+        let report_slots: [bool; 6] =
+            std::array::from_fn(|i| replace_all || deck[i].is_none());
+        let locked: [bool; 6] = std::array::from_fn(|i| !report_slots[i]);
+        let env = RecommendEnv {
+            kb: &self.kb,
+            roster: &self.roster,
+            sim_data: self.sim_data.as_deref(),
+        };
+        let (final_deck, picks) =
+            crate::deck_advisor::fill_and_refine_fast(&env, &plan, deck, locked);
         let plan = &mut self.planner.plan;
-        plan.deck = [deck[0], deck[1], deck[2], deck[3], deck[4]];
-        if plan.friend.is_none() && deck[5].is_some() {
+        plan.deck = [
+            final_deck[0],
+            final_deck[1],
+            final_deck[2],
+            final_deck[3],
+            final_deck[4],
+        ];
+        if plan.friend.is_none() && final_deck[5].is_some() {
             plan.friend_lb = 4;
         }
-        plan.friend = deck[5];
-        filled
+        plan.friend = final_deck[5];
+        picks
+            .into_iter()
+            .enumerate()
+            .filter_map(|(slot, pick)| (report_slots[slot]).then_some(pick).flatten())
+            .collect()
+    }
+
+    /// Recommend 1–3 distinct 5 own cards + 1 Friend Borrow decks for any Global trainee, owned
+    /// or not. Missing style, surface or distance are inferred from her aptitudes. Pure: the
+    /// working plan is never changed.
+    #[cfg(test)]
+    pub(crate) fn suggest_decks_for_uma(
+        &self,
+        uma_id: u32,
+        style: Option<Style>,
+        surface: Option<Surface>,
+        distance: Option<Distance>,
+        scenario: Option<&str>,
+        count: usize,
+        owned_only_slots: bool,
+    ) -> Vec<RecommendedDeckSet> {
+        let env = RecommendEnv {
+            kb: &self.kb,
+            roster: &self.roster,
+            sim_data: self.sim_data.as_deref(),
+        };
+        suggest_decks_in(
+            &env,
+            uma_id,
+            style,
+            surface,
+            distance,
+            scenario,
+            count,
+            owned_only_slots,
+        )
     }
 
     /// Saved parents from account/parents.md, one line each: "Uma — blue · pink · green".
@@ -707,7 +692,7 @@ impl App {
         let meta = self.plan_meta_skills();
         let items: Vec<(u32, f64, f64)> = candidates
             .iter()
-            .filter(|id| !self.plan_disabled(**id))
+            .filter(|id| !self.plan_disabled_for(&self.planner.plan, **id))
             .filter_map(|id| {
                 let s = self.kb.skills.get(id)?;
                 if s.sp == 0 || s.category == "Unique" {
@@ -953,7 +938,206 @@ pub(crate) fn rank_slot(ctx: &RankContext, deck: &[Option<u32>; 6], slot: usize)
     picks
 }
 
-fn rarity_label(id: u32) -> &'static str {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SetVariant {
+    Goal(DeckGoalInference),
+    Archetype(u8),
+}
+
+#[derive(Default)]
+pub(crate) struct GoalBias {
+    pub(crate) skill_styles: [u32; 4],
+    pub(crate) skill_distances: [u32; 4],
+    pub(crate) skill_surfaces: [u32; 2],
+    pub(crate) obj_distances: [u32; 4],
+    pub(crate) obj_surfaces: [u32; 2],
+    pub(crate) meta_styles: [u32; 4],
+}
+
+impl GoalBias {
+    pub(crate) fn for_uma(kb: &Knowledge, uma: &UmaInfo) -> Self {
+        let mut b = Self::default();
+        let mut ids: Vec<u32> = uma
+            .skills
+            .iter()
+            .filter(|s| s.potential <= 1)
+            .map(|s| s.id)
+            .collect();
+        if let Some(u) = uma.unique_skill {
+            ids.push(u);
+        }
+        for id in ids {
+            let Some(s) = kb.skills.get(&id) else {
+                continue;
+            };
+            let tags = s.tags();
+            for (i, st) in Style::ALL.iter().enumerate() {
+                if tags.styles.contains(st) {
+                    b.skill_styles[i] += 2;
+                }
+            }
+            for (i, d) in Distance::ALL.iter().enumerate() {
+                if tags.distances.contains(d) {
+                    b.skill_distances[i] += 2;
+                }
+            }
+            for (i, sf) in Surface::ALL.iter().enumerate() {
+                if tags.surfaces.contains(sf) {
+                    b.skill_surfaces[i] += 2;
+                }
+            }
+        }
+        for obj in &uma.objectives {
+            let Some(race_id) = obj.race_id else {
+                continue;
+            };
+            let Some(r) = kb.races.iter().find(|r| r.id == race_id) else {
+                continue;
+            };
+            let d = crate::tab_planner::race_distance(&r.category, r.distance);
+            b.obj_distances[d as usize] += 3;
+            let sf = if r.surface == "Dirt" {
+                Surface::Dirt
+            } else {
+                Surface::Turf
+            };
+            b.obj_surfaces[sf as usize] += 3;
+        }
+        if let Some(meta) = &kb.pvp_meta {
+            for ev in &meta.events {
+                for (key, ms) in &ev.styles {
+                    if ms.umas.iter().any(|u| u.id == Some(uma.id)) {
+                        for (i, st) in Style::ALL.iter().enumerate() {
+                            if key.eq_ignore_ascii_case(st.short()) {
+                                b.meta_styles[i] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        b
+    }
+
+    fn style_score(&self, s: Style) -> u32 {
+        self.meta_styles[s as usize] + self.skill_styles[s as usize]
+    }
+
+    fn distance_score(&self, d: Distance) -> u32 {
+        self.obj_distances[d as usize] + self.skill_distances[d as usize]
+    }
+
+    fn surface_score(&self, s: Surface) -> u32 {
+        self.obj_surfaces[s as usize] + self.skill_surfaces[s as usize]
+    }
+}
+
+fn infer_goal_with_bias(uma: &UmaInfo, bias: &GoalBias) -> DeckGoalInference {
+    let apt = &uma.aptitude;
+    let surface = Surface::ALL
+        .into_iter()
+        .max_by_key(|s| {
+            (
+                grade_rank(apt.surface(*s)),
+                bias.surface_score(*s),
+                1u8 - *s as u8,
+            )
+        })
+        .unwrap_or(Surface::Turf);
+    let distance = Distance::ALL
+        .into_iter()
+        .max_by_key(|d| {
+            (
+                grade_rank(apt.distance(*d)),
+                bias.distance_score(*d),
+                3u8 - *d as u8,
+            )
+        })
+        .unwrap_or(Distance::Medium);
+    let style = Style::ALL
+        .into_iter()
+        .max_by_key(|s| {
+            (
+                grade_rank(apt.style(*s)),
+                bias.style_score(*s),
+                3u8 - *s as u8,
+            )
+        })
+        .unwrap_or(Style::Pace);
+    DeckGoalInference {
+        surface,
+        distance,
+        style,
+    }
+}
+
+/// Best surface, distance and style for one trainee from her aptitudes and career context.
+pub(crate) fn infer_goal_for_uma(kb: &Knowledge, uma: &UmaInfo) -> DeckGoalInference {
+    infer_goal_with_bias(uma, &GoalBias::for_uma(kb, uma))
+}
+
+/// Best surface, distance and style for one trainee from her aptitudes and career context.
+pub(crate) fn infer_best_goal_for_uma(kb: &Knowledge, uma: &UmaInfo) -> (Surface, Distance, Style) {
+    infer_goal_for_uma(kb, uma).into_tuple()
+}
+
+pub(crate) fn alternate_goals(
+    uma: &UmaInfo,
+    primary: DeckGoalInference,
+    bias: &GoalBias,
+    allow_style: bool,
+    allow_surface: bool,
+    allow_distance: bool,
+) -> Vec<DeckGoalInference> {
+    let apt = &uma.aptitude;
+    let mut cands: Vec<(u32, DeckGoalInference)> = Vec::new();
+    if allow_style {
+        for s in Style::ALL {
+            if s == primary.style {
+                continue;
+            }
+            let rank = grade_rank(apt.style(s));
+            if rank >= 7 {
+                let score = u32::from(rank) * 10 + bias.style_score(s);
+                cands.push((score, DeckGoalInference { style: s, ..primary }));
+            }
+        }
+    }
+    if allow_distance {
+        for d in Distance::ALL {
+            if d == primary.distance {
+                continue;
+            }
+            let rank = grade_rank(apt.distance(d));
+            if rank >= 7 {
+                let score = u32::from(rank) * 10 + bias.distance_score(d);
+                cands.push((score, DeckGoalInference { distance: d, ..primary }));
+            }
+        }
+    }
+    if allow_surface {
+        for sf in Surface::ALL {
+            if sf == primary.surface {
+                continue;
+            }
+            let rank = grade_rank(apt.surface(sf));
+            if rank >= 7 {
+                let score = u32::from(rank) * 10 + bias.surface_score(sf);
+                cands.push((score, DeckGoalInference { surface: sf, ..primary }));
+            }
+        }
+    }
+    cands.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out = Vec::new();
+    for (_, g) in cands {
+        if g != primary && !out.contains(&g) {
+            out.push(g);
+        }
+    }
+    out
+}
+
+pub(crate) fn rarity_label(id: u32) -> &'static str {
     Rarity::from_id(id).map_or("", |r| r.label())
 }
 
@@ -1114,10 +1298,463 @@ pub(crate) fn skill_can_activate(
     )
 }
 
+/// Pure data slice used by recommendation helpers and background deck workers.
+#[derive(Clone, Copy)]
+pub(crate) struct RecommendEnv<'a> {
+    pub kb: &'a Knowledge,
+    pub roster: &'a Roster,
+    pub sim_data: Option<&'a crate::sim::data::SimData>,
+}
+
+/// The plan's stat priorities: its target stats, else defaults for its distance and style.
+pub(crate) fn weights_for(p: &Plan) -> [f64; 5] {
+    if p.target.iter().any(|v| *v > 0) {
+        let sum: f64 = p.target.iter().map(|v| f64::from(*v)).sum();
+        p.target.map(|v| f64::from(v) / sum * 5.0)
+    } else {
+        default_weights(p.distance, p.surface, p.style)
+    }
+}
+
+fn owned_card<'a>(roster: &'a Roster, id: u32) -> Option<&'a crate::data::SupportCard> {
+    roster.cards.iter().find(|c| c.id == id)
+}
+
+pub(crate) fn owned_card_in(roster: &Roster, id: u32) -> Option<&crate::data::SupportCard> {
+    owned_card(roster, id)
+}
+
+fn can_activate_in(
+    kb: &Knowledge,
+    sim_data: Option<&crate::sim::data::SimData>,
+    p: &Plan,
+    id: u32,
+) -> Option<bool> {
+    if crate::tab_planner::plan_disabled_for_kb(kb, p, id) {
+        return Some(false);
+    }
+    let data = sim_data?;
+    let setup = crate::tab_planner::plan_race_setup_for_kb(kb, p);
+    let course = data.courses.get(&setup.course?)?;
+    let conditions = [
+        setup.ground.unwrap_or(1),
+        setup.weather.unwrap_or(1),
+        setup.season.unwrap_or(1),
+        setup.time.unwrap_or(2),
+    ];
+    let stats = if p.target.iter().any(|v| *v > 0) {
+        p.target.map(f64::from)
+    } else {
+        [1000.0; 5]
+    };
+    skill_can_activate(
+        data,
+        course,
+        conditions,
+        stats,
+        crate::tab_sim::strategy_of(p.style),
+        id,
+    )
+}
+
+pub(crate) fn skill_lengths_in(
+    kb: &Knowledge,
+    sim_data: Option<&crate::sim::data::SimData>,
+    p: &Plan,
+    id: u32,
+    values: Option<&crate::tab_planner::SkillValues>,
+) -> (f64, bool) {
+    if let Some(v) = values.and_then(|v| v.rows.get(&id)) {
+        return (v.mean.max(0.0), true);
+    }
+    let Some(s) = kb.skills.get(&id) else {
+        return (0.0, false);
+    };
+    if can_activate_in(kb, sim_data, p, id) == Some(false) {
+        return (0.0, false);
+    }
+    let gold = s.rarity >= 2;
+    let v = match crate::tab_planner::skill_fit_for_kb(kb, p, id) {
+        Fit::Target => {
+            if gold {
+                0.6
+            } else {
+                0.25
+            }
+        }
+        Fit::General => {
+            if gold {
+                0.35
+            } else {
+                0.12
+            }
+        }
+        Fit::Other => 0.0,
+    };
+    (v, false)
+}
+
+/// Configurable Limit Break assumptions for Friend Borrow and unowned Support Card slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DeckLbOptions {
+    pub friend_lb: u8,
+    pub unowned_lb: u8,
+}
+
+impl Default for DeckLbOptions {
+    fn default() -> Self {
+        Self {
+            friend_lb: 4,
+            unowned_lb: 4,
+        }
+    }
+}
+
+pub(crate) fn rank_context_in(
+    env: &RecommendEnv,
+    p: &Plan,
+    include_unowned: bool,
+    values: Option<&crate::tab_planner::SkillValues>,
+) -> RankContext {
+    rank_context_in_with_lb(env, p, include_unowned, values, 4)
+}
+
+pub(crate) fn rank_context_in_with_lb(
+    env: &RecommendEnv,
+    p: &Plan,
+    include_unowned: bool,
+    values: Option<&crate::tab_planner::SkillValues>,
+    unowned_lb: u8,
+) -> RankContext {
+    let kb = env.kb;
+    let names = effect_names(kb);
+    let scenario_name = crate::tab_planner::plan_scenario_name_for_kb(kb, p);
+    let scenario = kb.resolve_scenario_spec(&scenario_name).map(|(s, _)| s);
+    let info = p.trainee.and_then(|t| kb.umas.get(&t));
+    let (objectives, uma_events) = info
+        .map(|u| career::trainee_inputs(kb, u))
+        .unwrap_or_default();
+    let friend_lb = p.friend_lb.min(4);
+    let unowned_lb = unowned_lb.min(4);
+    let today = crate::ui_util::today();
+    let mut owned = HashMap::new();
+    let mut friend = HashMap::new();
+    let mut kinds = HashMap::new();
+    let mut card_skills = HashMap::new();
+    let mut all_skills: BTreeSet<u32> = BTreeSet::new();
+    for c in &env.roster.cards {
+        if let Some(ci) = kb.cards.get(&c.id) {
+            owned.insert(
+                c.id,
+                card_stats(ci, u32::from(c.level), &names, scenario.as_ref()),
+            );
+        }
+    }
+    if include_unowned {
+        let trainee_name = info.map(|u| u.name.as_str());
+        for ci in kb
+            .cards
+            .values()
+            .filter(|c| {
+                c.released(&today)
+                    && matches!(c.rarity.as_str(), "SSR" | "SR")
+                    && Some(c.uma.as_str()) != trainee_name
+            })
+        {
+            if owned.contains_key(&ci.id) {
+                continue;
+            }
+            let level = Rarity::from_id(ci.id).map_or(50, |r| u32::from(r.max_level(unowned_lb)));
+            owned.insert(ci.id, card_stats(ci, level, &names, scenario.as_ref()));
+        }
+    }
+    for ci in kb
+        .cards
+        .values()
+        .filter(|c| c.rarity == "SSR" && c.released(&today))
+    {
+        let level = u32::from(Rarity::SSR.max_level(friend_lb));
+        friend.insert(ci.id, card_stats(ci, level, &names, scenario.as_ref()));
+    }
+    for ci in kb.cards.values() {
+        kinds.insert(ci.id, ci.kind.clone());
+        card_skills.insert(ci.id, (ci.hints.clone(), ci.event_skills.clone()));
+        if owned.contains_key(&ci.id) || friend.contains_key(&ci.id) {
+            all_skills.extend(ci.hints.iter().chain(&ci.event_skills).copied());
+        }
+    }
+    let mut trainee_skills = HashSet::new();
+    if let (Some(i), Some(o)) = (
+        info,
+        p.trainee
+            .and_then(|t| env.roster.umas.iter().find(|u| u.id == t)),
+    ) {
+        trainee_skills.extend(
+            i.skills
+                .iter()
+                .filter(|s| s.potential <= o.potential)
+                .map(|s| s.id),
+        );
+        trainee_skills.extend(i.event_skills.iter().copied());
+    }
+    let mut link_gold = HashMap::new();
+    if let Some(sc) = &scenario {
+        for (uma, skill) in &sc.link_golds {
+            if let Some(id) = kb
+                .skill_order
+                .iter()
+                .find(|id| kb.skills[*id].name == *skill && kb.skills[*id].rarity >= 2)
+            {
+                link_gold.insert(uma.clone(), *id);
+                all_skills.insert(*id);
+            }
+        }
+    }
+    let stats_per_length = values
+        .and_then(|v| v.stats_per_length)
+        .unwrap_or(DEFAULT_STATS_PER_LENGTH);
+    let sp_value = values.and_then(|v| v.sp_value).unwrap_or(DEFAULT_SP_VALUE);
+    let mut skill_lengths = HashMap::new();
+    let mut simulated = false;
+    for id in &all_skills {
+        let (v, sim) = skill_lengths_in(kb, env.sim_data, p, *id, values);
+        simulated |= sim;
+        skill_lengths.insert(*id, v);
+    }
+    let skill_names = all_skills
+        .iter()
+        .map(|id| (*id, kb.skill_name(*id)))
+        .collect();
+    RankContext {
+        common: kb.scenarios.as_ref().map(|s| s.common.clone()),
+        scenario,
+        weights: weights_for(p),
+        target: p.target.map(f64::from),
+        growth: info.map_or([0.0; 5], |u| u.growth.map(f64::from)),
+        base: info.map_or([100.0; 5], |u| u.base.map(f64::from)),
+        objectives,
+        uma_events,
+        trainee: info.map(|u| u.name.clone()),
+        trainee_skills,
+        owned,
+        friend,
+        kinds,
+        card_skills,
+        skill_lengths,
+        simulated,
+        stats_per_length,
+        sp_value,
+        link_gold,
+        skill_names,
+        meta: if crate::meta::plan_cm_number_for_kb(kb, p).is_some() {
+            crate::meta::plan_card_meta_for_kb(kb, env.roster, p)
+        } else {
+            crate::meta::scenario_card_meta_for_kb(
+                kb,
+                env.roster,
+                &scenario_name,
+                p.style,
+                p.surface,
+                p.distance,
+            )
+            .0
+        },
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn deck_slot_card_in(
+    roster: &Roster,
+    id: u32,
+    reason: &str,
+    borrowed: bool,
+) -> DeckSlotCard {
+    deck_slot_card_in_with_lb(roster, id, reason, borrowed, DeckLbOptions::default(), None)
+}
+
+pub(crate) fn deck_slot_card_in_with_lb(
+    roster: &Roster,
+    id: u32,
+    reason: &str,
+    borrowed: bool,
+    lb_opts: DeckLbOptions,
+    override_lb: Option<u8>,
+) -> DeckSlotCard {
+    let (lb, level, owned) = match owned_card(roster, id) {
+        Some(c) if !borrowed => {
+            if let Some(ov) = override_lb {
+                let lb = ov.min(4);
+                let level = Rarity::from_id(id).map_or(50, |r| r.max_level(lb));
+                (lb, level, true)
+            } else {
+                (c.lb, c.level, true)
+            }
+        }
+        Some(_) => {
+            let lb = override_lb.unwrap_or(lb_opts.friend_lb).min(4);
+            let level = Rarity::from_id(id).map_or(50, |r| r.max_level(lb));
+            (lb, level, true)
+        }
+        None => {
+            let default_lb = if borrowed {
+                lb_opts.friend_lb
+            } else {
+                lb_opts.unowned_lb
+            };
+            let lb = override_lb.unwrap_or(default_lb).min(4);
+            let level = Rarity::from_id(id).map_or(50, |r| r.max_level(lb));
+            (lb, level, false)
+        }
+    };
+    let role_reason = if borrowed {
+        tf!("{} · {}", t!("Borrowed from a friend"), reason)
+    } else if owned {
+        reason.to_string()
+    } else {
+        tf!("{} · {}", t!("Not owned"), reason)
+    };
+    DeckSlotCard {
+        id,
+        lb,
+        level,
+        owned,
+        role_reason,
+        stat_summary: String::new(),
+        skill_summary: String::new(),
+        card_score: None,
+        is_scenario_core: false,
+    }
+}
+
+/// Recommend 1–3 distinct 5 own cards + 1 Friend Borrow decks for any Global trainee, owned
+/// or not. Pure: the working plan is never changed, so background workers can call it.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn suggest_decks_in(
+    env: &RecommendEnv,
+    uma_id: u32,
+    style: Option<Style>,
+    surface: Option<Surface>,
+    distance: Option<Distance>,
+    scenario: Option<&str>,
+    count: usize,
+    owned_only_slots: bool,
+) -> Vec<RecommendedDeckSet> {
+    crate::deck_advisor::recommend_decks_deterministic(
+        env,
+        uma_id,
+        style,
+        surface,
+        distance,
+        scenario,
+        count,
+        owned_only_slots,
+    )
+}
+
+/// Deep deterministic deck analysis with progress and cooperative cancellation hooks.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn suggest_decks_deep(
+    env: &RecommendEnv,
+    uma_id: u32,
+    style: Option<Style>,
+    surface: Option<Surface>,
+    distance: Option<Distance>,
+    scenario: Option<&str>,
+    count: usize,
+    owned_only_slots: bool,
+    depth: crate::deck_advisor::AnalysisDepth,
+    progress: Option<Arc<crate::deck_advisor::DeckAnalysisProgress>>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Vec<RecommendedDeckSet> {
+    crate::deck_advisor::suggest_decks_deep(
+        env,
+        uma_id,
+        style,
+        surface,
+        distance,
+        scenario,
+        count,
+        owned_only_slots,
+        depth,
+        progress,
+        cancel,
+    )
+}
+
+/// Hybrid deep deterministic + AI deck analysis with progress, AI options and cancel hooks.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn suggest_decks_hybrid(
+    env: &RecommendEnv,
+    uma_id: u32,
+    style: Option<Style>,
+    surface: Option<Surface>,
+    distance: Option<Distance>,
+    scenario: Option<&str>,
+    count: usize,
+    owned_only_slots: bool,
+    depth: crate::deck_advisor::AnalysisDepth,
+    ai: Option<&crate::deck_advisor::DeckAiOptions>,
+    progress: Option<Arc<crate::deck_advisor::DeckAnalysisProgress>>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Vec<RecommendedDeckSet> {
+    suggest_decks_hybrid_with_lb(
+        env,
+        uma_id,
+        style,
+        surface,
+        distance,
+        scenario,
+        count,
+        owned_only_slots,
+        depth,
+        DeckLbOptions::default(),
+        ai,
+        progress,
+        cancel,
+    )
+}
+
+/// Hybrid deep deterministic + AI deck analysis honoring custom Friend/Unowned LB levels.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn suggest_decks_hybrid_with_lb(
+    env: &RecommendEnv,
+    uma_id: u32,
+    style: Option<Style>,
+    surface: Option<Surface>,
+    distance: Option<Distance>,
+    scenario: Option<&str>,
+    count: usize,
+    owned_only_slots: bool,
+    depth: crate::deck_advisor::AnalysisDepth,
+    lb_opts: DeckLbOptions,
+    ai: Option<&crate::deck_advisor::DeckAiOptions>,
+    progress: Option<Arc<crate::deck_advisor::DeckAnalysisProgress>>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Vec<RecommendedDeckSet> {
+    crate::deck_advisor::suggest_decks_hybrid_with_lb(
+        env,
+        uma_id,
+        style,
+        surface,
+        distance,
+        scenario,
+        count,
+        owned_only_slots,
+        depth,
+        lb_opts,
+        ai,
+        progress,
+        cancel,
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use crate::App;
-    use crate::knowledge::{Distance, Style, Surface};
+    use crate::knowledge::{Distance, Style, Surface, grade_rank};
 
     fn app_for(trainee: u32, distance: Distance, style: Style) -> App {
         let mut a = App::for_tests();
@@ -1336,5 +1973,96 @@ mod tests {
         assert_eq!(picked, vec![201]);
         let picked = super::knapsack(&items, 160.0, |id| id / 10);
         assert_eq!(picked, vec![301]);
+    }
+
+    #[test]
+    fn goal_inference_picks_best_aptitudes() {
+        let a = App::for_tests();
+        let uma = &a.kb.umas[&100601];
+        let goal = super::infer_goal_for_uma(&a.kb, uma);
+        let apt = &uma.aptitude;
+        let max_grade = |vals: &[&str]| vals.iter().map(|g| grade_rank(g)).max().unwrap_or(0);
+        assert_eq!(
+            grade_rank(apt.surface(goal.surface)),
+            max_grade(&[&apt.turf, &apt.dirt])
+        );
+        assert_eq!(
+            grade_rank(apt.distance(goal.distance)),
+            max_grade(&[&apt.sprint, &apt.mile, &apt.medium, &apt.long])
+        );
+        assert_eq!(
+            grade_rank(apt.style(goal.style)),
+            max_grade(&[&apt.front, &apt.pace, &apt.late, &apt.end])
+        );
+        assert_eq!(
+            super::infer_best_goal_for_uma(&a.kb, uma),
+            (goal.surface, goal.distance, goal.style)
+        );
+    }
+
+    #[test]
+    fn suggested_card_sets_follow_rules_and_differ() {
+        let a = App::for_tests();
+        let uma = &a.kb.umas[&100601];
+        let sets = a.suggest_decks_for_uma(100601, None, None, None, None, 3, false);
+        assert_eq!(sets.len(), 3);
+        for set in &sets {
+            assert!(set.inferred_goal);
+            assert_eq!(set.uma_id, 100601);
+            assert_eq!(set.cards.len(), 5, "{}", set.title);
+            let friend = set.friend.as_ref().expect("a friend borrow slot");
+            assert_eq!(friend.lb, 4);
+            assert_eq!(friend.level, 50);
+            let ids: Vec<u32> = set
+                .cards
+                .iter()
+                .map(|c| c.id)
+                .chain(std::iter::once(friend.id))
+                .collect();
+            let names: Vec<&str> = ids
+                .iter()
+                .map(|id| a.kb.cards[id].uma.as_str())
+                .collect();
+            assert!(
+                !names.contains(&uma.name.as_str()),
+                "{} has her own card",
+                set.title
+            );
+            let unique: HashSet<&str> = names.iter().copied().collect();
+            assert_eq!(unique.len(), names.len(), "duplicate character in {}", set.title);
+            assert!(set.expected_stats.is_some());
+            assert!(set.expected_sp.is_some());
+        }
+        let ids = |s: &super::RecommendedDeckSet| -> HashSet<u32> {
+            s.cards
+                .iter()
+                .map(|c| c.id)
+                .chain(s.friend.iter().map(|f| f.id))
+                .collect()
+        };
+        for i in 0..sets.len() {
+            for j in i + 1..sets.len() {
+                let (x, y) = (ids(&sets[i]), ids(&sets[j]));
+                assert!(
+                    x.symmetric_difference(&y).count() >= 2,
+                    "sets {i} and {j} are near-clones"
+                );
+            }
+        }
+        let one = a.suggest_decks_for_uma(
+            100601,
+            Some(Style::Pace),
+            Some(Surface::Turf),
+            Some(Distance::Medium),
+            None,
+            1,
+            false,
+        );
+        assert_eq!(one.len(), 1);
+        assert_eq!(
+            (one[0].style, one[0].surface, one[0].distance),
+            (Style::Pace, Surface::Turf, Distance::Medium)
+        );
+        assert!(!one[0].inferred_goal);
     }
 }

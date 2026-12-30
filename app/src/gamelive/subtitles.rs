@@ -214,7 +214,10 @@ impl SubtitleFormat {
 
     /// Parses an extension (with or without the dot) into a format.
     pub fn from_extension(extension: &str) -> Option<Self> {
-        let extension = extension.trim().trim_start_matches('.').to_ascii_lowercase();
+        let extension = extension
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
         Self::ALL
             .into_iter()
             .find(|format| format.extension() == extension)
@@ -449,7 +452,12 @@ pub fn format_srt(cues: &[SubtitleCue]) -> String {
             format_srt_time(cue.end_ms)
         ));
         out.push_str("\r\n");
-        out.push_str(&cue.text.replace("\r\n", "\n").replace('\r', "").replace('\n', "\r\n"));
+        out.push_str(
+            &cue.text
+                .replace("\r\n", "\n")
+                .replace('\r', "")
+                .replace('\n', "\r\n"),
+        );
         out.push_str("\r\n\r\n");
     }
     out
@@ -724,12 +732,14 @@ pub fn export_song_subtitles_srt(
     cues: &[SubtitleCue],
 ) -> Result<SubtitleExportOutcome, String> {
     if cues.is_empty() {
-        return Err(format!(
-            "Song #{music_id} has no lyric lines to export"
-        ));
+        return Err(format!("Song #{music_id} has no lyric lines to export"));
     }
-    std::fs::create_dir_all(dir)
-        .map_err(|error| format!("Failed to create subtitles folder {}: {error}", dir.display()))?;
+    std::fs::create_dir_all(dir).map_err(|error| {
+        format!(
+            "Failed to create subtitles folder {}: {error}",
+            dir.display()
+        )
+    })?;
 
     let custom_path = dir.join(format!("m{music_id}_custom.srt"));
     let (path, preserved_existing) = if custom_path.exists() {
@@ -754,8 +764,12 @@ pub fn export_song_subtitles_from_game(
     manifest: &[crate::gameaudio::meta::ManifestEntry],
     duration_ms: Option<u32>,
 ) -> Result<SubtitleExportOutcome, String> {
-    let cues =
-        crate::gameaudio::unity::extract_lyrics_cues_with_ends(game_dir, music_id, manifest, duration_ms)?;
+    let cues = crate::gameaudio::unity::extract_lyrics_cues_with_ends(
+        game_dir,
+        music_id,
+        manifest,
+        duration_ms,
+    )?;
     export_song_subtitles_srt(dir, music_id, &cues)
 }
 
@@ -844,10 +858,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "umayu_subtitles_test_{tag}_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("umayu_subtitles_test_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
@@ -998,7 +1010,11 @@ mod tests {
         write_file(&dir, "m101_vi.srt", "1\n00:00:01,000 --> 00:00:02,000\nA\n");
         write_file(&dir, "m0101_en.lrc", "[00:01.00]A\n");
         write_file(&dir, "m101_romaji.csv", "time,text\n1000,A\n");
-        write_file(&dir, "m1010_vi.srt", "1\n00:00:01,000 --> 00:00:02,000\nA\n");
+        write_file(
+            &dir,
+            "m1010_vi.srt",
+            "1\n00:00:01,000 --> 00:00:02,000\nA\n",
+        );
         write_file(&dir, "m10_vi.srt", "1\n00:00:01,000 --> 00:00:02,000\nA\n");
         write_file(&dir, "notes.txt", "ignored");
 
@@ -1029,8 +1045,16 @@ mod tests {
         let dir = temp_dir("subfolder");
         let song_dir = dir.join("m1181");
         std::fs::create_dir_all(&song_dir).expect("song dir");
-        write_file(&song_dir, "m1181_original.srt", "1\n00:00:01,000 --> 00:00:02,000\nA\n");
-        write_file(&song_dir, "m1181_vi.srt", "1\n00:00:01,000 --> 00:00:02,000\nA\n");
+        write_file(
+            &song_dir,
+            "m1181_original.srt",
+            "1\n00:00:01,000 --> 00:00:02,000\nA\n",
+        );
+        write_file(
+            &song_dir,
+            "m1181_vi.srt",
+            "1\n00:00:01,000 --> 00:00:02,000\nA\n",
+        );
 
         let tracks = discover_custom_subtitles(&dir, 1181);
         let names: Vec<&str> = tracks.iter().map(|track| track.id.as_str()).collect();
@@ -1053,8 +1077,11 @@ mod tests {
         assert!(!first.preserved_existing);
         assert_eq!(first.cue_count, 2);
 
-        std::fs::write(&first.path, "1\r\n00:00:01,000 --> 00:00:02,000\r\nTranslated\r\n")
-            .expect("user edit");
+        std::fs::write(
+            &first.path,
+            "1\r\n00:00:01,000 --> 00:00:02,000\r\nTranslated\r\n",
+        )
+        .expect("user edit");
         let second = export_song_subtitles_srt(&dir, 1181, &cues).expect("export again");
         assert_eq!(second.path, dir.join("m1181_original.srt"));
         assert!(second.preserved_existing);
@@ -1169,7 +1196,10 @@ mod tests {
             assert_eq!(parsed, cues, "#{music_id} must round-trip through SRT");
 
             let again = export_song_subtitles_srt(&dir, music_id, &cues).expect("export again");
-            assert!(again.preserved_existing, "#{music_id} translation preserved");
+            assert!(
+                again.preserved_existing,
+                "#{music_id} translation preserved"
+            );
             assert!(again.path.exists());
 
             eprintln!(

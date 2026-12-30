@@ -112,7 +112,10 @@ impl Default for EventBannerCache {
 
 /// `%APPDATA%\UmaYu\cache\event_banners`: beside `events.json` and `acb_prep\`.
 pub fn cache_dir() -> Option<PathBuf> {
-    let dir = crate::settings::path()?.parent()?.join("cache").join("event_banners");
+    let dir = crate::settings::path()?
+        .parent()?
+        .join("cache")
+        .join("event_banners");
     Some(dir)
 }
 
@@ -142,11 +145,7 @@ fn fetchable(url: &str) -> bool {
 fn cache_file_name(url: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(url.trim().as_bytes());
-    let hash: String = digest
-        .iter()
-        .take(8)
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let hash: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
     format!("{hash}.{CACHE_EXTENSION}")
 }
 
@@ -261,6 +260,7 @@ fn download(url: &str, dest: &Path) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let mut cmd = std::process::Command::new("curl.exe");
+    crate::ai_security::strip_sensitive_env(&mut cmd);
     cmd.args([
         "-sSfL",
         "--max-time",
@@ -546,7 +546,11 @@ mod tests {
     fn banner_filenames_are_deterministic_and_safe() {
         let a = "https://example.com/a/banner_x_L1.png?c=42";
         assert_eq!(cache_file_name(a), cache_file_name(a));
-        assert!(cache_file_name(a).ends_with(".webp"), "{}", cache_file_name(a));
+        assert!(
+            cache_file_name(a).ends_with(".webp"),
+            "{}",
+            cache_file_name(a)
+        );
         assert_eq!(cache_file_name(a).len(), 16 + 5);
         // A query string can't smuggle a path or another extension.
         let odd = cache_file_name("https://example.com/x.php?f=../y.exe");

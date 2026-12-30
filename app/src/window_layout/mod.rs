@@ -20,11 +20,10 @@ pub mod topology;
 pub use manager::{SceneState, WindowLayoutManager};
 #[allow(unused_imports)]
 pub use solver::{
-    DEVTOOLS_DEFAULT_LOGICAL, LIVE_POPUP_DEFAULT_LOGICAL, LIVE_TOOLBAR_DEFAULT_LOGICAL,
-    LayoutPlan, LayoutRequest, MAIN_APP_MAX_LOGICAL, MAIN_APP_MIN_LOGICAL, MAX_STAGE_CLIENT,
-    MIN_STAGE_CLIENT, OUTER_MARGIN_PX, RACE_POPUP_DEFAULT_LOGICAL, STAGE_ASPECT_16_9,
-    STAGE_FRAME_ESTIMATE_PX, StageWindowSpec, WINDOW_GAP_PX, WindowPlacement, WindowRole,
-    assign_monitors, solve,
+    DEVTOOLS_DEFAULT_LOGICAL, LIVE_POPUP_DEFAULT_LOGICAL, LIVE_TOOLBAR_DEFAULT_LOGICAL, LayoutPlan,
+    LayoutRequest, MAIN_APP_MAX_LOGICAL, MAIN_APP_MIN_LOGICAL, MAX_STAGE_CLIENT, MIN_STAGE_CLIENT,
+    OUTER_MARGIN_PX, RACE_POPUP_DEFAULT_LOGICAL, STAGE_ASPECT_16_9, STAGE_FRAME_ESTIMATE_PX,
+    StageWindowSpec, WINDOW_GAP_PX, WindowPlacement, WindowRole, assign_monitors, solve,
 };
 #[allow(unused_imports)]
 pub use topology::{
@@ -157,11 +156,7 @@ impl WindowLayoutConfig {
                 .and_then(|value| value.as_str().map(LayoutStrategy::from_key))
                 .unwrap_or(defaults.strategy),
             preferred_stage_monitor: settings::get(SETTING_STAGE_MONITOR)
-                .and_then(|value| {
-                    value
-                        .as_str()
-                        .map(PreferredStageMonitor::from_key)
-                })
+                .and_then(|value| value.as_str().map(PreferredStageMonitor::from_key))
                 .unwrap_or(defaults.preferred_stage_monitor),
         }
     }

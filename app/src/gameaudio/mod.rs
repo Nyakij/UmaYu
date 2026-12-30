@@ -15,6 +15,10 @@ pub mod texture;
 pub mod unity;
 pub mod wav;
 
+/// User-facing warning when a settings write fails; the string is the `lang.rs` key.
+pub(crate) const SETTINGS_WRITE_WARNING: &str =
+    "Couldn't save settings.json: check that the file isn't locked or read-only.";
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,7 +30,7 @@ pub use export::{
     resolve_export_base_dir,
 };
 pub use gamedir::{GameInstallation, GameRegion};
-pub use master::{CharaBodyInfo, DressData, MasterData};
+pub use master::{CharaBodyInfo, DressData, MasterData, MasterSupportCard};
 pub use meta::ManifestEntry;
 pub use mixer::{
     AudioEngine, CueInfo, DecodedAudio, LivePerformance, LivePerformerAudio,
@@ -36,7 +40,7 @@ pub use mixer::{
 };
 pub use texture::{
     DecodedImage, JacketSlot, TextureKey, TextureManager, TextureSlot, find_chara_icon_entry,
-    find_jacket_entry, find_packaged_uma_art,
+    find_jacket_entry, find_packaged_card_art, find_packaged_uma_art,
 };
 pub use unity::{
     LiveScore, LyricsLoadState, LyricsTrigger, MemberPart, PartTrigger, center_out_to_stage_pos,
@@ -574,6 +578,44 @@ impl Default for GameAudioState {
 }
 
 impl GameAudioState {
+    /// Cheap shell state with no WASAPI probe, engine or background load; the boot worker
+    /// builds the real state off the UI thread.
+    pub fn placeholder() -> Self {
+        let (tx, rx) = channel();
+        Self {
+            enabled: false,
+            active_region: GameRegion::Global,
+            global: GameAudioCatalog::new(GameRegion::Global, String::new()),
+            jp: GameAudioCatalog::new(GameRegion::Jp, String::new()),
+            game_path: String::new(),
+            custom_key: String::new(),
+            output_device: String::new(),
+            output_devices: Vec::new(),
+            volume: 1.0,
+            muted: false,
+            live_vocal_default_volume: 1.0,
+            high_volume_warning_acknowledged: false,
+            export_dir: String::new(),
+            detected_installs: Vec::new(),
+            status: GameAudioStatus::Disabled,
+            manifest_entries: Arc::new(Vec::new()),
+            name_index: HashMap::new(),
+            cuesheet_index: HashMap::new(),
+            master: MasterData::default(),
+            readiness: AudioReadinessCache::default(),
+            engine: None,
+            current_live_score: None,
+            loading_live_id: None,
+            current_source: PlaybackSource::None,
+            is_exporting: false,
+            toast_msg: None,
+            last_error: None,
+            readiness_version: 0,
+            tx,
+            rx,
+        }
+    }
+
     /// Initializes GameAudioState from saved settings.
     pub fn new() -> Self {
         let enabled = crate::settings::get("gameaudio_enabled")
@@ -886,44 +928,51 @@ impl GameAudioState {
     }
 
     /// Updates persistent directory path for a specific game region and persists it to settings.
-    pub fn set_region_path(&mut self, region: GameRegion, path: String) {
+    /// Empty paths remove the stored key (matching JP); answers whether the file was written.
+    pub fn set_region_path(&mut self, region: GameRegion, path: String) -> bool {
         let normalized = gamedir::normalize_path_str(&path);
         let is_enabled = self.enabled
             || crate::settings::get("gamelive_enabled")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-        let cat = self.catalog_mut(region);
-        cat.game_path = normalized.clone();
-        cat.readiness = AudioReadinessCache::default();
-        match region {
-            GameRegion::Global => {
-                crate::settings::set("game_path", serde_json::Value::String(normalized));
-            }
-            GameRegion::Jp => {
-                if normalized.is_empty() {
-                    crate::settings::set("gameaudio_jp_path", serde_json::Value::Null);
+        let key = match region {
+            GameRegion::Global => "game_path",
+            GameRegion::Jp => "gameaudio_jp_path",
+        };
+        let value = if normalized.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::String(normalized.clone())
+        };
+        let saved = crate::settings::set(key, value);
+        let has_path = !normalized.is_empty();
+        {
+            let cat = self.catalog_mut(region);
+            cat.game_path = normalized;
+            cat.readiness = AudioReadinessCache::default();
+            if !(is_enabled && has_path) {
+                cat.status = if is_enabled {
+                    GameAudioStatus::Idle
                 } else {
-                    crate::settings::set("gameaudio_jp_path", serde_json::Value::String(normalized));
-                }
+                    GameAudioStatus::Disabled
+                };
             }
         }
-        let has_path = !cat.game_path.is_empty();
         if is_enabled && has_path {
             self.start_load_region(region);
-        } else {
-            let cat = self.catalog_mut(region);
-            cat.status = if is_enabled {
-                GameAudioStatus::Idle
-            } else {
-                GameAudioStatus::Disabled
-            };
+        }
+        if !saved {
+            let warning = t!(SETTINGS_WRITE_WARNING).to_string();
+            self.toast_msg = Some(warning.clone());
+            self.last_error = Some(warning);
         }
         self.sync_active_views();
+        saved
     }
 
     /// Updates the game persistent directory path for the active region and persists it to settings.
     pub fn set_game_path(&mut self, path: String) {
-        self.set_region_path(self.active_region, path);
+        let _ = self.set_region_path(self.active_region, path);
     }
 
     /// Updates custom hex encryption key and persists it to settings.
@@ -985,11 +1034,8 @@ impl GameAudioState {
             let master_file = path.join("master").join("master.mdb");
 
             // Filter for audio assets, music scores, jacket icons, chara icons, and live stage/costume/motion/CUTT/shader metadata
-            let manifest_res = meta::load_manifest(
-                &meta_file,
-                custom_key.as_deref(),
-                Some(MANIFEST_SQL_FILTER),
-            );
+            let manifest_res =
+                meta::load_manifest(&meta_file, custom_key.as_deref(), Some(MANIFEST_SQL_FILTER));
 
             let master_res = master::load_master_data(&master_file);
 
@@ -1135,19 +1181,20 @@ impl GameAudioState {
             JukeboxVersion::Short if game_ready => (
                 game_entry,
                 JukeboxVersion::GameSize,
-                Some(t!("Short version not downloaded. Playing Game-size version instead.")),
+                Some(t!(
+                    "Short version not downloaded. Playing Game-size version instead."
+                )),
             ),
-            JukeboxVersion::GameSize if game_ready => {
-                (game_entry, JukeboxVersion::GameSize, None)
-            }
+            JukeboxVersion::GameSize if game_ready => (game_entry, JukeboxVersion::GameSize, None),
             JukeboxVersion::GameSize if short_ready => (
                 short_entry,
                 JukeboxVersion::Short,
-                Some(t!("Game-size version not downloaded. Playing Short version instead.")),
+                Some(t!(
+                    "Game-size version not downloaded. Playing Short version instead."
+                )),
             ),
             _ => {
-                self.toast_msg =
-                    Some(t!("Audio file is not downloaded in game yet.").to_string());
+                self.toast_msg = Some(t!("Audio file is not downloaded in game yet.").to_string());
                 return None;
             }
         };
@@ -1302,10 +1349,39 @@ impl GameAudioState {
         }
     }
 
+    /// Takes the WASAPI engine out of the state so the shutdown worker can drop it off the UI
+    /// thread (joining the cpal stream thread).
+    pub fn take_engine(&mut self) -> Option<AudioEngine> {
+        self.loading_live_id = None;
+        self.current_source = PlaybackSource::None;
+        self.engine.take()
+    }
+
     /// Seeks to target position in seconds.
     pub fn seek(&self, position_secs: f32) {
         if let Some(engine) = &self.engine {
             engine.seek(position_secs);
+        }
+    }
+
+    /// Starts real-time interactive vinyl scrubbing from `position_secs`.
+    pub fn vinyl_scrub_start(&self, position_secs: f32) {
+        if let Some(engine) = &self.engine {
+            engine.vinyl_scrub_start(position_secs);
+        }
+    }
+
+    /// Updates vinyl scrub target timestamp and signed playback velocity multiplier.
+    pub fn vinyl_scrub_update(&self, target_secs: f32, velocity: f32) {
+        if let Some(engine) = &self.engine {
+            engine.vinyl_scrub_update(target_secs, velocity);
+        }
+    }
+
+    /// Releases interactive vinyl scrubbing at `position_secs` with platter spin-up/brake ramp.
+    pub fn vinyl_scrub_end(&self, position_secs: f32) {
+        if let Some(engine) = &self.engine {
+            engine.vinyl_scrub_end(position_secs);
         }
     }
 
@@ -1322,11 +1398,7 @@ impl GameAudioState {
     /// The gain handed to the mixer: the saved volume, or silence while muted, so unmuting
     /// restores the exact volume the user had.
     fn effective_volume(&self) -> f32 {
-        if self.muted {
-            0.0
-        } else {
-            self.volume
-        }
+        if self.muted { 0.0 } else { self.volume }
     }
 
     /// Mutes or unmutes the built-in mixer without touching the saved volume (`M` in Lite 2D).
@@ -1571,10 +1643,10 @@ impl GameAudioState {
         }
 
         if let Some(p) = auto_global {
-            self.set_region_path(GameRegion::Global, p);
+            let _ = self.set_region_path(GameRegion::Global, p);
         }
         if let Some(p) = auto_jp {
-            self.set_region_path(GameRegion::Jp, p);
+            let _ = self.set_region_path(GameRegion::Jp, p);
         }
     }
 

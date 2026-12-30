@@ -14,7 +14,7 @@ use eframe::egui::{
 use crate::App;
 use crate::data::{CardType, Rarity};
 use crate::profile::{self, Profile, stamp};
-use crate::theme::{pal, size};
+use crate::theme::{self, pal, size};
 use crate::ui_util::{ToastKind, card, chibi, semibold, stepper, today, type_color, type_icon};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -169,6 +169,23 @@ impl Default for OnboardingState {
 
 /// Setup's pages are a centred column this wide at most.
 const COLUMN: f32 = 1100.0;
+
+/// Items the factory reset confirmation modal lists as permanently deleted.
+const FACTORY_RESET_DELETED: &[&str] = &[
+    "Account roster, plans, results, insights and profile backups",
+    "App settings (theme, language, scale, layout), caches and one-time notices",
+    "AI chat history, local chat logs, and agent/OpenCode data",
+    "Saved API keys in Windows Credential Manager",
+    "Windows auto-start entry",
+];
+
+/// Items the factory reset confirmation modal lists as kept untouched.
+const FACTORY_RESET_KEPT: &[&str] = &[
+    "The UmaYu executable and app files",
+    "Bundled knowledge/data/ game data",
+    "Your Uma Musume game installations",
+    "Custom export folders outside UmaYu",
+];
 
 /// Lay `add` out in a centred column.
 pub(crate) fn centred<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -1419,6 +1436,127 @@ impl App {
         }
         if go || cancel || modal.should_close() {
             self.onboarding.confirm_start_over = false;
+        }
+    }
+
+    /// Settings → Profile → Reset app to factory defaults: a typed `RESET` confirmation modal
+    /// followed by a progress modal while the background worker stops services and wipes disk.
+    pub(crate) fn factory_reset_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(job) = self.factory_reset.job.as_ref() {
+            let stage = job.stage;
+            let elapsed = job.elapsed();
+            let progress = job.progress();
+            egui::Modal::new(egui::Id::unique("factory_reset_modal")).show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 48.0).clamp(300.0, 440.0));
+                let p = pal(ui);
+                let shown = ui.ctx().animate_value_with_time(
+                    ui.scope_id().with("factory_reset_progress"),
+                    progress,
+                    0.2,
+                );
+                ui.vertical_centered(|ui| {
+                    ui.add(egui::Spinner::new().size(28.0));
+                    ui.add_space(theme::space(theme::gap::SM));
+                    ui.label(semibold(t!("Resetting UmaYu…"), size::XL).color(p.text));
+                    ui.add_space(theme::space(theme::gap::XS));
+                    ui.label(RichText::new(t!(stage.label())).size(size::SM).color(p.accent));
+                    ui.add_space(theme::space(theme::gap::MD));
+                    let bar_w = ui.available_width().max(200.0);
+                    let (bar_rect, _) = ui.allocate_exact_size(vec2(bar_w, 8.0), Sense::hover());
+                    let radius = CornerRadius::same(4);
+                    ui.painter().rect_filled(bar_rect, radius, p.raised);
+                    let fill_w = bar_w * shown.clamp(0.0, 1.0);
+                    if fill_w > 0.5 {
+                        let fill = Rect::from_min_size(
+                            bar_rect.min,
+                            vec2(fill_w, bar_rect.height()),
+                        );
+                        ui.painter().rect_filled(fill, radius, p.accent);
+                    }
+                    ui.add_space(theme::space(theme::gap::SM));
+                    ui.label(
+                        RichText::new(tf!("Elapsed: {} ms", elapsed.as_millis()))
+                            .size(size::XS)
+                            .color(p.weak),
+                    );
+                });
+            });
+            return;
+        }
+        if !self.factory_reset.confirm_open {
+            return;
+        }
+        let mut confirm = false;
+        let mut cancel = false;
+        let can_confirm = self.factory_reset.typed.trim() == "RESET";
+        let modal = egui::Modal::new(egui::Id::unique("factory_reset_modal")).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 48.0).clamp(360.0, 580.0));
+            let p = pal(ui);
+            ui.label(semibold(t!("⚠ Reset UmaYu to factory defaults?"), 19.0).color(p.bad));
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(RichText::new(t!(
+                    "This permanently deletes all user data and settings and returns UmaYu to its first-launch state. This cannot be undone."
+                ))
+                .color(p.text))
+                .wrap(),
+            );
+            ui.add_space(8.0);
+            ui.label(semibold(t!("Will be permanently deleted:"), size::BODY));
+            for line in FACTORY_RESET_DELETED {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("• {}", t!(*line)))
+                            .size(size::SM)
+                            .color(p.text),
+                    )
+                    .wrap(),
+                );
+            }
+            ui.add_space(6.0);
+            ui.label(semibold(t!("Will NOT be touched:"), size::BODY));
+            for line in FACTORY_RESET_KEPT {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("• {}", t!(*line)))
+                            .size(size::SM)
+                            .color(p.good),
+                    )
+                    .wrap(),
+                );
+            }
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(t!("Type RESET to confirm (case-sensitive):"))
+                    .size(size::SM)
+                    .color(p.weak),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.factory_reset.typed)
+                    .hint_text("RESET")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let button = egui::Button::new(
+                    RichText::new(t!("⚠ Delete all data & reset")).color(Color32::WHITE),
+                )
+                .fill(p.bad);
+                if ui.add_enabled(can_confirm, button).clicked() {
+                    confirm = true;
+                }
+                if ui.button(t!("Cancel")).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if confirm && self.factory_reset.typed.trim() == "RESET" {
+            self.begin_factory_reset(ctx);
+            return;
+        }
+        if cancel || modal.should_close() {
+            self.factory_reset.confirm_open = false;
+            self.factory_reset.typed.clear();
         }
     }
 }

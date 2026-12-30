@@ -440,10 +440,7 @@ impl LiveDockPlugin {
 
         // Keep dock position and size in sync when the host window is moved or resized
         if self.revealed && self.last_rect_pts != Some((pos_pts, size_pts)) {
-            ctx.send_viewport_cmd_to(
-                viewport_id,
-                egui::ViewportCommand::OuterPosition(pos_pts),
-            );
+            ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::OuterPosition(pos_pts));
             ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::InnerSize(size_pts));
             self.last_rect_pts = Some((pos_pts, size_pts));
         }
@@ -521,14 +518,12 @@ impl LiveDockPlugin {
                     ui.spacing_mut().item_spacing = vec2(4.0, DOCK_ROW_SPACING);
                     ui.spacing_mut().button_padding = vec2(6.0, 2.0);
                     ui.spacing_mut().interact_size.y = 20.0;
-                    ui.style_mut().text_styles.insert(
-                        egui::TextStyle::Body,
-                        egui::FontId::proportional(11.5),
-                    );
-                    ui.style_mut().text_styles.insert(
-                        egui::TextStyle::Button,
-                        egui::FontId::proportional(11.0),
-                    );
+                    ui.style_mut()
+                        .text_styles
+                        .insert(egui::TextStyle::Body, egui::FontId::proportional(11.5));
+                    ui.style_mut()
+                        .text_styles
+                        .insert(egui::TextStyle::Button, egui::FontId::proportional(11.0));
 
                     egui::ScrollArea::vertical()
                         .scroll_bar_visibility(
@@ -813,15 +808,19 @@ impl LiveDockPlugin {
             // 📌 Pin / 📌 Auto latch: keeps the dock revealed instead of auto-hiding.
             let pinned = self.pinned;
             let pin_text = if pin_label_limit(avail) {
-                if pinned { t!("📌 Pin") } else { t!("📌 Auto") }
+                if pinned {
+                    t!("📌 Pin")
+                } else {
+                    t!("📌 Auto")
+                }
             } else {
                 "📌"
             };
-            let pin_btn = egui::Button::new(
-                RichText::new(pin_text)
-                    .size(11.0)
-                    .color(if pinned { p.accent } else { p.weak }),
-            )
+            let pin_btn = egui::Button::new(RichText::new(pin_text).size(11.0).color(if pinned {
+                p.accent
+            } else {
+                p.weak
+            }))
             .fill(if pinned {
                 p.accent.gamma_multiply(0.18)
             } else {
@@ -856,16 +855,19 @@ impl LiveDockPlugin {
             } else {
                 "🎤"
             };
-            let lyric_btn = egui::Button::new(RichText::new(lyric_text).size(11.0).color(
-                if lyrics_on { p.accent } else { p.weak },
-            ))
-            .fill(if lyrics_on {
-                p.accent.gamma_multiply(0.18)
-            } else {
-                Color32::TRANSPARENT
-            })
-            .min_size(vec2(22.0, 20.0))
-            .corner_radius(CornerRadius::same(6));
+            let lyric_btn =
+                egui::Button::new(RichText::new(lyric_text).size(11.0).color(if lyrics_on {
+                    p.accent
+                } else {
+                    p.weak
+                }))
+                .fill(if lyrics_on {
+                    p.accent.gamma_multiply(0.18)
+                } else {
+                    Color32::TRANSPARENT
+                })
+                .min_size(vec2(22.0, 20.0))
+                .corner_radius(CornerRadius::same(6));
             if ui
                 .add(lyric_btn)
                 .on_hover_text(t!("Toggle 3D karaoke subtitle lyrics display on stage"))
@@ -1110,7 +1112,15 @@ fn paint_cell_row(
             paint_display_cell(ui, unity, w, live_tab, do_screenshot, do_open_folder);
         });
         paint_cell(ui, cell_w, "📝 SUBTITLES", |ui, w| {
-            paint_subtitle_cell(ui, &mut live_tab.subtitles, unity, w, game, music_id, duration_ms);
+            paint_subtitle_cell(
+                ui,
+                &mut live_tab.subtitles,
+                unity,
+                w,
+                game,
+                music_id,
+                duration_ms,
+            );
         });
     });
 }
@@ -1118,12 +1128,7 @@ fn paint_cell_row(
 /// Paints one equal-size rounded cell: a themed sub-card with a small uppercase header and
 /// `add` drawing the controls inside it. Every cell is padded to [`CELL_HEIGHT`] so the six
 /// read as one row of equal height even when their content is shorter.
-fn paint_cell(
-    ui: &mut egui::Ui,
-    cell_w: f32,
-    title: &str,
-    add: impl FnOnce(&mut egui::Ui, f32),
-) {
+fn paint_cell(ui: &mut egui::Ui, cell_w: f32, title: &str, add: impl FnOnce(&mut egui::Ui, f32)) {
     let p = pal(ui);
     let inner_w = cell_w - 2.0 * CELL_PADDING;
     egui::Frame::new()
@@ -1168,7 +1173,9 @@ fn paint_camera_cell(
         (
             UnityCameraMode::Free,
             t!("Free"),
-            t!("Free fly camera: WASD to move, mouse drag/Tab to look, Q/E for up/down, Shift for fast"),
+            t!(
+                "Free fly camera: WASD to move, mouse drag/Tab to look, Q/E for up/down, Shift for fast"
+            ),
         ),
         (
             UnityCameraMode::Stage,
@@ -1197,11 +1204,16 @@ fn paint_camera_cell(
             ui.spacing_mut().item_spacing.x = gap;
             for (mode, label, tooltip) in chunk {
                 let is_active = current_camera == *mode;
-                let btn = egui::Button::new(RichText::new(*label).size(9.5).color(
-                    if is_active { p.on_accent } else { p.text },
-                ))
+                let btn = egui::Button::new(RichText::new(*label).size(9.5).color(if is_active {
+                    p.on_accent
+                } else {
+                    p.text
+                }))
                 .fill(if is_active { p.accent } else { p.input })
-                .stroke(Stroke::new(1.0, if is_active { p.accent } else { p.border }))
+                .stroke(Stroke::new(
+                    1.0,
+                    if is_active { p.accent } else { p.border },
+                ))
                 .corner_radius(CornerRadius::same(5));
                 if ui
                     .add_sized(vec2(pill_w, 17.0), btn)
@@ -1248,7 +1260,11 @@ fn paint_camera_cell(
                 .on_hover_text(t!("WASD: Move | Mouse: Look | Q/E: Up/Down | Shift: Fast"));
         } else {
             ui.label(RichText::new(t!("Camera:")).size(9.5).color(p.weak));
-            ui.label(RichText::new(current_camera.as_str()).size(9.5).color(p.text));
+            ui.label(
+                RichText::new(current_camera.as_str())
+                    .size(9.5)
+                    .color(p.text),
+            );
         }
     });
 
@@ -1332,11 +1348,18 @@ fn paint_color_cell(ui: &mut egui::Ui, unity: &mut UnityBridge, cell_w: f32) {
             ui.spacing_mut().item_spacing.x = gap;
             for filter in chunk {
                 let is_active = current_filter == *filter;
-                let btn = egui::Button::new(RichText::new(filter.label()).size(8.0).color(
-                    if is_active { p.on_accent } else { p.text },
-                ))
+                let btn = egui::Button::new(
+                    RichText::new(filter.label()).size(8.0).color(if is_active {
+                        p.on_accent
+                    } else {
+                        p.text
+                    }),
+                )
                 .fill(if is_active { p.accent } else { p.input })
-                .stroke(Stroke::new(1.0, if is_active { p.accent } else { p.border }))
+                .stroke(Stroke::new(
+                    1.0,
+                    if is_active { p.accent } else { p.border },
+                ))
                 .corner_radius(CornerRadius::same(5));
                 if ui
                     .add_sized(vec2(pill_w, 16.0), btn)
@@ -1940,14 +1963,12 @@ mod tests {
             ui.spacing_mut().item_spacing = vec2(4.0, DOCK_ROW_SPACING);
             ui.spacing_mut().button_padding = vec2(6.0, 2.0);
             ui.spacing_mut().interact_size.y = 20.0;
-            ui.style_mut().text_styles.insert(
-                egui::TextStyle::Body,
-                egui::FontId::proportional(11.5),
-            );
-            ui.style_mut().text_styles.insert(
-                egui::TextStyle::Button,
-                egui::FontId::proportional(11.0),
-            );
+            ui.style_mut()
+                .text_styles
+                .insert(egui::TextStyle::Body, egui::FontId::proportional(11.5));
+            ui.style_mut()
+                .text_styles
+                .insert(egui::TextStyle::Button, egui::FontId::proportional(11.0));
 
             let transport = ui
                 .horizontal(|ui| {
@@ -1991,7 +2012,10 @@ mod tests {
 
         let lang = crate::lang::current();
         assert!(h > DOCK_HEIGHT);
-        assert_eq!(cell_width_pts(dock_width), (dock_width - 5.0 * CELL_GAP) / 6.0);
+        assert_eq!(
+            cell_width_pts(dock_width),
+            (dock_width - 5.0 * CELL_GAP) / 6.0
+        );
         let cell_w = cell_width_pts(dock_width);
         assert!(
             (band_width - (6.0 * cell_w + 5.0 * CELL_GAP)).abs() <= 1.0,
@@ -2012,8 +2036,8 @@ mod tests {
     /// so the text never wraps or clips inside the fixed-size buttons.
     #[test]
     fn pill_labels_fit_the_narrowest_cell() {
-        let width_1280 = 1280.0 * (1.0 - 2.0 * DOCK_SIDE_MARGIN_RATIO)
-            - 2.0 * f32::from(DOCK_FRAME_MARGIN_X);
+        let width_1280 =
+            1280.0 * (1.0 - 2.0 * DOCK_SIDE_MARGIN_RATIO) - 2.0 * f32::from(DOCK_FRAME_MARGIN_X);
         // `paint_cell` hands every cell this exact content width.
         let inner = cell_width_pts(width_1280) - 2.0 * CELL_PADDING;
         let color_pill = (inner - 3.0 * 2.0) / 4.0;
@@ -2066,4 +2090,3 @@ mod tests {
         output.textures_delta.clear();
     }
 }
-

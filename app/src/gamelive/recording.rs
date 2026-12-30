@@ -650,8 +650,8 @@ pub fn configured_ffmpeg_path() -> Option<PathBuf> {
 /// Resolves `ffmpeg.exe`, trying in order: the saved setting, [`FFMPEG_ENV`], a copy beside the
 /// app and under `<working_dir>/tools/ffmpeg`, `PATH`, then the WinGet shim folder.
 pub fn discover_ffmpeg() -> Option<PathBuf> {
-    let saved = crate::settings::get(SETTING_FFMPEG_PATH)
-        .and_then(|v| v.as_str().map(PathBuf::from));
+    let saved =
+        crate::settings::get(SETTING_FFMPEG_PATH).and_then(|v| v.as_str().map(PathBuf::from));
     let env = std::env::var_os(FFMPEG_ENV).map(PathBuf::from);
     let app_dirs: Vec<PathBuf> = std::env::current_exe()
         .ok()
@@ -707,7 +707,10 @@ pub fn discover_ffmpeg_from(
     if bundled.is_some() {
         return bundled;
     }
-    let on_path = path_dirs.iter().map(|dir| dir.join(FFMPEG_EXE)).find(|p| exists(p));
+    let on_path = path_dirs
+        .iter()
+        .map(|dir| dir.join(FFMPEG_EXE))
+        .find(|p| exists(p));
     if on_path.is_some() {
         return on_path;
     }
@@ -795,7 +798,8 @@ mod tests {
 
     /// Temp folder unique to one test, under the process temp dir.
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("umayu-recording-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("umayu-recording-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
@@ -944,34 +948,23 @@ mod tests {
         );
 
         let on_path = touch(&paths, FFMPEG_EXE);
-        let picked = discover_ffmpeg_from(
-            None,
-            None,
-            &[app.clone()],
-            &[paths.clone()],
-            Some(&winget),
-        );
+        let picked =
+            discover_ffmpeg_from(None, None, &[app.clone()], &[paths.clone()], Some(&winget));
         assert_eq!(picked, Some(on_path), "PATH wins over the WinGet shim");
 
         let beside = touch(&app, FFMPEG_EXE);
-        let picked = discover_ffmpeg_from(
-            None,
-            None,
-            &[app.clone()],
-            &[paths.clone()],
-            Some(&winget),
+        let picked =
+            discover_ffmpeg_from(None, None, &[app.clone()], &[paths.clone()], Some(&winget));
+        assert_eq!(
+            picked,
+            Some(beside),
+            "the copy beside the app wins over PATH"
         );
-        assert_eq!(picked, Some(beside), "the copy beside the app wins over PATH");
 
         let bundled = touch(&app, "tools/ffmpeg/ffmpeg.exe");
         std::fs::remove_file(app.join(FFMPEG_EXE)).expect("remove beside-app copy");
-        let picked = discover_ffmpeg_from(
-            None,
-            None,
-            &[app.clone()],
-            &[paths.clone()],
-            Some(&winget),
-        );
+        let picked =
+            discover_ffmpeg_from(None, None, &[app.clone()], &[paths.clone()], Some(&winget));
         assert_eq!(picked, Some(bundled), "the bundled tools copy is used next");
 
         let env = touch(&dir, "custom/ffmpeg.exe");
@@ -992,7 +985,11 @@ mod tests {
             &[paths.clone()],
             Some(&winget),
         );
-        assert_eq!(picked, Some(saved), "the saved setting wins over everything");
+        assert_eq!(
+            picked,
+            Some(saved),
+            "the saved setting wins over everything"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1016,7 +1013,10 @@ mod tests {
         assert!(result.is_ready());
         assert!(result.encoder_summary().contains("libx264"));
         result.has_libx264 = false;
-        assert!(!result.is_ready(), "no encoder means recording cannot start");
+        assert!(
+            !result.is_ready(),
+            "no encoder means recording cannot start"
+        );
         result.has_nvenc = true;
         assert!(result.is_ready());
         assert!(result.has_gpu_h264());

@@ -9,10 +9,13 @@ use eframe::egui::{
 
 use crate::charts;
 use crate::data::{CardType, Rarity, Uma};
-use crate::home::{Cat, DateColumn, HomeCache, TimelineItem, TimelineLayout, TimelineStatus};
+use crate::home::{
+    Cat, DateColumn, HomeCache, TimelineItem, TimelineLayout, TimelineStatusFilter,
+};
 use crate::knowledge::{Distance, EventPreset, Style, grade_rank};
+use crate::tab_card_gallery::{GalleryCardKey, GalleryMode, GallerySource};
 use crate::tab_planner::Plan;
-use crate::theme::{Palette, pal, size};
+use crate::theme::{pal, size};
 use crate::ui_util::UiExt;
 use crate::ui_util::{badge, semibold, today, type_color, type_icon};
 use crate::{App, CareerTab, CollectionTab, Jump, Tab};
@@ -25,97 +28,53 @@ const SEGMENTS: [(&str, f32); 4] = [
     ("SR", 0.2),
 ];
 
-/// The gap between cards in the vertical layout.
-const COLUMN_GAP: f32 = 12.0;
-/// Height of an event card's banner strip (a ~3.2:1 crop at the column width).
-const EVENT_BANNER_HEIGHT: f32 = 84.0;
-/// The day-by-day calendar: the month band, the day header under it, and how tall one swimlane of
-/// event bars is.
-const MONTH_BAND_H: f32 = 19.0;
-const DAY_HEADER_H: f32 = 28.0;
-const LANE_H: f32 = 52.0;
-const LANE_GAP: f32 = 8.0;
-/// A bar's inline details drawer: how tall it is when open, and one line of it.
-const EXPANDED_H: f32 = 84.0;
-const DRAWER_ROW_H: f32 = 15.0;
-/// The padding inside a bar, and the narrowest a bar is drawn so a short event stays legible.
-const BAR_PAD: f32 = 9.0;
-const MIN_EVENT_CARD_W: f32 = 172.0;
-/// Quick-search field width, and how far left of the viewport the `Today` line is parked.
+/// Fixed width of one stacked date column in the horizontal card board.
+const COLUMN_CARD_W: f32 = 276.0;
+/// Horizontal gap between date columns (and between wrapped cards in vertical mode).
+const COLUMN_GAP: f32 = 14.0;
+/// Vertical gap between cards stacked inside the same date column.
+const CARD_STACK_GAP: f32 = 12.0;
+/// Height of an event card's inset rounded banner strip.
+const EVENT_BANNER_HEIGHT: f32 = 80.0;
+/// Padding between a card's outer frame and its inset rounded banner.
+const BANNER_INSET_PX: f32 = 7.0;
+/// Height of the compact date header above each horizontal column.
+const COL_HEADER_H: f32 = 24.0;
+/// Horizontal space reserved for the full-height vertical `Today` divider line.
+const TODAY_DIVIDER_GAP: f32 = 20.0;
+/// Width of the pagination action columns at the left/right edges of the horizontal board.
+const EDGE_COL_W: f32 = 144.0;
+/// Height of the compact inline date + `Info ⌄` row.
+const DATE_ROW_H: f32 = 22.0;
+/// Maximum featured Uma/Card thumbnails shown directly on one card before `+N`.
+const MAX_CARD_THUMBNAILS: usize = 4;
+const UMA_THUMB_SIZE: f32 = 34.0;
+const CARD_THUMB_W: f32 = 28.0;
+const CARD_THUMB_H: f32 = 36.0;
+const THUMB_GAP: f32 = 5.0;
+const THUMB_ROW_H: f32 = 38.0;
+/// Quick-search field width, and where the `Today` divider lands in the viewport.
 const TIMELINE_SEARCH_W: f32 = 220.0;
-const TODAY_LEAD: f32 = 0.35;
-/// The calendar rail is scrolled by the wheel at this multiplier, and faster while Shift is held.
+const TODAY_LEAD: f32 = 0.25;
+/// The board is scrolled by the wheel at this multiplier, and faster while Shift is held.
 const WHEEL_HSCROLL_SPEED: f32 = 2.6;
 const WHEEL_HSCROLL_FAST: f32 = 4.8;
 /// Dragging with the middle button pans this much faster than the pointer moves.
 const MIDDLE_DRAG_SPEED: f32 = 2.5;
-/// How close to an end of the rail counts as sitting on it, which is what pages two more months.
+/// How close to an end of the board counts as sitting on it, which triggers pagination.
 const EDGE_EPS: f32 = 1.0;
-/// The band at each end where the rail draws its paging pill: wide enough that parking the view at
-/// an end by wheel or scrollbar leaves the pill visible and clickable, rather than showing it for
-/// the single frame between reaching the end and the chunk it already started.
-const EDGE_PILL_BAND: f32 = crate::home::DAY_COL_W;
-/// An edge pill's height, and the gap above the strip it sits in.
-const EDGE_PILL_H: f32 = 22.0;
-const EDGE_STRIP_GAP: f32 = 10.0;
-/// The strip under the day headers the pill sits in, reserved whether or not it is drawn.
-const EDGE_PILL_STRIP: f32 = EDGE_PILL_H + EDGE_STRIP_GAP;
-/// A card's footer row height and the gap between its pieces.
+/// A card's compact footer height (when no thumbnails are shown) and spacing between elements.
 const FOOTER_H: f32 = 24.0;
 const FOOTER_GAP: f32 = 6.0;
 /// The narrowest a card may get in the vertical layout's wrapped rows.
 const SECTION_CARD_MIN: f32 = 262.0;
 
-/// How an edge pill of the calendar rail behaves: it pages the window, it is waiting on older
-/// pages, or it reports that there is nothing more at that end.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EdgePill {
-    Action,
-    Loading,
-    Note,
-}
-
-/// Draws one pill at a rail's end and returns its response. `anchor` is the pill's outer corner:
-/// its top-left when `right_aligned` is false, its top-right when it is.
-fn edge_pill(
-    ui: &egui::Ui,
-    anchor: egui::Pos2,
-    right_aligned: bool,
-    label: &str,
-    state: EdgePill,
-    p: Palette,
-) -> egui::Response {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), FontId::proportional(size::XS), p.text);
-    let width = galley.size().x + 18.0;
-    let left = if right_aligned { anchor.x - width } else { anchor.x };
-    let rect = Rect::from_min_size(pos2(left, anchor.y), vec2(width, EDGE_PILL_H));
-    let resp = ui.interact(
-        rect,
-        ui.scope_id().with(("timeline_edge", label)),
-        Sense::click(),
-    );
-    if state != EdgePill::Note {
-        let (fill, stroke) = match state {
-            EdgePill::Action => (p.raised, Stroke::new(1.0, p.border)),
-            _ => (p.surface, Stroke::new(1.0, p.border.gamma_multiply(0.6))),
-        };
-        ui.painter()
-            .rect(rect, CornerRadius::same(11), fill, stroke, StrokeKind::Inside);
-    }
-    let color = if state == EdgePill::Action {
-        p.text
-    } else {
-        p.weak
-    };
-    ui.painter()
-        .galley(rect.center() - galley.size() * 0.5, galley, color);
-    if state == EdgePill::Action {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        resp
-    }
+/// Navigation or planning action emitted by an event card button or featured thumbnail.
+enum TimelineCardAction {
+    PlanCm(EventPreset),
+    PlanUma(u32),
+    ViewUma(u32),
+    ViewCard(u32),
 }
 
 /// The widgets below the timeline, in pairs on wide windows.
@@ -268,7 +227,8 @@ fn filter_pill(ui: &mut egui::Ui, label: &str, dot: Option<Color32>, on: bool) -
             rect,
             CornerRadius::same(13),
             if on {
-                p.accent.gamma_multiply(if ui.visuals().dark_mode { 0.24 } else { 0.15 })
+                p.accent
+                    .gamma_multiply(if ui.visuals().dark_mode { 0.24 } else { 0.15 })
             } else if resp.hovered() {
                 p.hover
             } else {
@@ -308,8 +268,8 @@ fn paint_cover(ui: &egui::Ui, rect: Rect, tex: &egui::TextureHandle, radius: Cor
         let keep = source / target;
         Rect::from_center_size(pos2(0.5, 0.5), vec2(1.0, keep))
     };
-    let shape = egui::epaint::RectShape::filled(rect, radius, Color32::WHITE)
-        .with_texture(tex.id(), uv);
+    let shape =
+        egui::epaint::RectShape::filled(rect, radius, Color32::WHITE).with_texture(tex.id(), uv);
     ui.painter().add(egui::Shape::Rect(shape));
 }
 
@@ -377,14 +337,14 @@ fn paint_fallback_banner(
     painter.text(
         rect.left_center() + vec2(14.0, 0.0),
         Align2::LEFT_CENTER,
-        item.cat.icon(),
+        item.subtype_icon,
         icon_font,
         color,
     );
     painter.text(
         rect.left_center() + vec2(44.0, 0.0),
         Align2::LEFT_CENTER,
-        t!(item.cat.label()),
+        t!(item.subtype_label),
         FontId::proportional(12.5),
         p.text,
     );
@@ -400,7 +360,7 @@ fn timeline_key(item: &TimelineItem) -> String {
     )
 }
 
-/// Whether a timeline entry matches the quick search: its title, category or details.
+/// Whether a timeline entry matches the quick search: its title, category, subtype, qualifiers or details.
 fn timeline_matches(item: &TimelineItem, query: &str) -> bool {
     let hit = |text: &str| text.to_lowercase().contains(query);
     hit(&item.name)
@@ -408,6 +368,9 @@ fn timeline_matches(item: &TimelineItem, query: &str) -> bool {
         || hit(&item.detail)
         || hit(item.cat.label())
         || hit(t!(item.cat.label()))
+        || hit(item.subtype_label)
+        || hit(t!(item.subtype_label))
+        || item.qualifiers.iter().any(|q| hit(q) || hit(t!(*q)))
 }
 
 /// "Starts in 5 days" / "Ends in 3 h 20 min" / "Ended 2 days ago" for a timeline entry.
@@ -457,132 +420,6 @@ fn column_subtitle(col: &DateColumn) -> String {
     text
 }
 
-/// A calendar day's serial (days since 1970-01-01) in this computer's time zone.
-fn local_day_serial(t: i64) -> i64 {
-    let (y, m, d, ..) = crate::live::local(t);
-    crate::live::days_from_civil(y, m, d)
-}
-
-/// Where a moment sits on the day-by-day canvas.
-fn time_to_x(t: i64, window_start: i64, day_w: f32) -> f32 {
-    ((t - window_start) as f64 / 86_400.0 * f64::from(day_w)) as f32
-}
-
-/// The month band and the per-day ticks over the canvas: each month labelled once, each day
-/// column numbered, weekends shaded, today's column lifted, and every day's gridline carried down
-/// through all the swimlanes.
-fn paint_calendar_header(
-    painter: &egui::Painter,
-    canvas: Rect,
-    clip: Rect,
-    first_serial: i64,
-    days: usize,
-    day_w: f32,
-    today_serial: i64,
-    today_x: f32,
-    p: Palette,
-) {
-    let month_top = canvas.top();
-    let day_top = month_top + MONTH_BAND_H;
-    let mut i = 0;
-    while i < days {
-        let (y, m, _) = crate::live::civil_from_days(first_serial + i as i64);
-        let mut j = i + 1;
-        while j < days {
-            let (_, m2, _) = crate::live::civil_from_days(first_serial + j as i64);
-            if m2 != m {
-                break;
-            }
-            j += 1;
-        }
-        let x = canvas.left() + i as f32 * day_w;
-        let run_end = canvas.left() + j as f32 * day_w;
-        if i > 0 {
-            painter.line_segment(
-                [pos2(x, month_top), pos2(x, canvas.bottom())],
-                Stroke::new(1.0, p.border.gamma_multiply(0.7)),
-            );
-        }
-        // The label holds at the viewport's left edge while its month spans it, so the band always
-        // says which month is being read. It steps aside for the `Today` pill.
-        let label_x = x.max(clip.left()) + 6.0;
-        if run_end > clip.left() && x < clip.right() && (label_x - today_x).abs() > 90.0 {
-            painter.text(
-                pos2(label_x, month_top + 2.0),
-                Align2::LEFT_TOP,
-                crate::live::fmt_month_banner(y, m),
-                FontId::proportional(11.5),
-                p.weak,
-            );
-        }
-        i = j;
-    }
-    for i in 0..days {
-        let serial = first_serial + i as i64;
-        let (_, _, d) = crate::live::civil_from_days(serial);
-        let weekday = (serial + 4).rem_euclid(7) as u32;
-        let x = canvas.left() + i as f32 * day_w;
-        if weekday == 0 || weekday == 6 {
-            painter.rect_filled(
-                Rect::from_min_max(pos2(x, day_top), pos2(x + day_w, canvas.bottom())),
-                0,
-                p.hover.gamma_multiply(0.5),
-            );
-        }
-        if serial == today_serial {
-            painter.rect_filled(
-                Rect::from_min_max(pos2(x, month_top), pos2(x + day_w, canvas.bottom())),
-                0,
-                Color32::from_rgba_unmultiplied(
-                    p.accent_strong.r(),
-                    p.accent_strong.g(),
-                    p.accent_strong.b(),
-                    22,
-                ),
-            );
-        }
-        painter.line_segment(
-            [pos2(x, day_top), pos2(x, canvas.bottom())],
-            Stroke::new(1.0, p.border.gamma_multiply(0.35)),
-        );
-        let tick = crate::live::fmt_day_tick(weekday, d);
-        if serial == today_serial {
-            let galley =
-                painter.layout_no_wrap(tick, FontId::proportional(11.5), p.on_accent);
-            let pill = Rect::from_center_size(
-                pos2(x + day_w * 0.5, day_top + 12.0),
-                vec2(
-                    (galley.size().x + 14.0).min(day_w - 8.0),
-                    (galley.size().y + 6.0).min(DAY_HEADER_H - 6.0),
-                ),
-            );
-            painter.rect_filled(pill, CornerRadius::same(9), p.accent);
-            painter.galley(
-                pos2(
-                    pill.center().x - galley.size().x * 0.5,
-                    pill.center().y - galley.size().y * 0.5,
-                ),
-                galley,
-                p.on_accent,
-            );
-        } else {
-            painter.text(
-                pos2(x + day_w * 0.5, day_top + 5.0),
-                Align2::CENTER_TOP,
-                tick,
-                FontId::proportional(11.5),
-                p.text,
-            );
-        }
-    }
-    for y in [day_top, day_top + DAY_HEADER_H] {
-        painter.line_segment(
-            [pos2(canvas.left(), y), pos2(canvas.right(), y)],
-            Stroke::new(1.0, p.border),
-        );
-    }
-}
-
 /// Paints `text` on one line inside `rect`, elided with `…` when it does not fit, and returns the
 /// rect it covered so the caller can attach hover or click behaviour.
 fn paint_text_elided(
@@ -608,234 +445,14 @@ fn paint_text_elided(
     Rect::from_min_size(pos, galley.size())
 }
 
-/// One event bar of the day-by-day canvas, from its exact start to its exact end: its title, its
-/// exact times, where it stands (ended, live with its elapsed progress, or upcoming) and a tick per
-/// milestone. Its content is held inside the viewport when the bar is wider than it, and `reserved`
-/// is the width its buttons will take out of the second line.
-fn paint_timeline_bar(
-    painter: &egui::Painter,
-    item: &TimelineItem,
-    rect: Rect,
-    clip: Rect,
-    now: i64,
-    dark: bool,
-    p: Palette,
-    window_start: i64,
-    day_w: f32,
-    reserved: f32,
-    span_frac: f32,
-) {
-    let status = item.status(now);
-    let color = charts::series(item.cat.slot(), dark);
-    let radius = CornerRadius::same(8);
-    let ended = status == TimelineStatus::Ended;
-    painter.rect_filled(rect, radius, if ended { p.surface } else { p.raised });
-    painter.rect_stroke(
-        rect,
-        radius,
-        Stroke::new(
-            1.0,
-            if ended {
-                p.border.gamma_multiply(0.55)
-            } else {
-                p.border
-            },
-        ),
-        StrokeKind::Inside,
-    );
-    // The category's colour down the leading edge: dim once it ended, the accent while it runs.
-    painter.rect_filled(
-        Rect::from_min_size(
-            rect.min + vec2(0.0, 3.0),
-            vec2(3.0, (rect.height() - 6.0).max(0.0)),
-        ),
-        CornerRadius::same(2),
-        match status {
-            TimelineStatus::Ended => color.gamma_multiply(0.4),
-            TimelineStatus::Live => p.accent,
-            TimelineStatus::Upcoming => color,
-        },
-    );
-    // A live bar fills up to now, so its progress is read at a glance.
-    if status == TimelineStatus::Live && item.end > item.start {
-        let frac =
-            ((now - item.start) as f32 / (item.end - item.start) as f32).clamp(0.0, 1.0);
-        painter.rect_filled(
-            Rect::from_min_size(
-                pos2(rect.left(), rect.bottom() - 3.0),
-                vec2(rect.width() * frac, 3.0),
-            ),
-            CornerRadius::same(2),
-            color,
-        );
-    }
-    // A bar narrower than its card is widened so it stays legible; its exact run is underlined.
-    if span_frac < 0.99 {
-        painter.line_segment(
-            [
-                pos2(rect.left() + 5.0, rect.bottom() - 1.5),
-                pos2(
-                    rect.left() + (rect.width() * span_frac).max(8.0) - 1.0,
-                    rect.bottom() - 1.5,
-                ),
-            ],
-            Stroke::new(2.0, color),
-        );
-    }
-    for (_, at) in &item.milestones {
-        let x = rect.left() + time_to_x(*at, window_start, day_w);
-        if x > rect.left() + 5.0 && x < rect.right() - 5.0 {
-            painter.line_segment(
-                [pos2(x, rect.bottom() - 9.0), pos2(x, rect.bottom() - 3.0)],
-                Stroke::new(1.5, p.accent.gamma_multiply(0.75)),
-            );
-        }
-    }
-    let vis = rect.intersect(clip);
-    if vis.width() < 40.0 {
-        return;
-    }
-    // Sticky content: the text, the chip and the buttons stay inside the viewport however long the
-    // bar is, so a two-month event is still readable from the middle of it.
-    let left = vis.left() + BAR_PAD;
-    let right = vis.right() - BAR_PAD;
-    if right <= left {
-        return;
-    }
-    let chip = match status {
-        TimelineStatus::Ended => (format!("✓ {}", t!("Ended")), p.weak),
-        TimelineStatus::Live => (format!("● {}", t!("Live now")), p.good),
-        TimelineStatus::Upcoming if item.estimated => (format!("≈ {}", t!("Estimated")), p.warn),
-        TimelineStatus::Upcoming => (timeline_timing(item, now), p.weak),
-    };
-    let galley = painter.layout_no_wrap(chip.0.clone(), FontId::proportional(10.0), chip.1);
-    let chip_w = galley.size().x + 12.0;
-    let mut chip_right = right;
-    if chip_w < right - left {
-        let pill = Rect::from_min_size(
-            pos2(right - chip_w, rect.top() + 5.0),
-            vec2(chip_w, 15.0),
-        );
-        painter.rect_filled(
-            pill,
-            CornerRadius::same(7),
-            Color32::from_rgba_unmultiplied(chip.1.r(), chip.1.g(), chip.1.b(), 30),
-        );
-        painter.galley(
-            pos2(
-                pill.center().x - galley.size().x * 0.5,
-                pill.center().y - galley.size().y * 0.5,
-            ),
-            galley,
-            chip.1,
-        );
-        chip_right = pill.left() - 6.0;
-    }
-    paint_text_elided(
-        painter,
-        Rect::from_min_max(pos2(left, rect.top() + 3.0), pos2(chip_right, rect.top() + 21.0)),
-        &item.name,
-        FontId::proportional(12.5),
-        if ended { p.weak } else { p.text },
-    );
-    let times = format!(
-        "{} – {}",
-        crate::live::fmt_short_date_time(item.start),
-        crate::live::fmt_short_date_time(item.end)
-    );
-    paint_text_elided(
-        painter,
-        Rect::from_min_max(
-            pos2(left, rect.top() + 23.0),
-            pos2((right - reserved - 4.0).max(left), rect.top() + 39.0),
-        ),
-        &times,
-        FontId::proportional(10.0),
-        p.weak,
-    );
-}
-
-/// The inline drawer under an open bar: its full title, its exact local and UTC window, its
-/// conditions and its milestones, in a block whose height is settled before anything is drawn so
-/// the swimlanes never shift under the pointer.
-fn paint_bar_drawer(
-    painter: &egui::Painter,
-    item: &TimelineItem,
-    rect: Rect,
-    clip: Rect,
-    now: i64,
-    p: Palette,
-) {
-    // The drawer is held inside the viewport like the bar's own text, so a bar that starts before
-    // the visible range still opens something readable.
-    let rect = rect.intersect(clip);
-    if rect.width() < 40.0 || rect.height() < 18.0 {
-        return;
-    }
-    painter.rect_filled(rect, CornerRadius::same(8), p.surface);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0, p.border.gamma_multiply(0.85)),
-        StrokeKind::Inside,
-    );
-    let mut lines: Vec<(String, Color32)> = Vec::new();
-    if item.full_title != item.name {
-        lines.push((item.full_title.clone(), p.text));
-    }
-    lines.push((
-        format!(
-            "{} → {}",
-            crate::live::fmt_day_time(item.start),
-            crate::live::fmt_day_time(item.end)
-        ),
-        p.weak,
-    ));
-    lines.push((
-        format!(
-            "{} → {} (UTC)",
-            crate::live::fmt_utc(item.start),
-            crate::live::fmt_utc(item.end)
-        ),
-        p.weak,
-    ));
-    if !item.detail.is_empty() {
-        lines.push((item.detail.trim().to_string(), p.weak));
-    }
-    if !item.milestones.is_empty() {
-        let text = item
-            .milestones
-            .iter()
-            .map(|(label, at)| format!("{label}: {}", crate::live::fmt_short_date_time(*at)))
-            .collect::<Vec<_>>()
-            .join(" · ");
-        lines.push((text, p.accent_strong));
-    }
-    lines.push((
-        format!(
-            "{} · {}",
-            item.status(now).label(),
-            timeline_timing(item, now)
-        ),
-        if item.status(now) == TimelineStatus::Live {
-            p.good
-        } else {
-            p.weak
-        },
-    ));
-    let inner = rect.shrink2(vec2(BAR_PAD, 5.0));
-    for (i, (text, color)) in lines.iter().enumerate().take(5) {
-        let top = inner.top() + i as f32 * DRAWER_ROW_H;
-        if top + DRAWER_ROW_H > inner.bottom() + 0.5 {
-            break;
-        }
-        paint_text_elided(
-            painter,
-            Rect::from_min_max(pos2(inner.left(), top), pos2(inner.right(), top + DRAWER_ROW_H)),
-            text,
-            FontId::proportional(11.0),
-            *color,
-        );
+/// Compact calendar date range shown on one card line (`"Dec 20, 2026"` when same local day).
+fn fmt_card_date_range(start: i64, end: i64) -> String {
+    let s = crate::live::fmt_short_calendar_date(start);
+    let e = crate::live::fmt_short_calendar_date(end);
+    if s == e {
+        format!("📅 {s}")
+    } else {
+        format!("📅 {s} – {e}")
     }
 }
 
@@ -847,7 +464,10 @@ fn paint_banner_chip(ui: &egui::Ui, banner: Rect, label: &str, color: Color32) {
         .painter()
         .layout_no_wrap(label.to_string(), FontId::proportional(10.5), color);
     let size = vec2(galley.size().x + 14.0, 17.0);
-    let pill = Rect::from_min_size(pos2(banner.right() - size.x - 6.0, banner.top() + 6.0), size);
+    let pill = Rect::from_min_size(
+        pos2(banner.right() - size.x - 6.0, banner.top() + 6.0),
+        size,
+    );
     let scrim = Color32::from_rgba_unmultiplied(p.bg.r(), p.bg.g(), p.bg.b(), 205);
     ui.painter().rect_filled(pill, CornerRadius::same(8), scrim);
     ui.painter()
@@ -856,13 +476,7 @@ fn paint_banner_chip(ui: &egui::Ui, banner: Rect, label: &str, color: Color32) {
 
 /// Paints `text` on one line inside `rect`, elided with `…` when it does not fit, and returns the
 /// rect it covered so the caller can attach hover or click behaviour.
-fn paint_line_elided(
-    ui: &egui::Ui,
-    rect: Rect,
-    text: &str,
-    font: FontId,
-    color: Color32,
-) -> Rect {
+fn paint_line_elided(ui: &egui::Ui, rect: Rect, text: &str, font: FontId, color: Color32) -> Rect {
     paint_text_elided(ui.painter(), rect, text, font, color)
 }
 
@@ -1120,6 +734,13 @@ impl App {
     /// it turns off, the community meta, your best trainees for it, and your plan's progress.
     fn home_cm(&mut self, ui: &mut egui::Ui, c: &HomeCache) {
         let Some(cm) = c.cm.clone() else { return };
+        let missing: Vec<u32> = c
+            .best
+            .iter()
+            .copied()
+            .filter(|id| !self.uma_art.contains(id))
+            .collect();
+        self.queue_uma_art(missing);
         let p = pal(ui);
         let now = crate::live::now();
         let mut action: Option<CmAction> = None;
@@ -1564,12 +1185,13 @@ impl App {
         // last frame's pills, wheel overscroll or steppers asked for.
         self.timeline_chunk_poll(ui.ctx());
         let loading = self.live.rx.is_some() && self.live.data.is_none();
-        // A "📋 Plan" press, applied after the card is drawn (it changes tab and the draft plan).
-        let mut plan_cm: Option<EventPreset> = None;
+        let mut card_action: Option<TimelineCardAction> = None;
         widget_card(
             ui,
             t!("Coming up"),
-            t!("The two months around today, day by day: each event runs from its exact start to its exact end, an accent line marks the current time, and every card opens into its dates, conditions and announcement."),
+            t!(
+                "Events grouped by start date: browse past and upcoming columns horizontally, use the accent Today divider to orient yourself, and expand Info for full schedules and conditions."
+            ),
             None,
             |ui| {
                 if loading {
@@ -1590,12 +1212,14 @@ impl App {
                 let today_serial = crate::live::days_from_civil(y, m, d);
                 self.timeline_clock_bar(ui, now);
                 ui.add_space(8.0);
-                let shown = self.timeline_shown(c);
+                let shown = self.timeline_shown(c, now);
                 let columns = crate::home::group_by_local_day(&c.timeline, &shown);
                 let viewport = ui.available_width();
                 self.timeline_toolbar(ui, shown.len(), c.timeline.len());
                 ui.add_space(6.0);
-                self.timeline_filter_row(ui, c, dark);
+                self.timeline_status_row(ui, c, now);
+                ui.add_space(6.0);
+                self.timeline_filter_row(ui, c, now, dark);
                 ui.add_space(8.0);
                 if shown.is_empty() {
                     ui.label(
@@ -1605,18 +1229,14 @@ impl App {
                     );
                     return;
                 }
-                let (window_start, window_end) = (
-                    self.home.timeline_window_start,
-                    self.home.timeline_window_end,
-                );
-                plan_cm = match self.home.timeline_layout {
-                    TimelineLayout::Horizontal => self.timeline_canvas(
+                card_action = match self.home.timeline_layout {
+                    TimelineLayout::Horizontal => self.timeline_card_columns(
                         ui,
                         c,
-                        &shown,
+                        &columns,
+                        today_serial,
                         now,
-                        window_start,
-                        window_end,
+                        dark,
                         viewport,
                     ),
                     TimelineLayout::Vertical => {
@@ -1625,8 +1245,8 @@ impl App {
                 };
             },
         );
-        if let Some(cm) = plan_cm {
-            self.plan_for_cm(&cm);
+        if let Some(action) = card_action {
+            self.apply_timeline_action(action);
         }
     }
 
@@ -1825,13 +1445,16 @@ impl App {
         ui.add_space(6.0);
     }
 
-    /// The timeline entries that pass the category pill and the quick search, in start order.
-    fn timeline_shown(&self, c: &HomeCache) -> Vec<usize> {
+    /// The timeline entries that pass the status filter, category pill, and quick search, in
+    /// start order.
+    fn timeline_shown(&self, c: &HomeCache, now: i64) -> Vec<usize> {
+        let status = self.home.timeline_status;
         let filter = self.home.timeline_filter;
         let query = self.home.timeline_search.trim().to_lowercase();
         c.timeline
             .iter()
             .enumerate()
+            .filter(|(_, i)| status.matches(i, now))
             .filter(|(_, i)| filter.is_none_or(|f| i.cat == f))
             .filter(|(_, i)| query.is_empty() || timeline_matches(i, &query))
             .map(|(k, _)| k)
@@ -1901,12 +1524,8 @@ impl App {
                 jump = true;
             }
             if self.home.timeline_layout == TimelineLayout::Horizontal {
-                let stride = crate::home::DAY_COL_W;
-                if ui
-                    .button("◀")
-                    .on_hover_text(t!("Earlier dates"))
-                    .clicked()
-                {
+                let stride = COLUMN_CARD_W + COLUMN_GAP;
+                if ui.button("◀").on_hover_text(t!("Earlier dates")).clicked() {
                     if self.home.timeline_offset <= EDGE_EPS {
                         self.home.timeline_want_past = true;
                     } else {
@@ -1914,11 +1533,7 @@ impl App {
                             Some((self.home.timeline_offset - stride).max(0.0));
                     }
                 }
-                if ui
-                    .button("▶")
-                    .on_hover_text(t!("Later dates"))
-                    .clicked()
-                {
+                if ui.button("▶").on_hover_text(t!("Later dates")).clicked() {
                     let max = self.home.timeline_max_offset;
                     if max > 0.0 && self.home.timeline_offset >= max - EDGE_EPS {
                         self.home.timeline_want_future = true;
@@ -1933,21 +1548,57 @@ impl App {
         }
     }
 
-    /// "All (N)" and one pill per kind present, with its series colour and count.
-    fn timeline_filter_row(&mut self, ui: &mut egui::Ui, c: &HomeCache, dark: bool) {
+    /// Status filter pills ("Show both", "Live now", "Ended") with live counts at `now`.
+    fn timeline_status_row(&mut self, ui: &mut egui::Ui, c: &HomeCache, now: i64) {
+        let p = pal(ui);
+        let mut picked = self.home.timeline_status;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            ui.label(RichText::new(t!("Status")).size(size::XS).color(p.weak));
+            for status in TimelineStatusFilter::ALL {
+                let n = c
+                    .timeline
+                    .iter()
+                    .filter(|item| status.matches(item, now))
+                    .count();
+                let dot = match status {
+                    TimelineStatusFilter::All => None,
+                    TimelineStatusFilter::Live => Some(p.good),
+                    TimelineStatusFilter::Ended => Some(p.weak),
+                };
+                let label = format!("{} ({n})", t!(status.label()));
+                let resp = filter_pill(ui, &label, dot, picked == status)
+                    .on_hover_text(t!(status.tooltip()));
+                if resp.clicked() {
+                    picked = status;
+                }
+            }
+        });
+        self.home.timeline_status = picked;
+    }
+
+    /// "All (N)" and one pill per kind present under the active status filter, with its series
+    /// colour and count.
+    fn timeline_filter_row(&mut self, ui: &mut egui::Ui, c: &HomeCache, now: i64, dark: bool) {
+        let status = self.home.timeline_status;
+        let status_total = c.timeline.iter().filter(|i| status.matches(i, now)).count();
         let mut picked = self.home.timeline_filter;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             let all = picked.is_none();
-            if filter_pill(ui, &tf!("All ({})", c.timeline.len()), None, all).clicked() {
+            if filter_pill(ui, &tf!("All ({})", status_total), None, all).clicked() {
                 picked = None;
             }
             for cat in Cat::ALL {
-                let n = c.timeline.iter().filter(|i| i.cat == cat).count();
-                if n == 0 {
+                let n = c
+                    .timeline
+                    .iter()
+                    .filter(|i| status.matches(i, now) && i.cat == cat)
+                    .count();
+                let on = picked == Some(cat);
+                if n == 0 && !on {
                     continue;
                 }
-                let on = picked == Some(cat);
                 let color = charts::series(cat.slot(), dark);
                 let label = format!("{} ({n})", t!(cat.label()));
                 if filter_pill(ui, &label, Some(color), on).clicked() {
@@ -1958,370 +1609,365 @@ impl App {
         self.home.timeline_filter = picked;
     }
 
-    /// The horizontal day-by-day calendar: a month band and one column per civil day in the window,
-    /// then every event drawn from its exact start time to its exact end time in a swimlane, with
-    /// the accent `Today` line cutting the header and all the rows at the current time of day.
-    /// Returns the CM whose `📋 Plan` was pressed.
-    fn timeline_canvas(
+    /// Queues missing featured Uma/Card art asynchronously for columns inside or near the visible
+    /// horizontal scroll window so off-screen months do not stampede background workers.
+    fn queue_visible_timeline_art(
+        &mut self,
+        c: &HomeCache,
+        columns: &[DateColumn],
+        today_insert_idx: usize,
+        scrolled: f32,
+        viewport: f32,
+    ) {
+        let min_x = scrolled - COLUMN_CARD_W * 1.5;
+        let max_x = scrolled + viewport + COLUMN_CARD_W * 1.5;
+        let mut x = EDGE_COL_W + COLUMN_GAP;
+        let mut missing_umas: Vec<u32> = Vec::new();
+        let mut missing_cards: Vec<u32> = Vec::new();
+        for (idx, col) in columns.iter().enumerate() {
+            if idx == today_insert_idx {
+                x += TODAY_DIVIDER_GAP + COLUMN_GAP;
+            }
+            let col_right = x + COLUMN_CARD_W;
+            if col_right >= min_x && x <= max_x {
+                for &k in &col.items {
+                    let Some(item) = c.timeline.get(k) else {
+                        continue;
+                    };
+                    for &id in item.featured_umas.iter().take(MAX_CARD_THUMBNAILS) {
+                        if !self.uma_art.contains(&id) && !missing_umas.contains(&id) {
+                            missing_umas.push(id);
+                        }
+                    }
+                    let room = MAX_CARD_THUMBNAILS
+                        .saturating_sub(item.featured_umas.len().min(MAX_CARD_THUMBNAILS));
+                    for &id in item.featured_cards.iter().take(room) {
+                        if !self.card_art.contains(&id) && !missing_cards.contains(&id) {
+                            missing_cards.push(id);
+                        }
+                    }
+                }
+            }
+            x += COLUMN_CARD_W + COLUMN_GAP;
+        }
+        if !missing_umas.is_empty() {
+            self.queue_uma_art(missing_umas);
+        }
+        if !missing_cards.is_empty() {
+            self.queue_art(missing_cards);
+        }
+    }
+
+    /// Compact vertical pagination card placed at the left or right edge of the horizontal board.
+    fn timeline_edge_column(&mut self, ui: &mut egui::Ui, past: bool) {
+        let p = pal(ui);
+        let loading = if past {
+            self.home.loading_past.is_some()
+        } else {
+            self.home.loading_future.is_some()
+        };
+        let exhausted = if past {
+            self.home.past_exhausted
+        } else {
+            self.home.future_exhausted
+        };
+        let (action, note, hover) = if past {
+            (
+                t!("← Previous 2 months"),
+                t!("Reached the earliest recorded news"),
+                t!("Load the two months before this window"),
+            )
+        } else {
+            (
+                t!("Next 2 months →"),
+                t!("No further events announced or estimated yet"),
+                t!("Load the two months after this window"),
+            )
+        };
+        ui.vertical(|ui| {
+            ui.set_width(EDGE_COL_W);
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            ui.add_space(COL_HEADER_H + CARD_STACK_GAP);
+            egui::Frame::new()
+                .fill(p.surface)
+                .stroke(Stroke::new(1.0, p.border.gamma_multiply(0.75)))
+                .corner_radius(CornerRadius::same(11))
+                .inner_margin(egui::Margin::symmetric(10, 14))
+                .show(ui, |ui| {
+                    ui.set_width((EDGE_COL_W - 20.0).max(1.0));
+                    ui.vertical_centered(|ui| {
+                        if loading {
+                            ui.spinner();
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(if past {
+                                        t!("⏳ Loading previous 2 months…")
+                                    } else {
+                                        t!("⏳ Loading next 2 months…")
+                                    })
+                                    .size(size::XS)
+                                    .color(p.weak),
+                                )
+                                .wrap(),
+                            );
+                        } else if exhausted {
+                            ui.add(
+                                egui::Label::new(RichText::new(note).size(size::XS).color(p.weak))
+                                    .wrap(),
+                            );
+                        } else if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(action)
+                                        .size(size::XS)
+                                        .color(p.accent_strong),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(1.0, p.accent_strong.gamma_multiply(0.65)))
+                                .corner_radius(CornerRadius::same(7))
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                            )
+                            .on_hover_text(hover)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            if past {
+                                self.home.timeline_want_past = true;
+                            } else {
+                                self.home.timeline_want_future = true;
+                            }
+                            ui.ctx().request_repaint();
+                        }
+                    });
+                });
+        });
+    }
+
+    /// Horizontal scrollable board of top-aligned date columns with stacked banner cards and a
+    /// full-height vertical accent `Today` line between past and today/future columns.
+    fn timeline_card_columns(
         &mut self,
         ui: &mut egui::Ui,
         c: &HomeCache,
-        shown: &[usize],
+        columns: &[DateColumn],
+        today_serial: i64,
         now: i64,
-        window_start: i64,
-        window_end: i64,
+        dark: bool,
         viewport: f32,
-    ) -> Option<EventPreset> {
+    ) -> Option<TimelineCardAction> {
         let p = pal(ui);
-        let dark = ui.visuals().dark_mode;
-        let day_w = crate::home::DAY_COL_W;
-        let days = ((window_end - window_start) / 86_400).max(1) as usize;
-        let content_w = days as f32 * day_w;
-        let first_serial = local_day_serial(window_start);
-        let today_serial = local_day_serial(now);
-        let bars = crate::home::pack_swimlanes(
-            &c.timeline,
-            shown,
-            window_start,
-            day_w,
-            MIN_EVENT_CARD_W,
-        );
-        let lanes = bars.iter().map(|b| b.lane + 1).max().unwrap_or(0);
-        // Every open drawer is measured in before anything is drawn, so the swimlanes keep their
-        // places while the pointer moves over them.
-        let mut drawer_slot = vec![None; bars.len()];
-        let mut lane_drawers = vec![0usize; lanes];
-        for (i, b) in bars.iter().enumerate() {
-            let open = c.timeline.get(b.idx).is_some_and(|item| {
-                self.home
-                    .timeline_expanded
-                    .contains(&timeline_key(item))
-            });
-            if open {
-                drawer_slot[i] = Some(lane_drawers[b.lane]);
-                lane_drawers[b.lane] += 1;
-            }
-        }
-        let mut lane_tops = Vec::with_capacity(lanes);
-        let mut height = MONTH_BAND_H + DAY_HEADER_H + EDGE_PILL_STRIP;
-        for (lane, drawers) in lane_drawers.iter().enumerate() {
-            lane_tops.push(height);
-            height += LANE_H + *drawers as f32 * (EXPANDED_H + LANE_GAP);
-            if lane + 1 < lanes {
-                height += LANE_GAP;
-            }
-        }
-        // A rail end shows a pill or a note in a strip of its own under the day headers: the left
-        // end of the first lane is where a long bar's sticky title sits, so a pill there would
-        // print on top of that text. The strip is always reserved, so lanes never move when it
-        // fills in.
-        let edge_left = self.home.timeline_offset <= EDGE_PILL_BAND;
-        let edge_right = self.home.timeline_offset
-            >= (content_w - viewport).max(0.0) - EDGE_PILL_BAND;
-        let total_h = height.max(MONTH_BAND_H + DAY_HEADER_H + LANE_H);
-        let max_offset = (content_w - viewport).max(0.0);
-        self.home.timeline_max_offset = max_offset;
-        // A prepended chunk widened the rail on the left: shift the viewport by that width, less a
-        // sliver of the new days, so the events under the pointer stay under it.
-        if self.home.timeline_anchor_days != 0 {
-            let added = self.home.timeline_anchor_days as f32 * day_w;
-            let peek = crate::home::PEEK_PX.min(added);
-            self.home.timeline_scroll_x =
-                Some((self.home.timeline_offset + added - peek).clamp(0.0, max_offset));
-            self.home.timeline_anchor_days = 0;
-        }
+        let today_insert_idx = columns
+            .iter()
+            .position(|col| col.day_serial >= today_serial)
+            .unwrap_or(columns.len());
+        let scrolled = self.home.timeline_offset;
+        self.queue_visible_timeline_art(c, columns, today_insert_idx, scrolled, viewport);
+
+        // Compute the `Today` divider's deterministic x position from column geometry so the
+        // first frame jumps straight onto it without waiting for a layout pass.
+        let est_today_x = EDGE_COL_W
+            + COLUMN_GAP
+            + today_insert_idx as f32 * (COLUMN_CARD_W + COLUMN_GAP)
+            + TODAY_DIVIDER_GAP * 0.5;
         if self.home.timeline_jump_today {
             self.home.timeline_jump_today = false;
-            let today_x = time_to_x(now, window_start, day_w);
-            self.home.timeline_scroll_x =
-                Some((today_x - viewport * TODAY_LEAD).clamp(0.0, max_offset));
+            self.home.timeline_scroll_x = Some((est_today_x - viewport * TODAY_LEAD).max(0.0));
         }
+
         let mut scroll = egui::ScrollArea::horizontal()
             .id_salt("home_coming_up_hscroll")
             .auto_shrink([false, true]);
         if let Some(x) = self.home.timeline_scroll_x.take() {
-            scroll = scroll.horizontal_scroll_offset(x.clamp(0.0, max_offset));
+            let max_prev = (self.home.timeline_prev_content_w - viewport).max(0.0);
+            let target = if max_prev > 0.0 {
+                x.clamp(0.0, max_prev)
+            } else {
+                x.max(0.0)
+            };
+            scroll = scroll.horizontal_scroll_offset(target);
         }
-        let mut plan = None;
-        let mut toggle: Option<usize> = None;
-        // Where the rail was scrolled to last frame: the viewport of sticky content is the window
-        // of content between this and one viewport further right.
-        let scrolled = self.home.timeline_offset;
-        // Wheel and middle-drag travel collected this frame, applied as a scroll target next frame.
+
+        let max_offset_prev = self.home.timeline_max_offset;
         let mut pan_px = 0.0f32;
         let mut want_past = false;
         let mut want_future = false;
+        let mut action: Option<TimelineCardAction> = None;
+        let mut today_divider_x: Option<f32> = None;
+        let viewport_rect = Rect::from_min_size(ui.cursor().min, vec2(viewport, 600.0));
+
         let out = scroll.show(ui, |ui| {
-            ui.set_width(content_w);
-            let (canvas, _) = ui.allocate_exact_size(vec2(content_w, total_h), Sense::hover());
-            let painter = ui.painter_at(canvas);
-            let clip = Rect::from_min_max(
-                pos2(canvas.left() + scrolled, canvas.top()),
-                pos2(canvas.left() + scrolled + viewport, canvas.bottom()),
-            );
-            // The rail takes the wheel and a middle-button drag in its own viewport: a notch moves
-            // it sideways quickly, and the page below never moves with the same input. The middle
-            // button is read straight from the pointer state: a drag-sensing widget would lose the
-            // press to the scroll area's own drag-to-scroll handler.
-            let (middle_down, pointer_delta) =
-                ui.input(|i| (i.pointer.button_down(egui::PointerButton::Middle), i.pointer.delta()));
-            let over_rail = ui.rect_contains_pointer(clip);
-            if middle_down && over_rail {
-                self.home.timeline_panning = true;
-            } else if !middle_down {
-                self.home.timeline_panning = false;
-            }
-            if self.home.timeline_panning && middle_down && pointer_delta.x != 0.0 {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                pan_px -= pointer_delta.x * MIDDLE_DRAG_SPEED;
-            }
-            // Only a rail that can actually move takes the wheel; when the window fits, the page
-            // below keeps scrolling normally.
-            if max_offset > 0.0 && over_rail {
-                let (dy, dx, shift) = ui.input(|i| {
-                    (
-                        i.smooth_scroll_delta.y,
-                        i.smooth_scroll_delta.x,
-                        i.modifiers.shift,
-                    )
-                });
-                let wheel = if shift { dx } else { dy };
-                if wheel != 0.0 {
-                    let speed = if shift {
-                        WHEEL_HSCROLL_FAST
-                    } else {
-                        WHEEL_HSCROLL_SPEED
-                    };
-                    pan_px -= wheel * speed;
+            let board = ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = COLUMN_GAP;
+                self.timeline_edge_column(ui, true);
+                for (idx, col) in columns.iter().enumerate() {
+                    if idx == today_insert_idx {
+                        let (slot, _) = ui.allocate_exact_size(
+                            vec2(TODAY_DIVIDER_GAP, COL_HEADER_H),
+                            Sense::hover(),
+                        );
+                        today_divider_x = Some(slot.center().x);
+                    }
+                    let is_today = col.day_serial == today_serial;
+                    ui.vertical(|ui| {
+                        ui.set_width(COLUMN_CARD_W);
+                        ui.spacing_mut().item_spacing = vec2(6.0, CARD_STACK_GAP);
+                        let (hdr, hdr_resp) = ui.allocate_exact_size(
+                            vec2(COLUMN_CARD_W, COL_HEADER_H),
+                            Sense::hover(),
+                        );
+                        let dot_color = if is_today { p.accent } else { p.weak };
+                        ui.painter()
+                            .circle_filled(pos2(hdr.left() + 5.0, hdr.center().y), 3.5, dot_color);
+                        let title_text = column_title(col);
+                        let title_color = if is_today { p.text } else { p.weak };
+                        let right_text = col.items.len().to_string();
+                        let right_font = FontId::proportional(size::XS);
+                        let right_galley = ui.painter().layout_no_wrap(
+                            right_text,
+                            right_font,
+                            if is_today { p.accent_strong } else { p.weak },
+                        );
+                        let right_reserve = right_galley.size().x + 8.0;
+                        paint_text_elided(
+                            ui.painter(),
+                            Rect::from_min_max(
+                                pos2(hdr.left() + 14.0, hdr.top()),
+                                pos2(
+                                    (hdr.right() - right_reserve - 6.0).max(hdr.left() + 20.0),
+                                    hdr.bottom(),
+                                ),
+                            ),
+                            &title_text,
+                            FontId::proportional(size::SM),
+                            title_color,
+                        );
+                        ui.painter().galley(
+                            pos2(
+                                hdr.right() - right_galley.size().x - 2.0,
+                                hdr.center().y - right_galley.size().y * 0.5,
+                            ),
+                            right_galley,
+                            if is_today { p.accent_strong } else { p.weak },
+                        );
+                        hdr_resp.on_hover_text(column_subtitle(col));
+                        for &k in &col.items {
+                            if let Some(a) =
+                                self.timeline_event_card(ui, c, k, now, dark, COLUMN_CARD_W)
+                            {
+                                action = Some(a);
+                            }
+                        }
+                    });
                 }
+                if today_divider_x.is_none() {
+                    let (slot, _) = ui.allocate_exact_size(
+                        vec2(TODAY_DIVIDER_GAP, COL_HEADER_H),
+                        Sense::hover(),
+                    );
+                    today_divider_x = Some(slot.center().x);
+                }
+                self.timeline_edge_column(ui, false);
+            });
+
+            // Paint the full-height vertical `Today` line after all columns lay out so it spans
+            // cleanly down past the tallest stacked column.
+            if let Some(tx) = today_divider_x {
+                let top = board.response.rect.top();
+                let bottom = board.response.rect.bottom();
+                let label = t!("Today").to_string();
+                let galley =
+                    ui.painter()
+                        .layout_no_wrap(label, FontId::proportional(10.5), p.on_accent);
+                let pill_size = vec2(galley.size().x + 14.0, 17.0);
+                let pill = Rect::from_center_size(pos2(tx, top + pill_size.y * 0.5), pill_size);
+                ui.painter().line_segment(
+                    [pos2(tx, pill.bottom()), pos2(tx, bottom)],
+                    Stroke::new(2.0, p.accent),
+                );
+                ui.painter()
+                    .rect_filled(pill, CornerRadius::same(8), p.accent);
+                ui.painter()
+                    .galley(pill.center() - galley.size() * 0.5, galley, p.on_accent);
+                ui.interact(pill, ui.scope_id().with("tl_today_pill"), Sense::hover())
+                    .on_hover_text(tf!("Today · {}", crate::live::fmt_short_date_time(now)));
+            }
+            board.response.rect.height()
+        });
+
+        let content_w = out.content_size.x;
+        let max_offset = (content_w - viewport).max(0.0);
+        let actual_view_rect = Rect::from_min_size(
+            viewport_rect.min,
+            vec2(viewport, out.inner.max(COL_HEADER_H)),
+        );
+        // Handle wheel-to-horizontal scrolling and middle-button drag panning over the board.
+        let (middle_down, pointer_delta) = ui.input(|i| {
+            (
+                i.pointer.button_down(egui::PointerButton::Middle),
+                i.pointer.delta(),
+            )
+        });
+        let over_board = ui.rect_contains_pointer(actual_view_rect);
+        if middle_down && over_board {
+            self.home.timeline_panning = true;
+        } else if !middle_down {
+            self.home.timeline_panning = false;
+        }
+        if self.home.timeline_panning && middle_down && pointer_delta.x != 0.0 {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            pan_px -= pointer_delta.x * MIDDLE_DRAG_SPEED;
+        }
+        if max_offset > 0.0 && over_board {
+            let (dy, dx, shift) = ui.input(|i| {
+                (
+                    i.smooth_scroll_delta.y,
+                    i.smooth_scroll_delta.x,
+                    i.modifiers.shift,
+                )
+            });
+            let wheel = if shift { dx } else { dy };
+            if wheel != 0.0 {
+                let speed = if shift {
+                    WHEEL_HSCROLL_FAST
+                } else {
+                    WHEEL_HSCROLL_SPEED
+                };
+                pan_px -= wheel * speed;
                 ui.input_mut(|i| {
                     i.smooth_scroll_delta = egui::Vec2::ZERO;
                 });
             }
-            let today_x = canvas.left() + time_to_x(now, window_start, day_w);
-            paint_calendar_header(
-                &painter,
-                canvas,
-                clip,
-                first_serial,
-                days,
-                day_w,
-                today_serial,
-                today_x,
-                p,
-            );
-            for (i, b) in bars.iter().enumerate() {
-                let Some(item) = c.timeline.get(b.idx) else {
-                    continue;
-                };
-                let lane_top = canvas.top() + lane_tops[b.lane];
-                let card = Rect::from_min_max(
-                    pos2(canvas.left() + b.x0, lane_top + 1.0),
-                    pos2(canvas.left() + b.card_x1, lane_top + LANE_H),
-                );
-                if card.right() < clip.left() - 40.0 || card.left() > clip.right() + 40.0 {
-                    continue;
-                }
-                // The buttons the bar carries are measured first, so its time line gives way.
-                let has_info = !item.detail.is_empty()
-                    || item.periods.len() > 1
-                    || item.full_title != item.name
-                    || !item.milestones.is_empty();
-                let mut reserved = 0.0;
-                if item.cat == Cat::Cm {
-                    reserved += footer_button_width(ui, t!("📋 Plan")) + FOOTER_GAP;
-                }
-                if has_info {
-                    reserved += footer_button_width(ui, t!("Info ⌄")) + FOOTER_GAP;
-                }
-                paint_timeline_bar(
-                    &painter,
-                    item,
-                    card,
-                    clip,
-                    now,
-                    dark,
-                    p,
-                    window_start,
-                    day_w,
-                    reserved,
-                    (b.x1 - b.x0) / (b.card_x1 - b.x0).max(1.0),
-                );
-                if let Some(slot) = drawer_slot[i] {
-                    let top = card.bottom() + 2.0 + slot as f32 * (EXPANDED_H + LANE_GAP);
-                    paint_bar_drawer(
-                        &painter,
-                        item,
-                        Rect::from_min_max(
-                            pos2(card.left(), top),
-                            pos2(
-                                card.right().max(card.left() + MIN_EVENT_CARD_W * 1.6),
-                                top + EXPANDED_H,
-                            ),
-                        ),
-                        clip,
-                        now,
-                        p,
-                    );
-                }
-                let resp = ui
-                    .interact(card, ui.scope_id().with(("tl_bar", b.idx)), Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_ui(|ui| self.timeline_preview(ui, item, now));
-                if resp.clicked()
-                    && let Some(id) = item.article
-                {
-                    crate::ui_util::open_url(&crate::live::article_url(id));
-                }
-                let mut right = card.right().min(clip.right()) - 4.0;
-                let left_limit = card.left().max(clip.left());
-                if item.cat == Cat::Cm {
-                    let label = t!("📋 Plan");
-                    let w = footer_button_width(ui, label);
-                    let rect =
-                        Rect::from_min_size(pos2(right - w, card.top() + 22.0), vec2(w, 18.0));
-                    if rect.left() >= left_limit
-                        && ui
-                            .put(
-                                rect,
-                                egui::Button::new(
-                                    RichText::new(label).size(size::XS).color(p.accent_strong),
-                                )
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    p.accent_strong.gamma_multiply(0.7),
-                                ))
-                                .corner_radius(CornerRadius::same(6))
-                                .wrap_mode(egui::TextWrapMode::Extend),
-                            )
-                            .on_hover_text(t!(
-                                "Start a new plan with this course and its conditions filled in"
-                            ))
-                            .clicked()
-                    {
-                        plan = self.cm_for_item(item);
-                    }
-                    right -= w + FOOTER_GAP;
-                }
-                if has_info {
-                    let label = if drawer_slot[i].is_some() {
-                        tf!("Info ⌃")
-                    } else {
-                        tf!("Info ⌄")
-                    };
-                    let w = footer_button_width(ui, &label);
-                    let rect =
-                        Rect::from_min_size(pos2(right - w, card.top() + 22.0), vec2(w, 18.0));
-                    if rect.left() >= left_limit
-                        && ui
-                            .put(
-                                rect,
-                                egui::Button::new(RichText::new(label).size(size::XS).color(p.weak))
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                    {
-                        toggle = Some(b.idx);
-                    }
-                }
+        }
+
+        let new_offset = out.state.clamped_offset().x;
+        self.home.timeline_offset = new_offset;
+        self.home.timeline_max_offset = max_offset;
+        if self.home.timeline_anchor_days != 0 {
+            let delta = (content_w - self.home.timeline_prev_content_w).max(0.0);
+            if delta > 0.0 {
+                let peek = crate::home::PEEK_PX.min(delta);
+                self.home.timeline_scroll_x =
+                    Some((new_offset + delta - peek).clamp(0.0, max_offset));
+                ui.ctx().request_repaint();
             }
-            // The rail's ends: a pill that pages two more months in, the state of the chunk being
-            // loaded, or the honest note that there is nothing further.
-            let edge_y = canvas.top() + MONTH_BAND_H + DAY_HEADER_H + EDGE_STRIP_GAP * 0.5;
-            if edge_left {
-                let (label, state) = if self.home.loading_past.is_some() {
-                    (t!("⏳ Loading previous 2 months…").to_string(), EdgePill::Loading)
-                } else if self.home.past_exhausted {
-                    (
-                        t!("Reached the earliest recorded news").to_string(),
-                        EdgePill::Note,
-                    )
-                } else {
-                    (t!("← Previous 2 months").to_string(), EdgePill::Action)
-                };
-                let pill = edge_pill(ui, pos2(clip.left() + 10.0, edge_y), false, &label, state, p);
-                let pill = if state == EdgePill::Action {
-                    pill.on_hover_text(t!("Load the two months before this window"))
-                } else {
-                    pill
-                };
-                if pill.clicked() {
-                    want_past = true;
-                }
-            }
-            if edge_right {
-                let (label, state) = if self.home.loading_future.is_some() {
-                    (t!("⏳ Loading next 2 months…").to_string(), EdgePill::Loading)
-                } else if self.home.future_exhausted {
-                    (
-                        t!("No further events announced or estimated yet").to_string(),
-                        EdgePill::Note,
-                    )
-                } else {
-                    (t!("Next 2 months →").to_string(), EdgePill::Action)
-                };
-                let pill = edge_pill(ui, pos2(clip.right() - 10.0, edge_y), true, &label, state, p);
-                let pill = if state == EdgePill::Action {
-                    pill.on_hover_text(t!("Load the two months after this window"))
-                } else {
-                    pill
-                };
-                if pill.clicked() {
-                    want_future = true;
-                }
-            }
-            // Last, so the line cuts through the header axis and every swimlane on top of them.
-            if today_x >= canvas.left() && today_x <= canvas.right() {
-                painter.line_segment(
-                    [pos2(today_x, canvas.top()), pos2(today_x, canvas.bottom())],
-                    Stroke::new(1.5, p.accent),
-                );
-                let label = tf!("Today · {}", crate::live::fmt_short_date_time(now));
-                let galley = painter.layout_no_wrap(
-                    label,
-                    FontId::proportional(10.5),
-                    p.on_accent,
-                );
-                let half = galley.size().x * 0.5;
-                let cx = today_x.clamp(
-                    (canvas.left() + half + 6.0).max(clip.left() + half + 6.0),
-                    (canvas.right() - half - 6.0).min(clip.right() - half - 6.0),
-                );
-                let pill = Rect::from_center_size(
-                    pos2(cx, canvas.top() + MONTH_BAND_H * 0.5),
-                    vec2(galley.size().x + 16.0, 16.0),
-                );
-                painter.rect_filled(pill, CornerRadius::same(8), p.accent);
-                painter.galley(pill.center() - galley.size() * 0.5, galley, p.on_accent);
-            }
-        });
-        self.home.timeline_offset = out.state.clamped_offset().x;
+            self.home.timeline_anchor_days = 0;
+        }
+        self.home.timeline_prev_content_w = content_w;
         if pan_px != 0.0 {
-            let target = (self.home.timeline_offset + pan_px).clamp(0.0, max_offset);
+            let target = (new_offset + pan_px).clamp(0.0, max_offset);
             self.home.timeline_scroll_x = Some(target);
-            // Rolling past an end is what asks for the next two months.
             if target <= EDGE_EPS && pan_px < 0.0 {
                 want_past = true;
             }
-            if target >= max_offset - EDGE_EPS && pan_px > 0.0 {
+            if target >= max_offset_prev.max(max_offset) - EDGE_EPS && pan_px > 0.0 {
                 want_future = true;
             }
             ui.ctx().request_repaint();
         }
         self.home.timeline_want_past |= want_past;
         self.home.timeline_want_future |= want_future;
-        if let Some(k) = toggle {
-            let key = timeline_key(&c.timeline[k]);
-            if self.home.timeline_expanded.contains(&key) {
-                self.home.timeline_expanded.remove(&key);
-            } else {
-                self.home.timeline_expanded.insert(key);
-            }
-        }
-        plan
+        action
     }
 
     /// The vertical layout: one section per date (its header bar, then its cards wrapped across the
@@ -2335,15 +1981,44 @@ impl App {
         today_serial: i64,
         now: i64,
         dark: bool,
-    ) -> Option<EventPreset> {
+    ) -> Option<TimelineCardAction> {
         let p = pal(ui);
-        let mut plan = None;
+        let mut action = None;
         let mut divider_drawn = false;
         let width = ui.available_width();
-        let per_row = (((width + COLUMN_GAP) / (SECTION_CARD_MIN + COLUMN_GAP)).floor() as usize).max(1);
+        let per_row =
+            (((width + COLUMN_GAP) / (SECTION_CARD_MIN + COLUMN_GAP)).floor() as usize).max(1);
         let card_w = ((width - COLUMN_GAP * (per_row.saturating_sub(1)) as f32) / per_row as f32)
             .min(width)
             .max(1.0);
+        // Queue missing art for featured scout cards in the vertical view.
+        let mut missing_umas: Vec<u32> = Vec::new();
+        let mut missing_cards: Vec<u32> = Vec::new();
+        for col in columns {
+            for &k in &col.items {
+                let Some(item) = c.timeline.get(k) else {
+                    continue;
+                };
+                for &id in item.featured_umas.iter().take(MAX_CARD_THUMBNAILS) {
+                    if !self.uma_art.contains(&id) && !missing_umas.contains(&id) {
+                        missing_umas.push(id);
+                    }
+                }
+                let room = MAX_CARD_THUMBNAILS
+                    .saturating_sub(item.featured_umas.len().min(MAX_CARD_THUMBNAILS));
+                for &id in item.featured_cards.iter().take(room) {
+                    if !self.card_art.contains(&id) && !missing_cards.contains(&id) {
+                        missing_cards.push(id);
+                    }
+                }
+            }
+        }
+        if !missing_umas.is_empty() {
+            self.queue_uma_art(missing_umas);
+        }
+        if !missing_cards.is_empty() {
+            self.queue_art(missing_cards);
+        }
         self.timeline_edge_row(ui, true);
         for col in columns {
             let is_today = col.day_serial == today_serial;
@@ -2374,8 +2049,8 @@ impl App {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = COLUMN_GAP;
                     for k in chunk {
-                        if let Some(cm) = self.timeline_event_card(ui, c, *k, now, dark, card_w) {
-                            plan = Some(cm);
+                        if let Some(a) = self.timeline_event_card(ui, c, *k, now, dark, card_w) {
+                            action = Some(a);
                         }
                     }
                 });
@@ -2385,7 +2060,7 @@ impl App {
         }
         self.timeline_edge_row(ui, false);
         self.home.timeline_jump_today = false;
-        plan
+        action
     }
 
     /// The stacked layout's chronological divider: a rule across the card column labelled with
@@ -2407,7 +2082,10 @@ impl App {
         let gap = 10.0;
         let cx = rect.center().x;
         painter.line_segment(
-            [pos2(rect.left(), y), pos2((cx - half - gap).max(rect.left()), y)],
+            [
+                pos2(rect.left(), y),
+                pos2((cx - half - gap).max(rect.left()), y),
+            ],
             Stroke::new(1.5, p.accent),
         );
         painter.line_segment(
@@ -2417,7 +2095,11 @@ impl App {
             ],
             Stroke::new(1.5, p.accent),
         );
-        painter.galley(pos2(cx - half, y - galley.size().y * 0.5), galley, p.accent_strong);
+        painter.galley(
+            pos2(cx - half, y - galley.size().y * 0.5),
+            galley,
+            p.accent_strong,
+        );
         if self.home.timeline_jump_today {
             self.home.timeline_jump_today = false;
             resp.scroll_to_me(Some(egui::Align::Center));
@@ -2470,7 +2152,11 @@ impl App {
             );
         }
         if !item.detail.is_empty() {
-            ui.label(RichText::new(item.detail.trim()).size(size::XS).color(p.weak));
+            ui.label(
+                RichText::new(item.detail.trim())
+                    .size(size::XS)
+                    .color(p.weak),
+            );
         }
         if item.article.is_some() {
             ui.label(
@@ -2481,10 +2167,50 @@ impl App {
         }
     }
 
-    /// One event card, shared by both layouts: banner strip with a live/estimated chip, category
-    /// eyebrow, wrapped title, calendar date range, a progress bar while it runs, an inline
-    /// expandable details drawer, and the announcement / `Info` / `📋 Plan` footer. Returns the CM
-    /// to start a plan for when its button was pressed.
+    /// Applies a plan or entity navigation action requested by a timeline card.
+    fn apply_timeline_action(&mut self, action: TimelineCardAction) {
+        match action {
+            TimelineCardAction::PlanCm(cm) => self.plan_for_cm(&cm),
+            TimelineCardAction::PlanUma(id) => {
+                match self.kb.upcoming_cms(&today()).first().copied().cloned() {
+                    Some(cm) => self.plan_for_cm(&cm),
+                    None => {
+                        self.planner.plan = Plan::default();
+                        self.planner.open_file = None;
+                        self.go_career(CareerTab::Plan);
+                    }
+                }
+                self.planner.plan.trainee = Some(id);
+            }
+            TimelineCardAction::ViewUma(id) => {
+                if self.roster.umas.iter().any(|u| u.id == id) {
+                    self.jump.set(Some(Jump::Uma(id)));
+                } else {
+                    self.tab = Tab::CardGallery;
+                    self.gallery.mode = GalleryMode::Umamusume;
+                    self.gallery.selected_uma = Some(id);
+                }
+            }
+            TimelineCardAction::ViewCard(id) => {
+                if self.owned_card(id).is_some() {
+                    self.jump.set(Some(Jump::Card(id)));
+                } else {
+                    self.tab = Tab::CardGallery;
+                    self.gallery.mode = GalleryMode::SupportCards;
+                    self.gallery.source = GallerySource::KnowledgeGlobal;
+                    self.gallery.selected = Some(GalleryCardKey {
+                        source: GallerySource::KnowledgeGlobal,
+                        id,
+                    });
+                }
+            }
+        }
+    }
+
+    /// One event card, shared by horizontal date columns and vertical stacked sections: inset
+    /// rounded banner, subtype eyebrow with qualifiers, wrapped title, inline short calendar date
+    /// + `Info ⌄` toggle, expandable details drawer, featured Uma/Card thumbnails strip, and a
+    /// bottom-right `Plan` / `View` action button.
     fn timeline_event_card(
         &mut self,
         ui: &mut egui::Ui,
@@ -2493,18 +2219,22 @@ impl App {
         now: i64,
         dark: bool,
         card_width: f32,
-    ) -> Option<EventPreset> {
+    ) -> Option<TimelineCardAction> {
         let p = pal(ui);
         let item = &c.timeline[k];
         let key = timeline_key(item);
         let expanded = self.home.timeline_expanded.contains(&key);
         let live = now >= item.start && now < item.end;
         let ended = item.end <= now;
-        let has_info = !item.detail.is_empty() || item.periods.len() > 1
+        let has_info = !item.detail.is_empty()
+            || item.periods.len() > 1
             || item.full_title != item.name
             || !item.milestones.is_empty();
-        let mut plan = None;
+        let has_thumbs = !item.featured_umas.is_empty() || !item.featured_cards.is_empty();
+        let mut action: Option<TimelineCardAction> = None;
         let mut toggle = false;
+        let outer_radius = CornerRadius::same(11);
+        let banner_radius = CornerRadius::same(8);
         let frame = egui::Frame::new()
             .fill(if ended { p.surface } else { p.raised })
             .stroke(Stroke::new(
@@ -2515,75 +2245,89 @@ impl App {
                     p.border
                 },
             ))
-            .corner_radius(CornerRadius::same(10));
+            .corner_radius(outer_radius);
         let outer = frame.show(ui, |ui| {
             ui.set_width(card_width);
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let top_only = CornerRadius {
-                    nw: 10,
-                    ne: 10,
-                    sw: 0,
-                    se: 0,
-                };
-                let (banner, resp) = ui.allocate_exact_size(
-                    vec2(ui.available_width(), EVENT_BANNER_HEIGHT),
-                    Sense::click(),
-                );
-                match item
-                    .image
-                    .as_deref()
-                    .map(|url| self.event_banners.slot(url))
-                {
-                    Some(crate::event_banners::BannerSlot::Ready(tex)) => {
-                        paint_banner(ui, banner, &tex, top_only, p.hover);
-                    }
-                    Some(crate::event_banners::BannerSlot::Loading) => {
-                        let color = charts::series(item.cat.slot(), dark);
-                        ui.painter().rect_filled(banner, top_only, p.hover);
-                        egui::Spinner::new().size(18.0).color(color).paint_at(
-                            ui,
-                            Rect::from_center_size(banner.center(), vec2(20.0, 20.0)),
-                        );
-                    }
-                    _ => paint_fallback_banner(ui, banner, item, top_only, dark),
-                }
-                // Only what the card cannot say twice: it runs now, it already ended, or its date
-                // is a guess.
-                let chip = if item.estimated {
-                    Some((t!("≈ Est."), p.warn))
-                } else if live {
-                    Some((t!("● Live"), p.good))
-                } else if ended {
-                    Some((t!("✓ Ended"), p.weak))
-                } else {
-                    None
-                };
-                if let Some((label, color)) = chip {
-                    paint_banner_chip(ui, banner, label, color);
-                }
-                if resp.clicked()
-                    && let Some(id) = item.article
-                {
-                    crate::ui_util::open_url(&crate::live::article_url(id));
-                }
-                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_ui(|ui| self.timeline_preview(ui, item, now));
+                ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                // Inset rounded banner inside the card frame.
                 egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .inner_margin(egui::Margin {
+                        left: BANNER_INSET_PX as i8,
+                        right: BANNER_INSET_PX as i8,
+                        top: BANNER_INSET_PX as i8,
+                        bottom: 0,
+                    })
+                    .show(ui, |ui| {
+                        let banner_w = (card_width - BANNER_INSET_PX * 2.0).max(1.0);
+                        let (banner, resp) = ui.allocate_exact_size(
+                            vec2(banner_w, EVENT_BANNER_HEIGHT),
+                            Sense::click(),
+                        );
+                        match item
+                            .image
+                            .as_deref()
+                            .map(|url| self.event_banners.slot(url))
+                        {
+                            Some(crate::event_banners::BannerSlot::Ready(tex)) => {
+                                paint_banner(ui, banner, &tex, banner_radius, p.hover);
+                            }
+                            Some(crate::event_banners::BannerSlot::Loading) => {
+                                let color = charts::series(item.cat.slot(), dark);
+                                ui.painter().rect_filled(banner, banner_radius, p.hover);
+                                egui::Spinner::new().size(18.0).color(color).paint_at(
+                                    ui,
+                                    Rect::from_center_size(banner.center(), vec2(20.0, 20.0)),
+                                );
+                            }
+                            _ => paint_fallback_banner(ui, banner, item, banner_radius, dark),
+                        }
+                        let chip = if item.estimated {
+                            Some((t!("≈ Est."), p.warn))
+                        } else if live {
+                            Some((t!("● Live"), p.good))
+                        } else if ended {
+                            Some((t!("✓ Ended"), p.weak))
+                        } else {
+                            None
+                        };
+                        if let Some((label, color)) = chip {
+                            paint_banner_chip(ui, banner, label, color);
+                        }
+                        if resp.clicked()
+                            && let Some(id) = item.article
+                        {
+                            crate::ui_util::open_url(&crate::live::article_url(id));
+                        }
+                        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_ui(|ui| self.timeline_preview(ui, item, now));
+                    });
+
+                egui::Frame::new()
+                    .inner_margin(egui::Margin {
+                        left: 10,
+                        right: 10,
+                        top: 8,
+                        bottom: 10,
+                    })
                     .show(ui, |ui| {
                         ui.set_width((card_width - 20.0).max(1.0));
+                        ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                        // Eyebrow: subtype icon + label + muted dot-separated qualifiers.
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(5.0, 3.0);
-                            let color = charts::series(item.cat.slot(), dark);
-                            ui.label(RichText::new(item.cat.icon()).size(size::XS).color(color));
+                            ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+                            let sub_color =
+                                crate::ui_util::readable(ui, charts::series(item.cat.slot(), dark));
                             ui.label(
-                                semibold(t!(item.cat.label()), size::XS).color(color),
+                                RichText::new(item.subtype_icon)
+                                    .size(size::XS)
+                                    .color(sub_color),
                             );
+                            ui.label(semibold(t!(item.subtype_label), size::XS).color(sub_color));
                             let mut meta = String::new();
-                            if item.estimated {
+                            for q in &item.qualifiers {
                                 meta.push_str(" · ");
-                                meta.push_str(t!("Estimated"));
+                                meta.push_str(t!(*q));
                             }
                             if item.periods.len() > 1 {
                                 meta.push_str(" · ");
@@ -2593,7 +2337,8 @@ impl App {
                                 ui.label(RichText::new(meta).size(size::XS).color(p.weak));
                             }
                         });
-                        let title_text = semibold(item.name.as_str(), size::BODY);
+                        // Title.
+                        let title_text = semibold(item.name.as_str(), size::BODY + 0.5);
                         let title = ui.add(
                             egui::Label::new(if ended {
                                 title_text.color(p.weak)
@@ -2605,22 +2350,62 @@ impl App {
                         if item.full_title != item.name {
                             title.on_hover_text(&item.full_title);
                         }
-                        let dates = format!(
-                            "📅 {} – {}",
-                            crate::live::fmt_day_time(item.start),
-                            crate::live::fmt_day_time(item.end)
+                        // Single inline row: compact calendar date on the left, `Info ⌄` flush right.
+                        let (date_row, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), DATE_ROW_H),
+                            Sense::hover(),
                         );
-                        ui.add(egui::Label::new(
-                            RichText::new(dates).size(size::XS).color(p.weak),
-                        ))
-                        .on_hover_text(timeline_date_tooltip(item, now));
+                        let mut date_right = date_row.right();
+                        if has_info {
+                            let label = if expanded {
+                                t!("Info ⌃")
+                            } else {
+                                t!("Info ⌄")
+                            };
+                            let w = footer_button_width(ui, label).max(42.0);
+                            let rect = Rect::from_min_size(
+                                pos2(date_right - w, date_row.top()),
+                                vec2(w, DATE_ROW_H),
+                            );
+                            if ui
+                                .put(
+                                    rect,
+                                    egui::Button::new(
+                                        RichText::new(label).size(size::XS).color(p.weak),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                toggle = true;
+                            }
+                            date_right -= w + FOOTER_GAP;
+                        }
+                        let date_rect = Rect::from_min_max(
+                            date_row.left_top(),
+                            pos2(
+                                (date_right - 2.0).max(date_row.left() + 1.0),
+                                date_row.bottom(),
+                            ),
+                        );
+                        let date_str = fmt_card_date_range(item.start, item.end);
+                        let hit = paint_line_elided(
+                            ui,
+                            date_rect,
+                            &date_str,
+                            FontId::proportional(size::XS),
+                            p.weak,
+                        );
+                        ui.interact(hit, ui.scope_id().with(("tl_date", k)), Sense::hover())
+                            .on_hover_text(timeline_date_tooltip(item, now));
+                        // Slim live progress hairline.
                         if live && item.end > item.start {
-                            let frac = ((now - item.start) as f32
-                                / (item.end - item.start) as f32)
+                            let frac = ((now - item.start) as f32 / (item.end - item.start) as f32)
                                 .clamp(0.0, 1.0);
-                            ui.add_space(5.0);
                             let (track, _) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), 3.5),
+                                vec2(ui.available_width(), 3.0),
                                 Sense::hover(),
                             );
                             ui.painter().rect_filled(
@@ -2637,29 +2422,62 @@ impl App {
                                 charts::series(item.cat.slot(), dark),
                             );
                         }
+                        // Expandable details drawer.
                         if expanded {
-                            ui.add_space(5.0);
+                            ui.add_space(2.0);
                             if item.full_title != item.name {
-                                ui.add(egui::Label::new(
-                                    RichText::new(&item.full_title)
-                                        .size(size::XS)
-                                        .color(p.weak),
-                                ).wrap());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&item.full_title)
+                                            .size(size::XS)
+                                            .color(p.weak),
+                                    )
+                                    .wrap(),
+                                );
                             }
-                            ui.add(egui::Label::new(
-                                RichText::new(timeline_timing(item, now))
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{} → {}",
+                                        crate::live::fmt_day_time(item.start),
+                                        crate::live::fmt_day_time(item.end)
+                                    ))
                                     .size(size::XS)
-                                    .color(if live { p.good } else { p.weak }),
-                            ).wrap());
-                            if !item.detail.is_empty() {
-                                ui.add(egui::Label::new(
-                                    RichText::new(item.detail.trim())
+                                    .color(p.weak),
+                                )
+                                .wrap(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{} → {} (UTC)",
+                                        crate::live::fmt_utc(item.start),
+                                        crate::live::fmt_utc(item.end)
+                                    ))
+                                    .size(size::XS)
+                                    .color(p.weak),
+                                )
+                                .wrap(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(timeline_timing(item, now))
                                         .size(size::XS)
-                                        .color(p.weak),
-                                ).wrap());
+                                        .color(if live { p.good } else { p.weak }),
+                                )
+                                .wrap(),
+                            );
+                            if !item.detail.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(item.detail.trim())
+                                            .size(size::XS)
+                                            .color(p.weak),
+                                    )
+                                    .wrap(),
+                                );
                             }
                             if item.periods.len() > 1 {
-                                ui.add_space(3.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
                                     for (i, (s, e)) in item.periods.iter().enumerate() {
@@ -2677,7 +2495,6 @@ impl App {
                                 });
                             }
                             if !item.milestones.is_empty() {
-                                ui.add_space(3.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
                                     for (label, at) in &item.milestones {
@@ -2693,94 +2510,246 @@ impl App {
                                     }
                                 });
                             }
+                            if let Some(id) = item.article {
+                                if ui
+                                    .link(
+                                        RichText::new(t!("Event details →"))
+                                            .size(size::XS)
+                                            .color(p.link),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    crate::ui_util::open_url(&crate::live::article_url(id));
+                                }
+                            }
                         }
-                        ui.add_space(6.0);
-                        // Laid out from measured geometry, not nested layouts: a nested
-                        // right-to-left row claims the whole remaining height, which would
-                        // stretch the card.
+                        // Bottom row: featured thumbnails (or real link/countdown) + right action button.
+                        ui.add_space(4.0);
+                        let row_h = if has_thumbs { THUMB_ROW_H } else { FOOTER_H };
                         let (row, _) = ui.allocate_exact_size(
-                            vec2(ui.available_width(), FOOTER_H),
+                            vec2(ui.available_width(), row_h),
                             Sense::hover(),
                         );
+                        let btn_spec: Option<(&str, &str, bool)> = if item.cat == Cat::Cm {
+                            Some((
+                                t!("📋 Plan"),
+                                t!("Start a new plan with this course and its conditions filled in"),
+                                true,
+                            ))
+                        } else if item.cat == Cat::Scouts && !item.featured_umas.is_empty() {
+                            Some((
+                                t!("📋 Plan"),
+                                t!("Start a new plan with this Umamusume"),
+                                false,
+                            ))
+                        } else if item.cat == Cat::Scouts && !item.featured_cards.is_empty() {
+                            Some((
+                                t!("📖 View"),
+                                t!("Open in Collection or Encyclopedia"),
+                                false,
+                            ))
+                        } else {
+                            None
+                        };
                         let mut right = row.right();
-                        if item.cat == Cat::Cm {
-                            let w = footer_button_width(ui, t!("📋 Plan"));
+                        if let Some((label, hover, is_cm)) = btn_spec {
+                            let w = footer_button_width(ui, label).max(58.0);
+                            let btn_h = FOOTER_H;
                             let rect = Rect::from_min_size(
-                                pos2(right - w, row.top()),
-                                vec2(w, FOOTER_H),
+                                pos2(right - w, row.center().y - btn_h * 0.5),
+                                vec2(w, btn_h),
                             );
+                            let btn_fill = p.accent.gamma_multiply(if dark { 0.14 } else { 0.08 });
                             if ui
                                 .put(
                                     rect,
                                     egui::Button::new(
-                                        RichText::new(t!("📋 Plan"))
-                                            .size(size::XS)
-                                            .color(p.accent_strong),
+                                        RichText::new(label).size(size::XS).color(p.accent_strong),
                                     )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::new(
-                                        1.0,
-                                        p.accent_strong.gamma_multiply(0.7),
-                                    ))
+                                    .fill(btn_fill)
+                                    .stroke(Stroke::new(1.0, p.accent_strong.gamma_multiply(0.72)))
                                     .corner_radius(CornerRadius::same(7))
                                     .wrap_mode(egui::TextWrapMode::Extend),
                                 )
-                                .on_hover_text(t!(
-                                    "Start a new plan with this course and its conditions filled in"
-                                ))
-                                .clicked()
-                            {
-                                plan = self.cm_for_item(item);
-                            }
-                            right -= w + FOOTER_GAP;
-                        }
-                        if has_info {
-                            let label = if expanded {
-                                tf!("Info ⌃")
-                            } else {
-                                tf!("Info ⌄")
-                            };
-                            let w = footer_button_width(ui, &label);
-                            let rect = Rect::from_min_size(
-                                pos2(right - w, row.top()),
-                                vec2(w, FOOTER_H),
-                            );
-                            if ui
-                                .put(
-                                    rect,
-                                    egui::Button::new(
-                                        RichText::new(label).size(size::XS).color(p.weak),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
-                                )
+                                .on_hover_text(hover)
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
-                                toggle = true;
+                                action = if is_cm {
+                                    self.cm_for_item(item).map(TimelineCardAction::PlanCm)
+                                } else if let Some(&uid) = item.featured_umas.first() {
+                                    Some(TimelineCardAction::PlanUma(uid))
+                                } else {
+                                    item.featured_cards
+                                        .first()
+                                        .copied()
+                                        .map(TimelineCardAction::ViewCard)
+                                };
                             }
                             right -= w + FOOTER_GAP;
                         }
-                        // Whatever is left of the row: the announcement link, or how soon it
-                        // starts, elided so a long countdown never reaches the buttons.
-                        let left = Rect::from_min_max(
+                        let left_rect = Rect::from_min_max(
                             row.left_top(),
-                            pos2((right - FOOTER_GAP).max(row.left() + 1.0), row.bottom()),
+                            pos2((right - 2.0).max(row.left() + 1.0), row.bottom()),
                         );
-                        if let Some(id) = item.article {
+                        if has_thumbs {
+                            let total_featured =
+                                item.featured_umas.len() + item.featured_cards.len();
+                            let mut x = left_rect.left();
+                            let mut shown_thumbs = 0usize;
+                            for (ti, &uid) in item.featured_umas.iter().enumerate() {
+                                if shown_thumbs >= MAX_CARD_THUMBNAILS
+                                    || x + UMA_THUMB_SIZE > left_rect.right()
+                                {
+                                    break;
+                                }
+                                let img = Rect::from_min_size(
+                                    pos2(x, left_rect.center().y - UMA_THUMB_SIZE * 0.5),
+                                    vec2(UMA_THUMB_SIZE, UMA_THUMB_SIZE),
+                                );
+                                let info = self.kb.umas.get(&uid);
+                                match self.art_uri("umas", uid) {
+                                    Some(uri) => egui::Image::new(uri)
+                                        .corner_radius(CornerRadius::same(7))
+                                        .paint_at(ui, img),
+                                    None => crate::ui_util::placeholder(
+                                        ui.painter(),
+                                        img,
+                                        charts::series(item.cat.slot(), dark),
+                                        info.map_or("?", |u| u.name.as_str()),
+                                    ),
+                                }
+                                ui.painter().rect_stroke(
+                                    img,
+                                    CornerRadius::same(7),
+                                    Stroke::new(1.0, p.border.gamma_multiply(0.8)),
+                                    StrokeKind::Inside,
+                                );
+                                let hover = info
+                                    .map(|u| {
+                                        if u.outfit.is_empty() {
+                                            u.name.clone()
+                                        } else {
+                                            format!("{} [{}]", u.name, u.outfit)
+                                        }
+                                    })
+                                    .unwrap_or_else(|| uid.to_string());
+                                if ui
+                                    .interact(
+                                        img,
+                                        ui.scope_id().with(("tl_uma", k, ti)),
+                                        Sense::click(),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{hover}\n{}",
+                                        t!("Open in Collection or Encyclopedia")
+                                    ))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    action = Some(TimelineCardAction::ViewUma(uid));
+                                }
+                                x += UMA_THUMB_SIZE + THUMB_GAP;
+                                shown_thumbs += 1;
+                            }
+                            for (ti, &cid) in item.featured_cards.iter().enumerate() {
+                                if shown_thumbs >= MAX_CARD_THUMBNAILS
+                                    || x + CARD_THUMB_W > left_rect.right()
+                                {
+                                    break;
+                                }
+                                let img = Rect::from_min_size(
+                                    pos2(x, left_rect.center().y - CARD_THUMB_H * 0.5),
+                                    vec2(CARD_THUMB_W, CARD_THUMB_H),
+                                );
+                                let info = self.kb.cards.get(&cid);
+                                match self.art_uri("cards", cid) {
+                                    Some(uri) => egui::Image::new(uri)
+                                        .corner_radius(CornerRadius::same(5))
+                                        .paint_at(ui, img),
+                                    None => crate::ui_util::placeholder(
+                                        ui.painter(),
+                                        img,
+                                        info.map_or(p.accent, |card| {
+                                            crate::ui_util::type_color_str(&card.kind)
+                                        }),
+                                        info.map_or("?", |card| card.uma.as_str()),
+                                    ),
+                                }
+                                ui.painter().rect_stroke(
+                                    img,
+                                    CornerRadius::same(5),
+                                    Stroke::new(1.0, p.border.gamma_multiply(0.8)),
+                                    StrokeKind::Inside,
+                                );
+                                let hover = info
+                                    .map(|card| {
+                                        if card.title.is_empty() {
+                                            format!("{} {}", card.rarity, card.uma)
+                                        } else {
+                                            format!(
+                                                "{} {} [{}]",
+                                                card.rarity, card.uma, card.title
+                                            )
+                                        }
+                                    })
+                                    .unwrap_or_else(|| cid.to_string());
+                                if ui
+                                    .interact(
+                                        img,
+                                        ui.scope_id().with(("tl_card", k, ti)),
+                                        Sense::click(),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{hover}\n{}",
+                                        t!("Open in Collection or Encyclopedia")
+                                    ))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    action = Some(TimelineCardAction::ViewCard(cid));
+                                }
+                                x += CARD_THUMB_W + THUMB_GAP;
+                                shown_thumbs += 1;
+                            }
+                            if total_featured > shown_thumbs && x + 22.0 <= left_rect.right() {
+                                let extra = total_featured - shown_thumbs;
+                                let extra_text = format!("+{extra}");
+                                let all_names: Vec<String> = item
+                                    .featured_umas
+                                    .iter()
+                                    .filter_map(|id| self.kb.umas.get(id).map(|u| u.name.clone()))
+                                    .chain(item.featured_cards.iter().filter_map(|id| {
+                                        self.kb.cards.get(id).map(|card| {
+                                            format!("{} {}", card.rarity, card.uma)
+                                        })
+                                    }))
+                                    .collect();
+                                let hit = paint_line_elided(
+                                    ui,
+                                    Rect::from_min_max(pos2(x, left_rect.top()), left_rect.max),
+                                    &extra_text,
+                                    FontId::proportional(size::XS),
+                                    p.weak,
+                                );
+                                ui.interact(
+                                    hit,
+                                    ui.scope_id().with(("tl_more", k)),
+                                    Sense::hover(),
+                                )
+                                .on_hover_text(all_names.join("\n"));
+                            }
+                        } else if let Some(id) = item.article {
                             let hit = paint_line_elided(
                                 ui,
-                                left,
+                                left_rect,
                                 t!("Event details →"),
                                 FontId::proportional(size::XS),
                                 p.link,
                             );
                             if ui
-                                .interact(
-                                    hit,
-                                    ui.scope_id().with(("tl_link", k)),
-                                    Sense::click(),
-                                )
+                                .interact(hit, ui.scope_id().with(("tl_link", k)), Sense::click())
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
@@ -2790,17 +2759,13 @@ impl App {
                             let text = timeline_timing(item, now);
                             let hit = paint_line_elided(
                                 ui,
-                                left,
+                                left_rect,
                                 &text,
                                 FontId::proportional(size::XS),
                                 p.weak,
                             );
-                            ui.interact(
-                                hit,
-                                ui.scope_id().with(("tl_when", k)),
-                                Sense::hover(),
-                            )
-                            .on_hover_text(text);
+                            ui.interact(hit, ui.scope_id().with(("tl_when", k)), Sense::hover())
+                                .on_hover_text(text);
                         }
                     });
             });
@@ -2808,8 +2773,8 @@ impl App {
         if outer.response.contains_pointer() {
             ui.painter().rect_stroke(
                 outer.response.rect,
-                CornerRadius::same(10),
-                Stroke::new(1.0, p.accent.gamma_multiply(0.75)),
+                outer_radius,
+                Stroke::new(1.2, p.accent.gamma_multiply(0.75)),
                 StrokeKind::Inside,
             );
         }
@@ -2818,7 +2783,7 @@ impl App {
         } else if toggle {
             self.home.timeline_expanded.insert(key);
         }
-        plan
+        action
     }
     /// The `EventPreset` a "CM: …" timeline item stands for.
     fn cm_for_item(&self, item: &TimelineItem) -> Option<EventPreset> {
@@ -2827,9 +2792,7 @@ impl App {
             .umalator_presets
             .iter()
             .find(|e| {
-                e.is_cm()
-                    && e.name == name
-                    && (item.article.is_none() || e.article == item.article)
+                e.is_cm() && e.name == name && (item.article.is_none() || e.article == item.article)
             })
             .cloned()
     }
@@ -2954,6 +2917,13 @@ impl App {
                 .then(a.potential.cmp(&b.potential))
                 .then(a.name.cmp(&b.name))
         });
+        let missing: Vec<u32> = below
+            .iter()
+            .take(5)
+            .map(|uma| uma.id)
+            .filter(|id| !self.uma_art.contains(id))
+            .collect();
+        self.queue_uma_art(missing);
         ui.add_space(8.0);
         ui.label(semibold(tf!("Potential to raise ({})", below.len()), size::SM)).on_hover_text(t!("Umas with skills still locked behind potential, highest stars first. Click one to see which."));
         if below.is_empty() {
@@ -3140,6 +3110,7 @@ impl App {
         let Some(info) = self.kb.umas.get(&u.id).cloned() else {
             return;
         };
+        self.queue_uma_art([u.id]);
         let mut plan = false;
         ui.horizontal(|ui| {
             if let Some(uri) = self.art_uri("umas", u.id) {
@@ -3508,6 +3479,53 @@ mod tests {
                 "{english} missing"
             );
         }
+    }
+
+    /// Verifies the horizontal stacked card-column timeline renders cleanly in EN/VI and Dark/Light.
+    #[test]
+    fn horizontal_card_columns_render_in_en_vi_and_themes() {
+        let now = crate::live::epoch(2026, 10, 20, 10, 0);
+        let news = vec![
+            crate::live::parse_announcement(
+                5001,
+                "Spotlight Pretty Derby Scout: Oguri Cap Rerun!",
+                "<h2>Availability Period</h2>10:00 p.m., Oct 18–9:59 p.m., Oct 28, 2026 (UTC)<br><h2>Featured Trainee</h2>• 3★ [Starlight Beat] Oguri Cap",
+                now - 86_400,
+            ),
+            crate::live::parse_announcement(
+                5002,
+                "Special Mission Campaign!",
+                "<h2>Availability Period</h2>10:00 p.m., Oct 20–9:59 p.m., Oct 30, 2026 (UTC)",
+                now - 3600,
+            ),
+        ];
+        let mut a = crate::App::for_tests();
+        a.home.timeline_window_start = now - 10 * 86_400;
+        a.home.timeline_window_end = now + 20 * 86_400;
+        a.live.data = Some(crate::live::LiveData {
+            checked_at: now,
+            announcements: news,
+            ..Default::default()
+        });
+        a.home_dirty();
+        let prev_lang = crate::lang::current();
+        for lang in [crate::lang::Lang::En, crate::lang::Lang::Vi] {
+            crate::lang::set(lang);
+            for mode in [crate::theme::Mode::Dark, crate::theme::Mode::Light] {
+                let ctx = egui::Context::default();
+                crate::theme::install(&ctx, mode);
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 900.0),
+                    )),
+                    ..Default::default()
+                };
+                let out = crate::ui_util::test_frame(&ctx, input, |ui| a.overview(ui));
+                assert!(!out.shapes.is_empty(), "expected shapes for {lang:?}/{mode:?}");
+            }
+        }
+        crate::lang::set(prev_lang);
     }
 
     /// Scrolling doesn't change the layout: a card scrolled above the window once padded itself

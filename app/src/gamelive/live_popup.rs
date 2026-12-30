@@ -11,9 +11,7 @@
 //! The Live toolbar (live_toolbar.rs) can also hide/show the popup with its 🎛 toggle
 //! while the session keeps running.
 
-use eframe::egui::{
-    self, Align, Color32, CornerRadius, Margin, RichText, Stroke, vec2,
-};
+use eframe::egui::{self, Align, Color32, CornerRadius, Margin, RichText, Stroke, vec2};
 
 use crate::gamelive::graphics_ui::{StrengthFx, msaa_row, strength_row};
 use crate::gamelive::playback::format_time_display;

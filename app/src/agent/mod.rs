@@ -12,8 +12,10 @@ pub(crate) mod mcp;
 
 use std::sync::OnceLock;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::knowledge::{Distance, Style, Surface};
 use crate::tab_planner::Plan;
 use crate::tab_sim::ExtraKind;
 
@@ -44,7 +46,7 @@ pub(crate) struct ToolSpec {
 }
 
 /// A page the chat can open, from a card's button or `open_page`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum OpenAt {
     Home,
     Plan,
@@ -56,6 +58,8 @@ pub(crate) enum OpenAt {
     Umas,
     Cards,
     Skills,
+    /// The Encyclopedia: every support card and Umamusume profile.
+    CardGallery,
     /// The OpenCode assistant's draft plan (`bridge::Draft`), loaded into the Planner.
     DraftPlan,
     /// Its Race sim setup, loaded and run again with the same seed.
@@ -76,6 +80,7 @@ impl OpenAt {
             OpenAt::Umas => "Collection → Umas",
             OpenAt::Cards => "Collection → Cards",
             OpenAt::Skills => "Collection → Skills",
+            OpenAt::CardGallery => "the Encyclopedia",
         }
     }
 
@@ -88,12 +93,98 @@ impl OpenAt {
             OpenAt::Uma(_) | OpenAt::Umas => "Open in Umas",
             OpenAt::Card(_) | OpenAt::Cards => "Open in Cards",
             OpenAt::Skill(_) | OpenAt::Skills => "Open in Skills",
+            OpenAt::CardGallery => "Open Encyclopedia",
+        }
+    }
+}
+
+/// One card in a visual deck set: artwork, LB/level and why it was picked.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct DeckSlotVisual {
+    pub id: u32,
+    pub lb: u8,
+    pub level: u8,
+    pub owned: bool,
+    pub role_reason: String,
+    pub stat_summary: String,
+    pub skill_summary: String,
+    pub card_score: Option<f32>,
+    #[serde(default)]
+    pub is_scenario_core: bool,
+}
+
+/// A recommended 5 own cards + 1 Friend Borrow set rendered in the in-game 3x2 deck layout.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct DeckSetVisual {
+    pub title: String,
+    pub uma_id: u32,
+    pub style: Style,
+    pub surface: Surface,
+    pub distance: Distance,
+    pub scenario: String,
+    pub inferred_goal: bool,
+    pub cards: Vec<DeckSlotVisual>,
+    pub friend: Option<DeckSlotVisual>,
+    pub expected_stats: Option<[f64; 5]>,
+    pub expected_sp: Option<f64>,
+    pub claim_basis: String,
+    pub engine_label: String,
+    pub is_ai: bool,
+    pub ai_notice: Option<String>,
+    pub synergy_verdict: String,
+    pub strengths: Vec<String>,
+    pub warnings: Vec<String>,
+    pub top_skills: Vec<String>,
+    pub deck_score: Option<f32>,
+}
+
+impl From<&crate::recommend::DeckSlotCard> for DeckSlotVisual {
+    fn from(c: &crate::recommend::DeckSlotCard) -> Self {
+        DeckSlotVisual {
+            id: c.id,
+            lb: c.lb,
+            level: c.level,
+            owned: c.owned,
+            role_reason: c.role_reason.clone(),
+            stat_summary: c.stat_summary.clone(),
+            skill_summary: c.skill_summary.clone(),
+            card_score: c.card_score,
+            is_scenario_core: c.is_scenario_core,
+        }
+    }
+}
+
+impl From<&crate::recommend::RecommendedDeckSet> for DeckSetVisual {
+    fn from(s: &crate::recommend::RecommendedDeckSet) -> Self {
+        DeckSetVisual {
+            title: s.title.clone(),
+            uma_id: s.uma_id,
+            style: s.style,
+            surface: s.surface,
+            distance: s.distance,
+            scenario: s.scenario.clone(),
+            inferred_goal: s.inferred_goal,
+            cards: s.cards.iter().map(DeckSlotVisual::from).collect(),
+            friend: s.friend.as_ref().map(DeckSlotVisual::from),
+            expected_stats: s.expected_stats,
+            expected_sp: s.expected_sp,
+            claim_basis: s.claim_basis.clone(),
+            engine_label: s.engine.label(),
+            is_ai: s.engine.is_ai(),
+            ai_notice: s.ai_notice.clone(),
+            synergy_verdict: s.synergy_verdict.clone(),
+            strengths: s.strengths.clone(),
+            warnings: s.warnings.clone(),
+            top_skills: s.top_skills.clone(),
+            deck_score: s.deck_score,
         }
     }
 }
 
 /// A small picture of a tool's result in the chat.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Visual {
     #[default]
     None,
@@ -110,6 +201,22 @@ pub(crate) enum Visual {
     Skills(Vec<u32>),
     /// Labelled values in lengths, best first.
     Bars(Vec<(String, f64)>),
+    /// One to three recommended 5 cards + 1 Friend Borrow sets for one uma.
+    DeckSets(Vec<DeckSetVisual>),
+}
+
+impl Visual {
+    /// True when there is nothing to draw in the chat card.
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Visual::None => true,
+            Visual::Deck { cards, friend } => cards.is_empty() && friend.is_none(),
+            Visual::DeckSets(sets) => sets.is_empty(),
+            Visual::Skills(ids) => ids.is_empty(),
+            Visual::Bars(items) => items.is_empty(),
+            Visual::Verdict { .. } => false,
+        }
+    }
 }
 
 /// What the chat shows for a finished tool call.
@@ -190,6 +297,8 @@ pub(crate) enum Wait {
         undo: Option<usize>,
     },
     Extra(ExtraKind),
+    /// The deep deck analysis for `suggest_card_sets` (`agent.suggest_job`).
+    SuggestDeckSets,
 }
 
 /// A Write tool waiting for the user.
@@ -238,8 +347,16 @@ pub(crate) struct AgentState {
     pub bridge: Option<std::path::PathBuf>,
     /// Simulations run since the user's last question (the prompt allows four).
     pub sims: u32,
+    /// Web searches run since the user's last question (capped to bound SerpAPI credits).
+    pub web_searches: u32,
+    /// Sources collected by the most recent `web_search` call (drained into `Turn::Sources` by Ask).
+    pub last_web_sources: Vec<crate::ai_search::WebSource>,
+    /// True when a Gemini request hit HTTP 400 rejecting combined `google_search` + function calling.
+    pub gemini_search_fallback: bool,
     /// This app is the MCP server's (UI tools go through the bridge, or do nothing).
     pub mcp: bool,
+    /// The background deep deck job for `suggest_card_sets` (`Wait::SuggestDeckSets`).
+    pub suggest_job: Option<exec::SuggestJob>,
 }
 
 // ---------------------------------------------------------------------------
@@ -432,6 +549,26 @@ fn build_registry() -> Vec<ToolSpec> {
             ),
         ),
         spec(
+            "suggest_card_sets",
+            Long,
+            "🃏",
+            "Recommended card sets",
+            "Deep deck analysis for any Global uma, owned or unowned: 1-3 complete 6-card sets (5 own cards plus 1 Friend Borrow), each audited card-by-card (stats/effects at the owned LB and skill kit) and jointly verified as a whole deck (expected stats/SP, joint skills, synergy verdict, strengths and warnings). Omit style, surface or distance to infer her best aptitudes; omit scenario to use the latest active Global training scenario from game data. Does not change the working plan. Model and simulation output: suggestions.",
+            obj(
+                json!({
+                    "uma": {"type": "string", "description": "Umamusume name, outfit or id (owned or unowned Global trainee)."},
+                    "count": {"type": "integer", "minimum": 1, "maximum": 3, "description": "Number of distinct 5+1 Friend Borrow sets to suggest (default 1; pass 3 when the user asks for 3 sets)."},
+                    "style": style,
+                    "surface": surface,
+                    "distance": distance,
+                    "scenario": {"type": "string", "description": "Training scenario name; omitted = the latest active Global scenario from game data."},
+                    "owned_only": {"type": "boolean", "description": "Use only cards in the account's roster for the five own slots (default false)."},
+                    "deep": {"type": "boolean", "description": "Run the full deep analysis: representative skill simulation and 6-card whole-deck search (default true)."}
+                }),
+                &["uma"],
+            ),
+        ),
+        spec(
             "list_notes",
             Read,
             "📝",
@@ -454,6 +591,20 @@ fn build_registry() -> Vec<ToolSpec> {
             "Looked up a term",
             "Look up a community term (e.g. 'MLB', 'spark', 'CM').",
             obj(json!({"term": {"type": "string"}}), &["term"]),
+        ),
+        spec(
+            "web_search",
+            Read,
+            "🌐",
+            "Searched the web",
+            "Search the live web for recent Uma Musume Global info (new banners, scenarios, meta shifts past CM 21, community guides). Uses SerpAPI when enabled for non-native models, or grounded Google Search fallback. Capped at 4 calls per question. Always label results as online search with source URLs; never override local game data.",
+            obj(
+                json!({
+                    "query": {"type": "string", "description": "Concise web search query (Uma Musume topic, no personal info)"},
+                    "max_results": {"type": "integer", "minimum": 1, "maximum": 5}
+                }),
+                &["query"],
+            ),
         ),
         // --- Draft
         spec(
@@ -654,7 +805,7 @@ fn build_registry() -> Vec<ToolSpec> {
             "Opened a page",
             "Open a page of the app when this answer finishes, so the user sees what you did.",
             obj(
-                json!({"page": {"type": "string", "enum": ["home", "umas", "cards", "skills", "plan", "race", "results"]}}),
+                json!({"page": {"type": "string", "enum": ["home", "umas", "cards", "card_gallery", "skills", "plan", "race", "results"]}}),
                 &["page"],
             ),
         ),
@@ -756,7 +907,7 @@ pub(crate) fn mcp_tools() -> Value {
                 "name": s.name,
                 "description": s.description,
                 "inputSchema": s.schema,
-                "annotations": {"title": s.label, "readOnlyHint": read_only, "destructiveHint": s.kind == Kind::Write, "openWorldHint": false},
+                "annotations": {"title": s.label, "readOnlyHint": read_only, "destructiveHint": s.kind == Kind::Write, "openWorldHint": s.name == "web_search"},
             })
         })
         .collect();
@@ -892,6 +1043,7 @@ mod tests {
             ("list_notes", json!({})),
             ("read_note", json!({"path": "insights.md"})),
             ("glossary", json!({"term": "spark"})),
+            ("web_search", json!({"query": "Oguri Cap Global CM meta"})),
             (
                 "new_plan",
                 json!({"goal": "Champions Meeting", "cm": "21", "trainee": "Oguri Cap [Starlight Beat]"}),
@@ -907,6 +1059,7 @@ mod tests {
                 json!({"cards": ["Kitasan Black"], "friend": "none"}),
             ),
             ("recommend_deck", json!({"replace_all": false})),
+            ("suggest_card_sets", json!({"uma": "Oguri Cap", "count": 1})),
             ("get_slot_ranking", json!({"slot": 1, "top_n": 3})),
             ("explain_card", json!({"query": "Kitasan Black"})),
             ("career_sim", json!({})),
@@ -1054,7 +1207,10 @@ mod tests {
         crate::theme::install(&ctx, crate::theme::Mode::Dark);
         let _ = crate::ui_util::test_frame(&ctx, Default::default(), |_| {});
         let font = egui::FontId::proportional(14.0);
-        let extra = ["💭", "✳", "✔", "✖", "↶", "🔧", "📋", "■", "➤", "⚠", "★"];
+        let extra = [
+            "💭", "✳", "✔", "✖", "↶", "🔧", "📋", "■", "➤", "⚠", "★", "🧪", "⏸", "☰", "›", "🛡",
+            "✓", "🔎", "▶", "📎", "📷", "🎬", "📄", "📝", "🦙", "🔑", "✨", "🆓", "✕", "⚙",
+        ];
         let missing: Vec<String> = registry()
             .iter()
             .map(|s| s.icon)

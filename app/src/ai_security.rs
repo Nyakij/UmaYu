@@ -15,24 +15,87 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use serde_json::Value;
+
 use crate::settings;
 
-/// The vault entry the key is stored under.
+/// The vault entry the Claude key is stored under.
 pub const CREDENTIAL_TARGET: &str = "UmaYu/ClaudeApiKey";
-/// The user name recorded beside it in the Windows Credential Manager.
-const CREDENTIAL_USER: &str = "UmaYu";
-/// The DPAPI entropy: a fixed context string, so another app on this user cannot decrypt the blob
-/// even if it reads it out of the vault.
-const DPAPI_ENTROPY: &[u8] = b"UmaYu::ClaudeApiKey::v1";
+/// The vault entry the Google AI key is stored under.
+pub const GOOGLE_CREDENTIAL_TARGET: &str = "UmaYu/GoogleApiKey";
+/// Legacy Credential Manager target name for Command Code (kept for factory-reset cleanup).
+pub const COMMANDCODE_CREDENTIAL_TARGET: &str = "UmaYu/CommandCodeApiKey";
+/// Environment variable that can supply the Command Code API key instead of the vault.
+pub const COMMANDCODE_API_KEY_ENV: &str = "COMMAND_CODE_API_KEY";
 
-/// The only host the Claude transport will talk to.
+/// Windows Credential Manager target for the optional uma.moe API key.
+pub const UMA_MOE_CREDENTIAL_TARGET: &str = "UmaYu/UmaMoeApiKey";
+/// Windows Credential Manager target for the optional SerpAPI web search key.
+pub const SERPAPI_CREDENTIAL_TARGET: &str = "UmaYu/SerpApiKey";
+/// Windows Credential Manager target for the HMAC key that authenticates local chat logs.
+pub const CHAT_LOG_MAC_CREDENTIAL_TARGET: &str = "UmaYu/ChatLogMacKey";
+/// Environment variable that can supply the uma.moe API key instead of the vault.
+pub const UMA_MOE_API_KEY_ENV: &str = "UMA_MOE_API_KEY";
+/// Environment variable that can supply the SerpAPI key instead of the vault.
+pub const SERPAPI_API_KEY_ENV: &str = "SERPAPI_API_KEY";
+/// Legacy DPAPI entropies kept solely for one-way migration into `vault.dat`.
+pub(crate) const LEGACY_DPAPI_ENTROPY: &[u8] = b"UmaYu::ClaudeApiKey::v1";
+pub(crate) const LEGACY_GOOGLE_DPAPI_ENTROPY: &[u8] = b"UmaYu::GoogleApiKey::v1";
+pub(crate) const LEGACY_UMA_MOE_DPAPI_ENTROPY: &[u8] = b"UmaYu::UmaMoeApiKey::v1";
+pub(crate) const LEGACY_SERPAPI_DPAPI_ENTROPY: &[u8] = b"UmaYu::SerpApiKey::v1";
+pub(crate) const LEGACY_CHAT_LOG_MAC_DPAPI_ENTROPY: &[u8] = b"UmaYu::ChatLogMacKey::v1";
+const CHAT_LOG_MAC_KEY_LEN: usize = 32;
+
+/// Environment variables stripped from every child process spawned by UmaYu so credentials
+/// never leak into external CLIs, curl, PowerShell, or companion executables.
+pub const SENSITIVE_CHILD_ENV: [&str; 15] = [
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "COMMAND_CODE_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY",
+    "SERPAPI_API_KEY",
+    "UMA_MOE_API_KEY",
+    "UMAYU_BRIDGE_TOKEN",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+];
+
+/// Strips all known API keys and bridge tokens from a child process environment.
+pub fn strip_sensitive_env(cmd: &mut std::process::Command) {
+    for name in SENSITIVE_CHILD_ENV {
+        cmd.env_remove(name);
+    }
+}
+
+/// The only hosts the transports will talk to.
 const API_HOST: &str = "api.anthropic.com";
-/// The only port it will use.
+const GOOGLE_API_HOST: &str = "generativelanguage.googleapis.com";
+/// Allowlisted Command Code Provider API host.
+pub const COMMANDCODE_API_HOST: &str = "api.commandcode.ai";
+/// A second `ProviderHost` allowlist entry for uma.moe's versioned resources and API.
+pub const UMA_MOE_HOST: &str = "uma.moe";
+/// Optional third-party web search host (used only when non-native search is explicitly enabled).
+pub const SERPAPI_HOST: &str = "serpapi.com";
+const UMA_MOE_KEY_MIN_LEN: usize = 8;
+const UMA_MOE_KEY_MAX_LEN: usize = 512;
+const SERPAPI_KEY_MIN_LEN: usize = 16;
+const SERPAPI_KEY_MAX_LEN: usize = 128;
+/// The only port they will use.
 const API_PORT: u16 = 443;
 /// The chat endpoint.
 const API_PATH_MESSAGES: &str = "/v1/messages";
 /// The cheap endpoint the `Verify key & TLS` button uses: it lists models, so it costs no tokens.
 const API_PATH_MODELS: &str = "/v1/models";
+/// The Google model-list endpoint; the Gemini chat path is built per model in `ask_gemini`.
+pub const PATH_GOOGLE_MODELS: &str = "/v1beta/models";
+/// Command Code Provider API model discovery endpoint.
+pub const PATH_COMMANDCODE_MODELS: &str = "/provider/v1/models";
 /// The API version header the surface pins.
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
@@ -42,6 +105,14 @@ const KEY_PREFIX: &str = "sk-ant-";
 const KEY_MIN_LEN: usize = 20;
 /// No Anthropic key comes anywhere near this; a longer one is a paste accident.
 const KEY_MAX_LEN: usize = 512;
+/// Google AI Studio keys start with this.
+const GOOGLE_KEY_PREFIX: &str = "AIza";
+/// A real Google key is longer than this.
+const GOOGLE_KEY_MIN_LEN: usize = 25;
+/// A Google key never comes near this; a longer one is a paste accident.
+const GOOGLE_KEY_MAX_LEN: usize = 256;
+const COMMANDCODE_KEY_MIN_LEN: usize = 8;
+const COMMANDCODE_KEY_MAX_LEN: usize = 512;
 
 /// `WINHTTP_OPTION_SECURE_PROTOCOLS`: TLS 1.3 and TLS 1.2 only.
 const SECURE_PROTOCOLS_TLS12_13: u32 = 0x2000 | 0x0800;
@@ -176,7 +247,6 @@ pub fn set_ollama_allow_remote(on: bool) {
     settings::set("ollama_allow_remote", serde_json::json!(on));
 }
 
-
 // ---------------------------------------------------------------------------
 // The secret container.
 
@@ -198,16 +268,15 @@ impl SecretString {
         std::str::from_utf8(&self.bytes).unwrap_or_default()
     }
 
-    /// `"sk-ant-…a9f2"`: enough to tell two keys apart, never enough to use one.
+    /// Prefix-free masked fingerprint: `"••••"` for short values (< 12 chars), or `"••••xyz"`
+    /// showing only the last 3 chars so key prefixes are never disclosed.
     pub fn masked_hint(&self) -> String {
-        let text = self.expose();
-        let chars: Vec<char> = text.chars().collect();
-        if chars.len() <= 12 {
-            return "…".to_string();
+        let chars: Vec<char> = self.expose().chars().collect();
+        if chars.len() < 12 {
+            return "••••".to_string();
         }
-        let head: String = chars[..7].iter().collect();
-        let tail: String = chars[chars.len() - 4..].iter().collect();
-        format!("{head}…{tail}")
+        let tail: String = chars[chars.len() - 3..].iter().collect();
+        format!("••••{tail}")
     }
 
     /// Whether this holds anything at all.
@@ -215,38 +284,61 @@ impl SecretString {
         self.bytes.is_empty()
     }
 
-    /// Replaces a caller's plain `String` buffer with zeros and then empties it, for the
-    /// `egui::TextEdit` the key was typed into.
+    /// Wipes both initialized bytes and spare capacity in `text`, then empties it.
     pub fn zeroize_string(text: &mut String) {
-        // SAFETY: the buffer is this String's own allocation and nothing reads it during the
-        // wipe; the fence keeps the compiler from eliding the writes as dead stores.
-        unsafe {
-            let bytes = text.as_mut_vec();
-            std::ptr::write_volatile(bytes.as_mut_ptr(), 0u8);
-            for i in 0..bytes.len() {
-                std::ptr::write_volatile(bytes.as_mut_ptr().add(i), 0u8);
-            }
-            std::sync::atomic::compiler_fence(Ordering::SeqCst);
-            bytes.clear();
-        }
-        text.clear();
-        text.shrink_to_fit();
+        crate::win32::wipe_string(text);
     }
 }
 
 impl Drop for SecretString {
     fn drop(&mut self) {
-        // SAFETY: overwriting our own buffer in place; the volatile writes plus the fence stop
-        // the optimizer from treating them as dead stores before the allocation is freed.
-        unsafe {
-            let ptr = self.bytes.as_mut_ptr();
-            for i in 0..self.bytes.len() {
-                std::ptr::write_volatile(ptr.add(i), 0u8);
+        crate::win32::wipe_bytes(&mut self.bytes);
+        let spare = self.bytes.spare_capacity_mut();
+        if !spare.is_empty() {
+            for slot in spare {
+                unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0u8) };
             }
             std::sync::atomic::compiler_fence(Ordering::SeqCst);
         }
         self.bytes.clear();
-        self.bytes.shrink_to_fit();
+    }
+}
+
+/// Long-lived secret sealed in RAM via Win32 `CryptProtectMemory` + best-effort `VirtualLock`.
+/// Call [`SealedSecret::unseal`] transiently only when building an outbound request.
+pub struct SealedSecret {
+    buf: crate::secret_vault::SealedRamBuffer,
+}
+
+impl SealedSecret {
+    pub fn new(secret: &SecretString) -> Result<Self, String> {
+        let buf = crate::secret_vault::SealedRamBuffer::new(secret.expose().as_bytes())?;
+        Ok(Self { buf })
+    }
+
+    pub fn unseal(&self) -> Result<SecretString, String> {
+        let mut raw = self.buf.unseal()?;
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        crate::win32::wipe_bytes(&mut raw);
+        Ok(SecretString::new(text))
+    }
+
+    pub fn masked_hint(&self) -> String {
+        self.unseal()
+            .map(|secret| secret.masked_hint())
+            .unwrap_or_else(|_| "••••".to_string())
+    }
+}
+
+impl std::fmt::Debug for SealedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl std::fmt::Display for SealedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
     }
 }
 
@@ -298,7 +390,9 @@ pub fn validate_claude_api_key(raw: &str) -> Result<SecretString, KeyProblem> {
         return Err(KeyProblem("The key contains a control character."));
     }
     if !raw.is_ascii() {
-        return Err(KeyProblem("The key contains characters that are not ASCII."));
+        return Err(KeyProblem(
+            "The key contains characters that are not ASCII.",
+        ));
     }
     if raw.chars().any(char::is_whitespace) {
         return Err(KeyProblem("The key contains a space."));
@@ -313,6 +407,109 @@ pub fn validate_claude_api_key(raw: &str) -> Result<SecretString, KeyProblem> {
         return Err(KeyProblem("The key is too long to be real."));
     }
     Ok(SecretString::new(raw))
+}
+
+fn is_ignorable_key_edge(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\u{FEFF}' | '\u{200B}' | '\u{200C}' | '\u{200D}')
+}
+
+/// Cleans accidental whitespace, edge line endings, BOM/zero-width characters, and a single
+/// matching pair of wrapping quotes around a pasted key without altering interior characters.
+pub fn normalize_pasted_key(raw: &str) -> String {
+    let mut s = raw.trim_matches(is_ignorable_key_edge);
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s = &s[1..s.len() - 1];
+        s = s.trim_matches(is_ignorable_key_edge);
+    }
+    s.to_string()
+}
+
+/// Normalizes pasted edge artifacts before running [`validate_claude_api_key`].
+pub fn validate_claude_api_key_input(raw: &str) -> Result<SecretString, KeyProblem> {
+    let mut cleaned = normalize_pasted_key(raw);
+    let result = validate_claude_api_key(&cleaned);
+    SecretString::zeroize_string(&mut cleaned);
+    result
+}
+
+/// Checks a Google AI key: printable ASCII with no spaces, the `AIza` prefix, and a sane length.
+pub fn validate_google_api_key(raw: &str) -> Result<SecretString, KeyProblem> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(KeyProblem("The key is empty."));
+    }
+    if trimmed.len() != raw.trim_end().len() || raw.trim_start().len() != raw.len() {
+        return Err(KeyProblem("The key has spaces around it."));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(KeyProblem("The key contains a control character."));
+    }
+    if !raw.is_ascii() {
+        return Err(KeyProblem(
+            "The key contains characters that are not ASCII.",
+        ));
+    }
+    if !raw.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(KeyProblem("The key contains a space."));
+    }
+    if !raw.starts_with(GOOGLE_KEY_PREFIX) {
+        return Err(KeyProblem("A Google AI key starts with AIza."));
+    }
+    if raw.len() < GOOGLE_KEY_MIN_LEN {
+        return Err(KeyProblem("The key is too short to be real."));
+    }
+    if raw.len() > GOOGLE_KEY_MAX_LEN {
+        return Err(KeyProblem("The key is too long to be real."));
+    }
+    Ok(SecretString::new(raw))
+}
+
+/// Normalizes pasted edge artifacts before running [`validate_google_api_key`].
+pub fn validate_google_api_key_input(raw: &str) -> Result<SecretString, KeyProblem> {
+    let mut cleaned = normalize_pasted_key(raw);
+    let result = validate_google_api_key(&cleaned);
+    SecretString::zeroize_string(&mut cleaned);
+    result
+}
+
+/// Checks a Command Code API key: printable ASCII graphic characters with no spaces or control
+/// characters, and a sane length.
+pub fn validate_commandcode_api_key(raw: &str) -> Result<SecretString, KeyProblem> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(KeyProblem("The key is empty."));
+    }
+    if trimmed.len() != raw.trim_end().len() || raw.trim_start().len() != raw.len() {
+        return Err(KeyProblem("The key has spaces around it."));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(KeyProblem("The key contains a control character."));
+    }
+    if !raw.is_ascii() {
+        return Err(KeyProblem(
+            "The key contains characters that are not ASCII.",
+        ));
+    }
+    if !raw.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(KeyProblem("The key contains a space."));
+    }
+    if raw.len() < COMMANDCODE_KEY_MIN_LEN {
+        return Err(KeyProblem("The key is too short to be real."));
+    }
+    if raw.len() > COMMANDCODE_KEY_MAX_LEN {
+        return Err(KeyProblem("The key is too long to be real."));
+    }
+    Ok(SecretString::new(raw))
+}
+
+/// Normalizes pasted edge artifacts before running [`validate_commandcode_api_key`].
+pub fn validate_commandcode_api_key_input(raw: &str) -> Result<SecretString, KeyProblem> {
+    let mut cleaned = normalize_pasted_key(raw);
+    let result = validate_commandcode_api_key(&cleaned);
+    SecretString::zeroize_string(&mut cleaned);
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -335,49 +532,377 @@ impl KeySource {
     /// The badge Settings prints, already translated at the call site.
     pub fn describe(&self) -> &'static str {
         match self {
-            KeySource::Vault => "🔐 Stored in Windows Credential Vault (DPAPI)",
-            KeySource::MigratedLegacy => "🔐 Moved to the Windows Credential Vault (DPAPI)",
+            KeySource::Vault => "🔐 Stored in encrypted vault.dat (DPAPI)",
+            KeySource::MigratedLegacy => "🔐 Moved to encrypted vault.dat (DPAPI)",
             KeySource::Environment => "🔒 From ANTHROPIC_API_KEY in the environment",
             KeySource::None => "✖ No key set yet",
         }
     }
 }
 
-/// Encrypts `key` with DPAPI and stores it in the Windows Credential Manager, replacing whatever
-/// was there. Nothing is written to settings.json.
-pub fn store_key(key: &SecretString) -> Result<(), String> {
-    let protected = crate::win32::protect_secret(key.expose().as_bytes(), DPAPI_ENTROPY)?;
-    let written = crate::win32::credential_write(CREDENTIAL_TARGET, CREDENTIAL_USER, &protected);
-    drop(protected);
-    written
+pub use crate::secret_vault::{VaultKeySlot, VaultProtectionMode, VaultSecurityInfo};
+
+fn vault_ready() -> &'static crate::secret_vault::SecretVault {
+    let vault = crate::secret_vault::vault();
+    vault.migrate_legacy_credentials();
+    vault
 }
 
-/// Reads the key back out of the vault; `Ok(None)` when nothing is stored.
-pub fn load_key() -> Result<Option<SecretString>, String> {
-    let Some(blob) = crate::win32::credential_read(CREDENTIAL_TARGET)? else {
+pub fn vault_security_info() -> Result<VaultSecurityInfo, String> {
+    if cfg!(test) {
+        return Ok(VaultSecurityInfo {
+            protection: VaultProtectionMode::DpapiEntropy,
+            locked: false,
+            exists: false,
+        });
+    }
+    vault_ready().security_info()
+}
+
+pub fn unlock_vault(passphrase: &str) -> Result<(), String> {
+    vault_ready().unlock_with_passphrase(passphrase)
+}
+
+pub fn set_vault_passphrase(
+    new_passphrase: &str,
+    current_passphrase: Option<&str>,
+) -> Result<(), String> {
+    vault_ready().set_passphrase(new_passphrase, current_passphrase)
+}
+
+pub fn remove_vault_passphrase(current_passphrase: Option<&str>) -> Result<(), String> {
+    vault_ready().remove_passphrase(current_passphrase)
+}
+
+pub fn lock_vault() {
+    if !cfg!(test) {
+        crate::secret_vault::vault().lock_now();
+    }
+}
+
+fn store_key_in(slot: VaultKeySlot, key: &SecretString) -> Result<(), String> {
+    if cfg!(test) {
+        return Err("test builds do not access the real vault".into());
+    }
+    vault_ready().set_slot(slot, key.expose())
+}
+
+fn load_key_in(slot: VaultKeySlot) -> Result<Option<SecretString>, String> {
+    if cfg!(test) {
+        return Ok(None);
+    }
+    let Some(mut plain) = vault_ready().get_slot(slot)? else {
         return Ok(None);
     };
-    let mut plain = crate::win32::unprotect_secret(&blob, DPAPI_ENTROPY)?;
-    let key = SecretString::new(String::from_utf8_lossy(&plain).into_owned());
-    // The decrypted copy is a second plaintext buffer; wipe it before it can be freed as-is.
-    for byte in plain.iter_mut() {
-        // SAFETY: volatile write into this Vec's own allocation.
-        unsafe { std::ptr::write_volatile(byte, 0u8) };
+    let secret = SecretString::new(&plain);
+    crate::win32::wipe_string(&mut plain);
+    Ok(Some(secret))
+}
+
+fn forget_key_in(slot: VaultKeySlot) -> Result<(), String> {
+    if cfg!(test) {
+        return Ok(());
     }
-    Ok(Some(key))
+    vault_ready().clear_slot(slot)
 }
 
-/// Removes the key from the vault.
+fn vault_has_key_in(slot: VaultKeySlot) -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    vault_ready().has_slot(slot)
+}
+
+/// Encrypts the Claude key in `vault.dat`.
+pub fn store_key(key: &SecretString) -> Result<(), String> {
+    store_key_in(VaultKeySlot::Claude, key)
+}
+
+/// Reads the Claude key back out of `vault.dat`; `Ok(None)` when absent or locked.
+pub fn load_key() -> Result<Option<SecretString>, String> {
+    load_key_in(VaultKeySlot::Claude)
+}
+
+/// Removes the Claude key from `vault.dat`.
 pub fn forget_key() -> Result<(), String> {
-    crate::win32::credential_delete(CREDENTIAL_TARGET)
+    forget_key_in(VaultKeySlot::Claude)
 }
 
-/// Whether the vault holds a key right now (a cheap read; the vault is per-user RAM-backed).
+/// Whether `vault.dat` holds a Claude key right now (while unlocked).
 pub fn vault_has_key() -> bool {
-    crate::win32::credential_read(CREDENTIAL_TARGET)
-        .ok()
-        .flatten()
-        .is_some()
+    vault_has_key_in(VaultKeySlot::Claude)
+}
+
+/// Encrypts the Google AI key in `vault.dat`.
+pub fn store_google_key(key: &SecretString) -> Result<(), String> {
+    store_key_in(VaultKeySlot::Google, key)
+}
+
+/// Reads the Google AI key back out of `vault.dat`; `Ok(None)` when absent or locked.
+pub fn load_google_key() -> Result<Option<SecretString>, String> {
+    load_key_in(VaultKeySlot::Google)
+}
+
+/// Removes the Google AI key from `vault.dat`.
+pub fn forget_google_key() -> Result<(), String> {
+    forget_key_in(VaultKeySlot::Google)
+}
+
+/// Whether `vault.dat` holds a Google AI key right now (while unlocked).
+pub fn vault_has_google_key() -> bool {
+    vault_has_key_in(VaultKeySlot::Google)
+}
+
+/// Encrypts the Command Code API key in `vault.dat`.
+pub fn store_commandcode_key(key: &SecretString) -> Result<(), String> {
+    store_key_in(VaultKeySlot::CommandCode, key)
+}
+
+/// Reads the Command Code API key back out of `vault.dat`; `Ok(None)` when absent or locked.
+pub fn load_commandcode_key() -> Result<Option<SecretString>, String> {
+    load_key_in(VaultKeySlot::CommandCode)
+}
+
+/// Removes the Command Code API key from `vault.dat`.
+pub fn forget_commandcode_key() -> Result<(), String> {
+    forget_key_in(VaultKeySlot::CommandCode)
+}
+
+/// Whether `vault.dat` holds a Command Code API key right now (while unlocked).
+pub fn vault_has_commandcode_key() -> bool {
+    vault_has_key_in(VaultKeySlot::CommandCode)
+}
+
+/// The Command Code API key from `COMMAND_CODE_API_KEY`, when the environment supplies one.
+pub fn commandcode_env_key() -> Option<SecretString> {
+    let raw = std::env::var(COMMANDCODE_API_KEY_ENV).ok()?;
+    validate_commandcode_api_key_input(&raw).ok()
+}
+
+/// Validates a typed uma.moe API key: printable ASCII without spaces and a sane length.
+pub fn validate_umamoe_api_key(raw: &str) -> Result<SecretString, KeyProblem> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(KeyProblem("The key is empty."));
+    }
+    if trimmed.len() != raw.trim_end().len() || raw.trim_start().len() != raw.len() {
+        return Err(KeyProblem("The key has spaces around it."));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(KeyProblem("The key contains a control character."));
+    }
+    if !raw.is_ascii() {
+        return Err(KeyProblem(
+            "The key contains characters that are not ASCII.",
+        ));
+    }
+    if !raw.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(KeyProblem("The key contains a space."));
+    }
+    if raw.len() < UMA_MOE_KEY_MIN_LEN {
+        return Err(KeyProblem("The key is too short to be real."));
+    }
+    if raw.len() > UMA_MOE_KEY_MAX_LEN {
+        return Err(KeyProblem("The key is too long to be real."));
+    }
+    Ok(SecretString::new(raw))
+}
+
+/// Encrypts the uma.moe API key in `vault.dat`.
+pub fn store_umamoe_key(key: &SecretString) -> Result<(), String> {
+    store_key_in(VaultKeySlot::UmaMoe, key)
+}
+
+/// Reads the uma.moe API key back out of `vault.dat`; `Ok(None)` when absent or locked.
+pub fn load_umamoe_key() -> Result<Option<SecretString>, String> {
+    load_key_in(VaultKeySlot::UmaMoe)
+}
+
+/// Removes the uma.moe API key from `vault.dat`.
+pub fn forget_umamoe_key() -> Result<(), String> {
+    forget_key_in(VaultKeySlot::UmaMoe)
+}
+
+/// Whether `vault.dat` holds an uma.moe API key right now (while unlocked).
+pub fn vault_has_umamoe_key() -> bool {
+    vault_has_key_in(VaultKeySlot::UmaMoe)
+}
+
+/// The uma.moe key from `UMA_MOE_API_KEY`, when the environment supplies one.
+pub fn umamoe_env_key() -> Option<SecretString> {
+    let raw = std::env::var(UMA_MOE_API_KEY_ENV).ok()?;
+    validate_umamoe_api_key(raw.trim()).ok()
+}
+
+/// Validates a typed SerpAPI key: URL-safe printable ASCII without spaces/delimiters.
+pub fn validate_serpapi_api_key(raw: &str) -> Result<SecretString, KeyProblem> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(KeyProblem("The key is empty."));
+    }
+    if trimmed.len() != raw.trim_end().len() || raw.trim_start().len() != raw.len() {
+        return Err(KeyProblem("The key has spaces around it."));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(KeyProblem("The key contains a control character."));
+    }
+    if !raw.is_ascii() {
+        return Err(KeyProblem(
+            "The key contains characters that are not ASCII.",
+        ));
+    }
+    if raw.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err(KeyProblem("The key contains a space."));
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(KeyProblem("The key has characters a key cannot contain."));
+    }
+    if raw.len() < SERPAPI_KEY_MIN_LEN {
+        return Err(KeyProblem("The key is too short to be real."));
+    }
+    if raw.len() > SERPAPI_KEY_MAX_LEN {
+        return Err(KeyProblem("The key is too long to be real."));
+    }
+    Ok(SecretString::new(raw))
+}
+
+/// Validates a pasted SerpAPI key after stripping accidental edge whitespace, zero-width chars,
+/// and matching wrapping quotes.
+pub fn validate_serpapi_api_key_input(raw: &str) -> Result<SecretString, KeyProblem> {
+    let mut normalized = normalize_pasted_key(raw);
+    let result = validate_serpapi_api_key(&normalized);
+    SecretString::zeroize_string(&mut normalized);
+    result
+}
+
+/// Encrypts the SerpAPI key in `vault.dat`.
+pub fn store_serpapi_key(key: &SecretString) -> Result<(), String> {
+    store_key_in(VaultKeySlot::SerpApi, key)
+}
+
+/// Reads the SerpAPI key back out of `vault.dat`; `Ok(None)` when absent or locked.
+pub fn load_serpapi_key() -> Result<Option<SecretString>, String> {
+    load_key_in(VaultKeySlot::SerpApi)
+}
+
+/// Removes the SerpAPI key from `vault.dat`.
+pub fn forget_serpapi_key() -> Result<(), String> {
+    forget_key_in(VaultKeySlot::SerpApi)
+}
+
+/// Whether `vault.dat` holds a SerpAPI key right now (while unlocked).
+pub fn vault_has_serpapi_key() -> bool {
+    vault_has_key_in(VaultKeySlot::SerpApi)
+}
+
+/// The SerpAPI key from `SERPAPI_API_KEY`, when the environment supplies one.
+pub fn serpapi_env_key() -> Option<SecretString> {
+    let raw = std::env::var(SERPAPI_API_KEY_ENV).ok()?;
+    validate_serpapi_api_key_input(&raw).ok()
+}
+
+/// The 32-byte HMAC-SHA256 key that authenticates local chat logs, generated and stored in
+/// `vault.dat` on first use.
+pub(crate) fn chat_log_mac_key() -> Result<Vec<u8>, String> {
+    if cfg!(test) {
+        return Ok(vec![0x5a; CHAT_LOG_MAC_KEY_LEN]);
+    }
+    if let Some(key) = load_chat_log_mac_key()? {
+        return Ok(key);
+    }
+    store_fresh_chat_log_mac_key()
+}
+
+/// Replaces the chat log HMAC key with a fresh CSPRNG key, so every older log stops verifying.
+pub(crate) fn rotate_chat_log_mac_key() -> Result<(), String> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    forget_chat_log_mac_key()?;
+    store_fresh_chat_log_mac_key().map(|_| ())
+}
+
+/// Removes the chat log HMAC key from `vault.dat`.
+pub(crate) fn forget_chat_log_mac_key() -> Result<(), String> {
+    forget_key_in(VaultKeySlot::ChatLogMac)
+}
+
+fn load_chat_log_mac_key() -> Result<Option<Vec<u8>>, String> {
+    let Some(mut encoded) = vault_ready().get_slot(VaultKeySlot::ChatLogMac)? else {
+        return Ok(None);
+    };
+    let decoded = crate::base64_util::decode(encoded.trim(), 1024);
+    crate::win32::wipe_string(&mut encoded);
+    let Some(mut plain) = decoded else {
+        return Err("the stored chat log integrity key is malformed".into());
+    };
+    if plain.len() != CHAT_LOG_MAC_KEY_LEN {
+        crate::win32::wipe_bytes(&mut plain);
+        return Err("the stored chat log integrity key has the wrong length".into());
+    }
+    Ok(Some(plain))
+}
+
+fn store_fresh_chat_log_mac_key() -> Result<Vec<u8>, String> {
+    let mut key = vec![0u8; CHAT_LOG_MAC_KEY_LEN];
+    crate::win32::random_bytes(&mut key)?;
+    let mut encoded = crate::base64_util::encode(&key);
+    let res = vault_ready().set_slot(VaultKeySlot::ChatLogMac, &encoded);
+    crate::win32::wipe_string(&mut encoded);
+    match res {
+        Ok(()) => Ok(key),
+        Err(error) => {
+            crate::win32::wipe_bytes(&mut key);
+            Err(error)
+        }
+    }
+}
+
+/// Returns a [`TurnSecretVault`] populated with all currently active, unlocked secrets.
+pub fn active_turn_secret_vault(extra: &[SecretString]) -> TurnSecretVault {
+    let mut values: Vec<String> = Vec::new();
+    for secret in extra {
+        if !secret.is_empty() {
+            values.push(secret.expose().to_string());
+        }
+    }
+    if !cfg!(test) {
+        for slot in [
+            VaultKeySlot::Claude,
+            VaultKeySlot::Google,
+            VaultKeySlot::CommandCode,
+            VaultKeySlot::UmaMoe,
+            VaultKeySlot::SerpApi,
+        ] {
+            if let Ok(Some(val)) = crate::secret_vault::vault().get_slot(slot)
+                && !val.is_empty()
+            {
+                values.push(val);
+            }
+        }
+    }
+    for env_name in [
+        "ANTHROPIC_API_KEY",
+        "GOOGLE_API_KEY",
+        "GEMINI_API_KEY",
+        "COMMAND_CODE_API_KEY",
+        UMA_MOE_API_KEY_ENV,
+        SERPAPI_API_KEY_ENV,
+    ] {
+        if let Ok(val) = std::env::var(env_name)
+            && !val.trim().is_empty()
+        {
+            values.push(val);
+        }
+    }
+    let vault = TurnSecretVault::from_secrets(values.iter().map(String::as_str));
+    for mut v in values {
+        crate::win32::wipe_string(&mut v);
+    }
+    vault
 }
 
 /// The outcome of looking for the key on startup.
@@ -454,18 +979,219 @@ const TRAINER_PLACEHOLDER: &str = "[TRAINER]";
 /// Credential prefixes worth looking for, longest first, with the shortest run that still counts
 /// as a secret after the prefix. Anthropic's `sk-ant-` comes before the OpenAI-style `sk-` so a
 /// key is matched whole; a short word like `sk-learn` never reaches its minimum run.
-const SECRET_PREFIXES: [(&str, usize); 8] = [
+const SECRET_PREFIXES: [(&str, usize); 19] = [
     ("sk-ant-", 12),
     ("github_pat_", 20),
+    ("GOCSPX-", 16),
+    ("nvapi-", 16),
+    ("whsec_", 16),
     ("ghp_", 16),
     ("gho_", 16),
     ("ghu_", 16),
     ("ghs_", 16),
+    ("gsk_", 16),
+    ("pypi-", 16),
+    ("ya29.", 16),
+    ("npm_", 16),
+    ("hf_", 16),
+    ("cc-", 16),
+    ("oc-", 16),
     ("sk-", 20),
     ("AKIA", 12),
+    ("AIza", 12),
 ];
+/// Minimum secret length included in [`TurnSecretVault`] and [`StreamingRedactor`].
+const MIN_REDACTABLE_SECRET_LEN: usize = 6;
 /// The shortest run after `Bearer ` that counts as a token.
 const BEARER_MIN: usize = 12;
+
+/// Precomputed raw, URL-encoded, standard Base64, and URL-safe Base64 needles for active secrets.
+pub struct TurnSecretVault {
+    needles: Vec<String>,
+}
+
+impl TurnSecretVault {
+    pub fn from_secrets<I, S>(secrets: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut needles = Vec::new();
+        for secret in secrets {
+            expand_secret_needles(secret.as_ref(), &mut needles);
+        }
+        // Replace longer encoded variants before shorter raw values to avoid partial masking.
+        needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
+        Self { needles }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.needles.is_empty()
+    }
+
+    pub fn redact(&self, text: &str) -> String {
+        if self.needles.is_empty() || text.is_empty() {
+            return text.to_string();
+        }
+        let mut out = text.to_string();
+        for needle in &self.needles {
+            if out.contains(needle.as_str()) {
+                out = out.replace(needle.as_str(), REDACTED);
+            }
+        }
+        out
+    }
+}
+
+impl Clone for TurnSecretVault {
+    fn clone(&self) -> Self {
+        Self {
+            needles: self.needles.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for TurnSecretVault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnSecretVault")
+            .field("needle_count", &self.needles.len())
+            .finish()
+    }
+}
+
+impl Drop for TurnSecretVault {
+    fn drop(&mut self) {
+        for needle in &mut self.needles {
+            crate::win32::wipe_string(needle);
+        }
+    }
+}
+
+fn expand_secret_needles(raw: &str, out: &mut Vec<String>) {
+    let trimmed = raw.trim();
+    if trimmed.len() < MIN_REDACTABLE_SECRET_LEN {
+        return;
+    }
+    push_needle(out, trimmed.to_string());
+    let url_encoded = url_encode_simple(trimmed);
+    if url_encoded != trimmed {
+        push_needle(out, url_encoded);
+    }
+    let std_b64 = crate::base64_util::encode(trimmed.as_bytes());
+    let std_unpadded = std_b64.trim_end_matches('=').to_string();
+    push_needle(out, std_b64);
+    push_needle(out, std_unpadded);
+    let url_b64 = crate::base64_util::encode_url_safe(trimmed.as_bytes());
+    let url_unpadded = url_b64.trim_end_matches('=').to_string();
+    push_needle(out, url_b64);
+    push_needle(out, url_unpadded);
+}
+
+fn push_needle(out: &mut Vec<String>, needle: String) {
+    if needle.len() >= MIN_REDACTABLE_SECRET_LEN && !out.iter().any(|existing| existing == &needle)
+    {
+        out.push(needle);
+    }
+}
+
+fn url_encode_simple(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(char::from_digit((byte >> 4) as u32, 16).unwrap_or('0').to_ascii_uppercase());
+            out.push(char::from_digit((byte & 0x0f) as u32, 16).unwrap_or('0').to_ascii_uppercase());
+        }
+    }
+    out
+}
+
+/// UTF-8-safe streaming redactor holding back `max_needle_len - 1` bytes so secrets split
+/// across SSE deltas or pipe chunks are replaced whole without leaking prefixes.
+pub struct StreamingRedactor {
+    needles: Vec<String>,
+    pending: String,
+    holdback: usize,
+}
+
+impl StreamingRedactor {
+    pub fn new(vault: &TurnSecretVault) -> Self {
+        let mut owned: Vec<String> = vault
+            .needles
+            .iter()
+            .filter(|n| n.len() >= MIN_REDACTABLE_SECRET_LEN)
+            .cloned()
+            .collect();
+        owned.sort_by_key(|n| std::cmp::Reverse(n.len()));
+        owned.dedup();
+        let holdback = owned
+            .first()
+            .map(|n| n.len().saturating_sub(1))
+            .unwrap_or(0);
+        Self {
+            needles: owned,
+            pending: String::new(),
+            holdback,
+        }
+    }
+
+    pub fn push(&mut self, chunk: &str) -> String {
+        if self.needles.is_empty() || chunk.is_empty() {
+            return chunk.to_string();
+        }
+        self.pending.push_str(chunk);
+        self.redact_pending();
+        if self.pending.len() <= self.holdback {
+            return String::new();
+        }
+        let mut cut = self.pending.len() - self.holdback;
+        while cut > 0 && !self.pending.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if cut == 0 {
+            return String::new();
+        }
+        let safe = self.pending[..cut].to_string();
+        self.pending.drain(..cut);
+        safe
+    }
+
+    pub fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        self.redact_pending();
+        std::mem::take(&mut self.pending)
+    }
+
+    fn redact_pending(&mut self) {
+        for needle in &self.needles {
+            if self.pending.contains(needle.as_str()) {
+                self.pending = self.pending.replace(needle.as_str(), REDACTED);
+            }
+        }
+    }
+}
+
+impl Drop for StreamingRedactor {
+    fn drop(&mut self) {
+        crate::win32::wipe_string(&mut self.pending);
+        for needle in &mut self.needles {
+            crate::win32::wipe_string(needle);
+        }
+    }
+}
+
+/// Applies both active-secret redaction and static credential pattern scrubbing.
+pub fn redact_with_active_secrets(text: &str, vault: &TurnSecretVault) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let stage1 = vault.redact(text);
+    redact_secrets(&stage1)
+}
 
 /// Every credential-shaped run in `text` replaced with `[REDACTED_SECRET]`: Anthropic and
 /// OpenAI-style keys, GitHub tokens, AWS access key ids, `Bearer` tokens, `x-api-key` values and
@@ -525,6 +1251,61 @@ fn secret_end(b: &[u8], i: usize) -> Option<usize> {
             if end > k {
                 return Some(end);
             }
+        }
+    }
+    // Scrub `api_key=<value>` and `key=<value>` query parameters (e.g., SerpAPI URLs).
+    const QUERY_API_KEY: &[u8] = b"api_key=";
+    if b.len() >= i + QUERY_API_KEY.len()
+        && b[i..i + QUERY_API_KEY.len()].eq_ignore_ascii_case(QUERY_API_KEY)
+        && (i == 0 || matches!(b[i - 1], b'?' | b'&' | b' ' | b'\t' | b'"' | b'\'' | b'('))
+    {
+        let start = i + QUERY_API_KEY.len();
+        let end = token_run(b, start);
+        if end - start >= 8 {
+            return Some(end);
+        }
+    }
+    const QUERY_KEY: &[u8] = b"key=";
+    if b.len() >= i + QUERY_KEY.len()
+        && b[i..i + QUERY_KEY.len()].eq_ignore_ascii_case(QUERY_KEY)
+        && (i == 0 || matches!(b[i - 1], b'?' | b'&'))
+    {
+        let start = i + QUERY_KEY.len();
+        let end = token_run(b, start);
+        if end - start >= 12 {
+            return Some(end);
+        }
+    }
+    // Scrub JSON `"key": "<value>"` assignments containing long token values.
+    const JSON_KEY: &[u8] = b"\"key\"";
+    if b.len() >= i + JSON_KEY.len() && b[i..i + JSON_KEY.len()].eq_ignore_ascii_case(JSON_KEY) {
+        let mut k = skip_spaces(b, i + JSON_KEY.len());
+        if b.get(k) == Some(&b':') {
+            k = skip_spaces(b, k + 1);
+            if b.get(k) == Some(&b'"') {
+                let start = k + 1;
+                let end = token_run(b, start);
+                if end - start >= 16 && b.get(end) == Some(&b'"') {
+                    return Some(end);
+                }
+            }
+        }
+    }
+    // Scrub URL userinfo credentials (`https://user:pass@host`).
+    const SCHEME: &[u8] = b"://";
+    if b.len() >= i + SCHEME.len() && &b[i..i + SCHEME.len()] == SCHEME {
+        let mut k = i + SCHEME.len();
+        let mut saw_colon = false;
+        while k < b.len() && !matches!(b[k], b'/' | b'?' | b'#' | b' ' | b'\t' | b'\r' | b'\n') {
+            if b[k] == b':' {
+                saw_colon = true;
+            } else if b[k] == b'@' {
+                if saw_colon && k > i + SCHEME.len() {
+                    return Some(k);
+                }
+                break;
+            }
+            k += 1;
         }
     }
     None
@@ -655,7 +1436,9 @@ impl PrivacyOptions {
         Self {
             secrets: redact_cloud_secrets(),
             local_paths: redact_local_paths(),
-            trainer_name: hide.then(|| trainer_name()).filter(|n| !n.trim().is_empty()),
+            trainer_name: hide
+                .then(|| trainer_name())
+                .filter(|n| !n.trim().is_empty()),
         }
     }
 
@@ -874,16 +1657,47 @@ impl WinHttpCancelHandle {
 // ---------------------------------------------------------------------------
 // The WinHTTP transport.
 
-/// One request to `api.anthropic.com`.
+/// The only hosts the WinHTTP transport will connect to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderHost {
+    /// `api.anthropic.com` (Claude API).
+    Anthropic,
+    /// `generativelanguage.googleapis.com` (Google Gemini API).
+    Google,
+    /// `api.commandcode.ai` (Command Code Provider API).
+    CommandCode,
+    /// `uma.moe` (versioned resources and optional API).
+    UmaMoe,
+    /// `serpapi.com` (opt-in third-party web search).
+    SerpApi,
+}
+
+impl ProviderHost {
+    fn host_name(self) -> &'static str {
+        match self {
+            ProviderHost::Anthropic => API_HOST,
+            ProviderHost::Google => GOOGLE_API_HOST,
+            ProviderHost::CommandCode => COMMANDCODE_API_HOST,
+            ProviderHost::UmaMoe => UMA_MOE_HOST,
+            ProviderHost::SerpApi => SERPAPI_HOST,
+        }
+    }
+}
+
+/// One request to an allowlisted provider host.
 pub struct Request {
-    /// `/v1/messages` or `/v1/models`.
-    pub path: &'static str,
+    /// Which host this request goes to; the port is always 443 and TLS is mandatory.
+    pub host: ProviderHost,
+    /// `/v1/messages` or `/v1/models`, or the per-model Gemini path.
+    pub path: String,
     /// The JSON body; `None` makes it a `GET`.
     pub body: Option<String>,
     /// The secret, in the header its kind calls for.
     pub auth: AuthKind,
     /// The `anthropic-beta` values this request needs.
     pub betas: Vec<&'static str>,
+    /// Optional extra headers (e.g. `CommandCode-Session-Id`), validated against CR/LF/NUL.
+    pub extra_headers: Vec<(String, String)>,
 }
 
 /// Which header the secret travels in.
@@ -892,6 +1706,17 @@ pub enum AuthKind {
     ApiKey(SecretString),
     /// `authorization: Bearer` for an OAuth token.
     Bearer(SecretString),
+    /// `x-goog-api-key` for a Google AI key; never placed in the URL.
+    GoogleApiKey(SecretString),
+    /// Command Code Provider API key (`Bearer`, plus `x-api-key` & `anthropic-version` on `/messages`).
+    CommandCode {
+        key: SecretString,
+        anthropic_wire: bool,
+    },
+    /// `X-API-Key` for the optional uma.moe API key; never placed in the URL.
+    UmaMoeApiKey(SecretString),
+    /// No credential at all, for public versioned resources.
+    None,
 }
 
 impl std::fmt::Debug for Request {
@@ -937,7 +1762,7 @@ pub fn stream(
     mut on_data: impl FnMut(&str),
 ) -> Result<(Response, String), String> {
     let session = Session::open()?;
-    let connection = session.connect()?;
+    let connection = session.connect(request.host)?;
     let mut sent = connection.send(&request, cancel)?;
     let status = sent.status;
     let tls = sent.tls.clone();
@@ -981,6 +1806,428 @@ pub fn stream(
     drop(sent);
     cancel.detach();
     Ok((Response { status, tls }, error_body))
+}
+
+/// Sends one request and reads the whole response body (bounded), for JSON endpoints such as
+/// Google's model list. Same host allowlist, TLS policy and in-memory header wipe as `stream`.
+pub fn fetch(request: Request, cancel: &WinHttpCancelHandle) -> Result<(Response, String), String> {
+    const MAX_FETCH_BODY: usize = 2 * 1024 * 1024;
+    let (response, body) = fetch_bytes(request, cancel, MAX_FETCH_BODY)?;
+    Ok((response, String::from_utf8_lossy(&body).into_owned()))
+}
+
+/// Sends one request and reads the raw response bytes (bounded by `max_body`). Used for public
+/// gzipped uma.moe resources where lossy UTF-8 conversion would corrupt the stream.
+pub fn fetch_bytes(
+    request: Request,
+    cancel: &WinHttpCancelHandle,
+    max_body: usize,
+) -> Result<(Response, Vec<u8>), String> {
+    let session = Session::open()?;
+    let connection = session.connect(request.host)?;
+    let mut sent = connection.send(&request, cancel)?;
+    let status = sent.status;
+    let tls = sent.tls.clone();
+    let mut body: Vec<u8> = Vec::new();
+    let mut raw = vec![0u8; READ_CHUNK];
+    loop {
+        if cancel.is_cancelled() {
+            return Err(t!("Stopped.").to_string());
+        }
+        match sent.read(&mut raw) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = max_body.saturating_sub(body.len());
+                if room > 0 {
+                    body.extend_from_slice(&raw[..n.min(room)]);
+                }
+            }
+            Err(e) => {
+                if cancel.is_cancelled() {
+                    return Err(t!("Stopped.").to_string());
+                }
+                return Err(e);
+            }
+        }
+    }
+    drop(sent);
+    cancel.detach();
+    Ok((Response { status, tls }, body))
+}
+
+/// The outcome of checking a Google AI key against the model-list endpoint.
+pub struct GoogleVerify {
+    /// What the socket negotiated, when a handshake happened at all.
+    pub tls: TlsInfo,
+    /// Every model object the key may list, with its display name, description, supported
+    /// methods and token limits; empty when the check failed.
+    pub models: Vec<DiscoveredGoogleModel>,
+    /// The one-line result shown under the button (translated at the call site).
+    pub detail: String,
+    /// Whether the key or connection was refused.
+    pub failed: bool,
+}
+
+/// One model object from `GET /v1beta/models`, with the fields the Settings directory shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiscoveredGoogleModel {
+    /// The model ID with the `models/` prefix stripped.
+    pub id: String,
+    pub display_name: String,
+    pub description: String,
+    /// `supportedGenerationMethods` as reported by the API.
+    pub supported_methods: Vec<String>,
+    pub input_token_limit: Option<u64>,
+    pub output_token_limit: Option<u64>,
+}
+
+impl DiscoveredGoogleModel {
+    /// Whether the API says the model supports `method` (e.g. `generateContent`).
+    pub fn supports(&self, method: &str) -> bool {
+        self.supported_methods.iter().any(|m| m == method)
+    }
+}
+
+/// The most `/v1beta/models` pages `verify_google_key` walks.
+const GOOGLE_MODEL_PAGES: usize = 5;
+/// The page size asked of `/v1beta/models` so a single request can return the whole list.
+const GOOGLE_MODEL_PAGE_SIZE: usize = 1000;
+/// A `nextPageToken` longer than this is treated as malformed.
+const MAX_PAGE_TOKEN_LEN: usize = 1024;
+
+/// Runs `GET /v1beta/models?pageSize=1000` (following `nextPageToken`, capped at
+/// [`GOOGLE_MODEL_PAGES`] pages) with the key in the `x-goog-api-key` header: it proves the key
+/// works and reports the negotiated TLS plus every model the key can list, without spending
+/// tokens.
+pub fn verify_google_key(key: &SecretString) -> GoogleVerify {
+    let cancel = WinHttpCancelHandle::default();
+    let mut models: Vec<DiscoveredGoogleModel> = Vec::new();
+    let mut page_token: Option<String> = None;
+    let mut tls = TlsInfo::default();
+    for _ in 0..GOOGLE_MODEL_PAGES {
+        let path = match &page_token {
+            None => format!("{PATH_GOOGLE_MODELS}?pageSize={GOOGLE_MODEL_PAGE_SIZE}"),
+            Some(token) => {
+                format!("{PATH_GOOGLE_MODELS}?pageSize={GOOGLE_MODEL_PAGE_SIZE}&pageToken={token}")
+            }
+        };
+        let request = Request {
+            host: ProviderHost::Google,
+            path,
+            body: None,
+            auth: AuthKind::GoogleApiKey(key.clone()),
+            betas: Vec::new(),
+            extra_headers: Vec::new(),
+        };
+        match fetch(request, &cancel) {
+            Ok((response, body)) if response.ok() => {
+                tls = response.tls;
+                let (page_models, next) = google_models_page(&body);
+                models.extend(page_models);
+                match next {
+                    Some(token) => page_token = Some(token),
+                    None => break,
+                }
+            }
+            Ok((response, body)) => {
+                let message = serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .and_then(|v| v["error"]["message"].as_str().map(String::from))
+                    .map(|m| redact_secrets(&m))
+                    .unwrap_or_else(|| t!("the key was refused").into());
+                return GoogleVerify {
+                    tls: response.tls,
+                    models: Vec::new(),
+                    detail: tf!("✖ {} ({})", message, response.status),
+                    failed: true,
+                };
+            }
+            Err(e) => {
+                return GoogleVerify {
+                    tls: TlsInfo::default(),
+                    models: Vec::new(),
+                    detail: format!("✖ {e}"),
+                    failed: true,
+                };
+            }
+        }
+    }
+    let detail = tf!(
+        "✔ Verified · {} · {} models available",
+        tls.summary(t!(tls.route())),
+        models.len()
+    );
+    GoogleVerify {
+        tls,
+        models,
+        detail,
+        failed: false,
+    }
+}
+
+/// Outcome of `GET /account.json` on `serpapi.com` (consumes zero search credits).
+#[derive(Clone, Debug)]
+pub struct SerpApiVerify {
+    pub tls: TlsInfo,
+    pub detail: String,
+    pub failed: bool,
+}
+
+/// Executes a GET request against `serpapi.com`, appending `api_key=...` strictly inside this
+/// private builder right before HTTPS dispatch so the key never enters caller logs or `Debug`.
+pub fn serpapi_get(
+    path_without_key: &str,
+    key: &SecretString,
+    cancel: &WinHttpCancelHandle,
+) -> Result<(Response, String), String> {
+    let sep = if path_without_key.contains('?') { '&' } else { '?' };
+    let mut path = format!("{path_without_key}{sep}api_key={}", key.expose());
+    let request = Request {
+        host: ProviderHost::SerpApi,
+        path: std::mem::take(&mut path),
+        body: None,
+        auth: AuthKind::None,
+        betas: Vec::new(),
+        extra_headers: Vec::new(),
+    };
+    let res = fetch(request, cancel);
+    SecretString::zeroize_string(&mut path);
+    res.map_err(|e| redact_secrets(&e))
+}
+
+/// Checks a SerpAPI key via `GET /account.json` (zero search credits consumed).
+pub fn verify_serpapi_key(key: &SecretString) -> SerpApiVerify {
+    let cancel = WinHttpCancelHandle::default();
+    match serpapi_get("/account.json", key, &cancel) {
+        Ok((response, body)) if response.ok() => {
+            let parsed = serde_json::from_str::<Value>(&body).ok();
+            let plan = parsed
+                .as_ref()
+                .and_then(|v| v["plan_name"].as_str())
+                .unwrap_or("API");
+            let left = parsed
+                .as_ref()
+                .and_then(|v| v["total_searches_left"].as_u64());
+            let detail = match left {
+                Some(n) => tf!(
+                    "✔ Verified · {} · {} · {} searches left",
+                    response.tls.summary(t!(response.tls.route())),
+                    plan,
+                    n
+                ),
+                None => tf!(
+                    "✔ Verified · {} · {}",
+                    response.tls.summary(t!(response.tls.route())),
+                    plan
+                ),
+            };
+            SerpApiVerify {
+                tls: response.tls,
+                detail,
+                failed: false,
+            }
+        }
+        Ok((response, body)) => {
+            let message = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(String::from))
+                .map(|m| redact_secrets(&m))
+                .unwrap_or_else(|| t!("the key was refused").into());
+            SerpApiVerify {
+                tls: response.tls,
+                detail: tf!("✖ {} ({})", message, response.status),
+                failed: true,
+            }
+        }
+        Err(e) => SerpApiVerify {
+            tls: TlsInfo::default(),
+            detail: format!("✖ {}", redact_secrets(&e)),
+            failed: true,
+        },
+    }
+}
+
+/// One model entry returned by Command Code `GET /provider/v1/models`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommandCodeModelInfo {
+    pub id: String,
+    pub name: String,
+    pub owned_by: String,
+    pub context_length: Option<u64>,
+    pub supported_endpoints: Vec<String>,
+}
+
+/// Outcome of verifying a Command Code API key via `GET /provider/v1/models`.
+pub struct CommandCodeVerify {
+    pub tls: TlsInfo,
+    pub models: Vec<CommandCodeModelInfo>,
+    pub detail: String,
+    pub failed: bool,
+}
+
+/// Parses a Command Code `GET /provider/v1/models` JSON response.
+pub fn parse_commandcode_models(body: &str) -> Vec<CommandCodeModelInfo> {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let Some(items) = value["data"].as_array() else {
+        return Vec::new();
+    };
+    let mut models = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(id) = item["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let name = item["name"]
+            .as_str()
+            .or_else(|| item["display_name"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let owned_by = item["owned_by"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let context_length = item["context_length"]
+            .as_u64()
+            .or_else(|| item["max_context_length"].as_u64())
+            .or_else(|| item["context_window"].as_u64())
+            .or_else(|| item["max_model_len"].as_u64());
+        let supported_endpoints = item["supported_endpoints"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        models.push(CommandCodeModelInfo {
+            id: id.to_string(),
+            name,
+            owned_by,
+            context_length,
+            supported_endpoints,
+        });
+    }
+    models
+}
+
+/// Checks a Command Code API key via `GET /provider/v1/models` (costs zero chat tokens).
+pub fn verify_commandcode_key(key: &SecretString) -> CommandCodeVerify {
+    let cancel = WinHttpCancelHandle::default();
+    let request = Request {
+        host: ProviderHost::CommandCode,
+        path: PATH_COMMANDCODE_MODELS.to_string(),
+        body: None,
+        auth: AuthKind::CommandCode {
+            key: key.clone(),
+            anthropic_wire: false,
+        },
+        betas: Vec::new(),
+        extra_headers: Vec::new(),
+    };
+    match fetch(request, &cancel) {
+        Ok((response, body)) if response.ok() => {
+            let models = parse_commandcode_models(&body);
+            let detail = tf!(
+                "✔ Verified · {} · {} models available",
+                response.tls.summary(t!(response.tls.route())),
+                models.len()
+            );
+            CommandCodeVerify {
+                tls: response.tls,
+                models,
+                detail,
+                failed: false,
+            }
+        }
+        Ok((response, body)) => {
+            let message = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| {
+                    v["error"]["message"]
+                        .as_str()
+                        .or_else(|| v["error"].as_str())
+                        .or_else(|| v["message"].as_str())
+                        .map(String::from)
+                })
+                .map(|m| redact_secrets(&m))
+                .unwrap_or_else(|| t!("the key was refused").into());
+            CommandCodeVerify {
+                tls: response.tls,
+                models: Vec::new(),
+                detail: tf!("✖ {} ({})", message, response.status),
+                failed: true,
+            }
+        }
+        Err(e) => CommandCodeVerify {
+            tls: TlsInfo::default(),
+            models: Vec::new(),
+            detail: format!("✖ {}", redact_secrets(&e)),
+            failed: true,
+        },
+    }
+}
+
+/// The models and the next-page token from one `/v1beta/models` JSON response.
+fn google_models_page(body: &str) -> (Vec<DiscoveredGoogleModel>, Option<String>) {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return (Vec::new(), None);
+    };
+    let models = value["models"]
+        .as_array()
+        .map(|list| list.iter().filter_map(discovered_model).collect())
+        .unwrap_or_default();
+    let next = value["nextPageToken"]
+        .as_str()
+        .filter(|token| url_safe_page_token(token))
+        .map(str::to_string);
+    (models, next)
+}
+
+/// Parses one model object; an entry without a name is skipped.
+fn discovered_model(model: &Value) -> Option<DiscoveredGoogleModel> {
+    let name = model["name"].as_str()?;
+    let id = name.strip_prefix("models/").unwrap_or(name).trim();
+    if id.is_empty() {
+        return None;
+    }
+    let supported_methods = model["supportedGenerationMethods"]
+        .as_array()
+        .map(|methods| {
+            methods
+                .iter()
+                .filter_map(|m| m.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(DiscoveredGoogleModel {
+        id: id.to_string(),
+        display_name: model["displayName"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        description: model["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        supported_methods,
+        input_token_limit: model["inputTokenLimit"].as_u64(),
+        output_token_limit: model["outputTokenLimit"].as_u64(),
+    })
+}
+
+/// A `nextPageToken` is only used in the query string when it needs no escaping.
+fn url_safe_page_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= MAX_PAGE_TOKEN_LEN
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
 }
 
 /// A WinHTTP handle, closed on drop so a panic cannot leak it.
@@ -1033,13 +2280,15 @@ impl Session {
             return Err(winhttp_error("WinHttpOpen"));
         }
         let handle = Handle(raw);
-        if api.set_u32(handle.get(), winhttp::OPTION_SECURE_PROTOCOLS, SECURE_PROTOCOLS_TLS12_13)
-            && api.set_u32(
-                handle.get(),
-                winhttp::OPTION_SECURE_PROTOCOLS,
-                SECURE_PROTOCOLS_TLS12_13,
-            )
-        {
+        if api.set_u32(
+            handle.get(),
+            winhttp::OPTION_SECURE_PROTOCOLS,
+            SECURE_PROTOCOLS_TLS12_13,
+        ) && api.set_u32(
+            handle.get(),
+            winhttp::OPTION_SECURE_PROTOCOLS,
+            SECURE_PROTOCOLS_TLS12_13,
+        ) {
         } else if !api.set_u32(
             handle.get(),
             winhttp::OPTION_SECURE_PROTOCOLS,
@@ -1050,13 +2299,21 @@ impl Session {
                     .to_string(),
             );
         }
-        api.set_u32(handle.get(), winhttp::OPTION_REDIRECT_POLICY, REDIRECT_POLICY_NEVER);
+        api.set_u32(
+            handle.get(),
+            winhttp::OPTION_REDIRECT_POLICY,
+            REDIRECT_POLICY_NEVER,
+        );
         api.set_u32(
             handle.get(),
             winhttp::OPTION_DISABLE_FEATURE,
             DISABLE_COOKIES_AND_REDIRECTS,
         );
-        api.set_u32(handle.get(), winhttp::OPTION_AUTOLOGON_POLICY, AUTOLOGON_HIGH);
+        api.set_u32(
+            handle.get(),
+            winhttp::OPTION_AUTOLOGON_POLICY,
+            AUTOLOGON_HIGH,
+        );
         if strict_revocation() {
             api.set_u32(
                 handle.get(),
@@ -1077,9 +2334,9 @@ impl Session {
         Ok(Self { handle })
     }
 
-    fn connect(&self) -> Result<Connection, String> {
+    fn connect(&self, host: ProviderHost) -> Result<Connection, String> {
         let api = winhttp::api()?;
-        let host = win_wide(API_HOST);
+        let host = win_wide(host.host_name());
         let raw = unsafe { (api.connect)(self.handle.get(), host.as_ptr(), API_PORT, 0) };
         if raw == 0 {
             return Err(winhttp_error("WinHttpConnect"));
@@ -1090,7 +2347,7 @@ impl Session {
     }
 }
 
-/// One connection to `api.anthropic.com:443`, and one request on it.
+/// One connection to an allowlisted provider host on port 443, and one request on it.
 struct Connection {
     handle: Handle,
 }
@@ -1126,8 +2383,12 @@ impl Sent {
 impl Connection {
     fn send(&self, request: &Request, cancel: &WinHttpCancelHandle) -> Result<Sent, String> {
         let api = winhttp::api()?;
-        let path = win_wide(request.path);
-        let verb = win_wide(if request.body.is_some() { "POST" } else { "GET" });
+        let path = win_wide(&request.path);
+        let verb = win_wide(if request.body.is_some() {
+            "POST"
+        } else {
+            "GET"
+        });
         let raw = unsafe {
             (api.open_request)(
                 self.handle.get(),
@@ -1209,20 +2470,54 @@ impl Connection {
 /// The caller sends this buffer and then [`wipe`]s it, so the key lives in a second buffer only
 /// for the duration of one `WinHttpSendRequest` call.
 fn header_block(request: &Request) -> Vec<u16> {
-    let mut lines: Vec<String> = vec![
-        "content-type: application/json".to_string(),
-        format!("anthropic-version: {ANTHROPIC_VERSION}"),
-    ];
+    let mut lines: Vec<String> = vec!["content-type: application/json".to_string()];
     let mut betas: Vec<&str> = request.betas.clone();
     match &request.auth {
-        AuthKind::ApiKey(key) => lines.push(format!("x-api-key: {}", key.expose())),
+        AuthKind::GoogleApiKey(key) => {
+            lines.push(format!("x-goog-api-key: {}", key.expose()));
+        }
+        AuthKind::CommandCode {
+            key,
+            anthropic_wire,
+        } => {
+            lines.push(format!("authorization: Bearer {}", key.expose()));
+            if *anthropic_wire {
+                lines.push(format!("anthropic-version: {ANTHROPIC_VERSION}"));
+                lines.push(format!("x-api-key: {}", key.expose()));
+                if !betas.is_empty() {
+                    lines.push(format!("anthropic-beta: {}", dedup_join(&betas)));
+                }
+            }
+        }
+        AuthKind::UmaMoeApiKey(key) => {
+            lines.push(format!("X-API-Key: {}", key.expose()));
+        }
+        AuthKind::None => {}
+        AuthKind::ApiKey(key) => {
+            lines.push(format!("anthropic-version: {ANTHROPIC_VERSION}"));
+            lines.push(format!("x-api-key: {}", key.expose()));
+            if !betas.is_empty() {
+                lines.push(format!("anthropic-beta: {}", dedup_join(&betas)));
+            }
+        }
         AuthKind::Bearer(token) => {
+            lines.push(format!("anthropic-version: {ANTHROPIC_VERSION}"));
             betas.push(OAUTH_BETA);
             lines.push(format!("authorization: Bearer {}", token.expose()));
+            if !betas.is_empty() {
+                lines.push(format!("anthropic-beta: {}", dedup_join(&betas)));
+            }
         }
     }
-    if !betas.is_empty() {
-        lines.push(format!("anthropic-beta: {}", dedup_join(&betas)));
+    for (name, value) in &request.extra_headers {
+        let valid_name = !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !matches!(b, b':' | b'\r' | b'\n'));
+        let valid_val = !value.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'));
+        if valid_name && valid_val {
+            lines.push(format!("{name}: {value}"));
+        }
     }
     let block = win_wide(&lines.join("\r\n"));
     for line in lines.iter_mut() {
@@ -1353,15 +2648,8 @@ mod winhttp {
     /// `WinHttpSendRequest(handle, headers, headers_length, optional, optional_length,
     /// total_length, context)`. `WINHTTP_FLAG_SECURE` belongs to `WinHttpOpenRequest`: passing it
     /// here shifts every argument and sends a plain-HTTP request to port 443.
-    type SendFn = unsafe extern "system" fn(
-        usize,
-        *const u16,
-        u32,
-        *mut c_void,
-        u32,
-        u32,
-        usize,
-    ) -> c_int;
+    type SendFn =
+        unsafe extern "system" fn(usize, *const u16, u32, *mut c_void, u32, u32, usize) -> c_int;
     type ReceiveFn = unsafe extern "system" fn(usize, *mut c_void, u32, u32) -> c_int;
     /// `WinHttpQueryHeaders(handle, info_level, name, buffer, buffer_length, index)`. The buffer
     /// type varies with the flag (a `u32` for `QUERY_FLAG_NUMBER`), so it is a plain pointer.
@@ -1556,15 +2844,22 @@ mod tests {
         let dump = format!(
             "{:?}",
             Request {
-                path: PATH_MESSAGES,
+                host: ProviderHost::Anthropic,
+                path: PATH_MESSAGES.to_string(),
                 body: None,
                 auth: AuthKind::ApiKey(SecretString::new(&key)),
                 betas: Vec::new(),
+                extra_headers: Vec::new(),
             }
         );
-        assert!(!dump.contains(&key), "a request's debug dump leaked the key");
-        assert!(secret.masked_hint().ends_with(&key[key.len() - 4..]));
-        assert!(!secret.masked_hint().contains(&key[8..12]));
+        assert!(
+            !dump.contains(&key),
+            "a request's debug dump leaked the key"
+        );
+        let hint = secret.masked_hint();
+        assert!(hint.starts_with("••••"));
+        assert!(hint.ends_with(&key[key.len() - 3..]));
+        assert!(!hint.contains("sk-ant"));
     }
 
     /// Keys that would inject a header or cannot be real are refused before they are stored.
@@ -1578,6 +2873,54 @@ mod tests {
         assert!(validate_claude_api_key("sk-ant-short").is_err());
         assert!(validate_claude_api_key("no-prefix-0123456789012345678901").is_err());
         assert!(validate_claude_api_key(&key).is_ok());
+    }
+
+    /// A Google AI key shaped like a real one, built at run time.
+    fn sample_google_key() -> String {
+        format!("{GOOGLE_KEY_PREFIX}{}", "SyAbCdEfGhIjKlMnOpQrStUvWxYz0123")
+    }
+
+    /// Google keys follow the same header-injection and shape rules as Anthropic keys.
+    #[test]
+    fn google_key_validation_rejects_injection() {
+        let key = sample_google_key();
+        assert!(validate_google_api_key("").is_err());
+        assert!(validate_google_api_key(&format!("{key}\r\nx-evil: 1")).is_err());
+        assert!(validate_google_api_key(&format!("{key} trailing")).is_err());
+        assert!(validate_google_api_key(&format!("{key} ")).is_err());
+        assert!(validate_google_api_key(&format!(" {key}")).is_err());
+        assert!(validate_google_api_key("AIza-không-ascii-01234567890123456").is_err());
+        assert!(validate_google_api_key("AIza short key with spaces 0123456789").is_err());
+        assert!(validate_google_api_key("AIza12345").is_err());
+        assert!(
+            validate_google_api_key(&format!("AIza{}", "a".repeat(GOOGLE_KEY_MAX_LEN))).is_err()
+        );
+        assert!(validate_google_api_key(concat!("sk-", "ant-api03-012345678901234567890")).is_err());
+        assert!(validate_google_api_key(&key).is_ok());
+    }
+
+    #[test]
+    fn pasted_key_normalization_strips_edges_but_keeps_interior_checks() {
+        let google = sample_google_key();
+        let claude = sample_key();
+
+        assert_eq!(normalize_pasted_key(&format!("  {google}\r\n")), google);
+        assert_eq!(
+            normalize_pasted_key(&format!("\u{FEFF}\"{google}\"\u{200B}\n")),
+            google
+        );
+        assert_eq!(
+            normalize_pasted_key(&format!(" '{claude}' \t")),
+            claude
+        );
+        assert!(validate_google_api_key_input(&format!(" \u{FEFF}\"{google}\" \r\n")).is_ok());
+        assert!(validate_claude_api_key_input(&format!("  '{claude}'\n")).is_ok());
+
+        // Strict validators remain unchanged, and interior injection/spaces stay rejected.
+        assert!(validate_google_api_key(&format!("{google} ")).is_err());
+        assert!(validate_google_api_key_input(&format!("{google}\r\nx-evil: 1")).is_err());
+        assert!(validate_google_api_key_input("AIza short key with spaces 0123456789").is_err());
+        assert!(validate_google_api_key_input("\u{FEFF}\u{200B}   \r\n").is_err());
     }
 
     /// Zeroizing a typed buffer leaves nothing of the key behind.
@@ -1602,33 +2945,104 @@ mod tests {
     fn header_block_is_single_line() {
         let key = SecretString::new(sample_key());
         let block = header_block(&Request {
-            path: PATH_MESSAGES,
+            host: ProviderHost::Anthropic,
+            path: PATH_MESSAGES.to_string(),
             body: None,
             auth: AuthKind::ApiKey(key.clone()),
-            betas: vec!["thinking-display-updates-2026-08-18", "thinking-display-updates-2026-08-18"],
+            betas: vec![
+                "thinking-display-updates-2026-08-18",
+                "thinking-display-updates-2026-08-18",
+            ],
+            extra_headers: Vec::new(),
         });
         let text: String = String::from_utf16_lossy(&block[..block.len().saturating_sub(1)]);
         let lines: Vec<&str> = text.split("\r\n").collect();
-        assert_eq!(lines.iter().filter(|l| l.starts_with("x-api-key:")).count(), 1);
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with("x-api-key:")).count(),
+            1
+        );
         assert!(lines[2].ends_with(key.expose()));
         assert_eq!(
-            lines.iter().filter(|l| l.starts_with("anthropic-beta:")).count(),
+            lines
+                .iter()
+                .filter(|l| l.starts_with("anthropic-beta:"))
+                .count(),
             1,
             "repeated beta names must collapse to one header"
         );
-        assert!(!lines.iter().any(|l| l.len() > 200), "a header line wrapped");
+        assert!(
+            !lines.iter().any(|l| l.len() > 200),
+            "a header line wrapped"
+        );
     }
 
-    /// The token mask never shows the middle of a key.
+    /// Gemini requests carry the key only in `x-goog-api-key`, with no Anthropic headers.
+    #[test]
+    fn google_header_block_uses_x_goog_api_key() {
+        let key = SecretString::new(sample_google_key());
+        let block = header_block(&Request {
+            host: ProviderHost::Google,
+            path: "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse".to_string(),
+            body: Some("{}".to_string()),
+            auth: AuthKind::GoogleApiKey(key.clone()),
+            betas: vec!["ignored-beta"],
+            extra_headers: Vec::new(),
+        });
+        let text: String = String::from_utf16_lossy(&block[..block.len().saturating_sub(1)]);
+        let lines: Vec<&str> = text.split("\r\n").collect();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("x-goog-api-key:"))
+                .count(),
+            1
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == &format!("x-goog-api-key: {}", key.expose()))
+        );
+        assert!(!lines.iter().any(|l| l.starts_with("x-api-key:")));
+        assert!(!lines.iter().any(|l| l.starts_with("anthropic-")));
+        assert_eq!(lines[0], "content-type: application/json");
+    }
+
+    /// The token mask hides the prefix and middle, showing only the last 3 characters.
     #[test]
     fn mask_hides_the_middle() {
         let key = sample_key();
         let hint = SecretString::new(&key).masked_hint();
-        assert!(hint.starts_with("sk-ant-"));
-        assert!(hint.ends_with(&key[key.len() - 4..]));
-        assert_eq!(hint.chars().count(), 12);
-        assert_eq!(hint.len(), 14);
-        assert!(!hint.contains(&key[7..key.len() - 4]));
+        assert!(hint.starts_with("••••"));
+        assert!(!hint.contains("sk-ant"));
+        assert!(hint.ends_with(&key[key.len() - 3..]));
+        assert_eq!(hint.chars().count(), 7);
+        assert!(!hint.contains(&key[7..key.len() - 3]));
+        assert_eq!(SecretString::new("short123").masked_hint(), "••••");
+    }
+
+    #[test]
+    fn turn_secret_vault_and_streaming_redactor_scrub_encodings_and_splits() {
+        let sample_val = "customTokenValue_987654321!";
+        let vault = TurnSecretVault::from_secrets([sample_val]);
+        let url_enc = url_encode_simple(sample_val);
+        let std_b64 = crate::base64_util::encode(sample_val.as_bytes());
+        let url_b64 = crate::base64_util::encode_url_safe(sample_val.as_bytes());
+        let combined = format!("raw={sample_val} url={url_enc} b64={std_b64} ub64={url_b64}");
+        let scrubbed = vault.redact(&combined);
+        for variant in [sample_val, &url_enc, &std_b64, &url_b64] {
+            assert!(!scrubbed.contains(variant), "leaked variant: {scrubbed}");
+        }
+
+        let mut sr = StreamingRedactor::new(&vault);
+        let input = format!("Xin chào bạn {sample_val} hoàn tất!");
+        let mut out = String::new();
+        for ch in input.chars() {
+            let mut buf = [0u8; 4];
+            out.push_str(&sr.push(ch.encode_utf8(&mut buf)));
+        }
+        out.push_str(&sr.finish());
+        assert!(!out.contains(sample_val), "split secret leaked: {out}");
+        assert!(out.contains("Xin chào bạn ") && out.contains(" hoàn tất!"));
     }
 
     /// Every credential shape the privacy filter claims to catch is caught, and ordinary prose
@@ -1636,12 +3050,14 @@ mod tests {
     #[test]
     fn secrets_are_redacted() {
         let anthropic = sample_key();
+        let google = sample_google_key();
         let gh_token = format!("{}_{}", "ghp", "0123456789abcdefghijABCDEFG");
         let aws_key = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
         let bearer = format!("{}{}", "eyJhbGciOiJIUzI1NiJ9.", "payload.sig");
         let sk_live = format!("{}-{}", "sk-live", "0123456789abcdefghijKL");
         let cases = [
             format!("my key is {anthropic} ok"),
+            format!("gemini key {google} here"),
             format!("token {gh_token} here"),
             format!("aws {aws_key} key"),
             format!("Authorization: Bearer {bearer}"),
@@ -1651,6 +3067,7 @@ mod tests {
             let out = redact_secrets(&case);
             assert!(out.contains(REDACTED), "{out}");
             assert!(!out.contains(&anthropic), "{out}");
+            assert!(!out.contains(&google), "{out}");
             assert!(!out.contains("ghp_0123"), "{out}");
             assert!(!out.contains("AKIAIOSFODNN7"), "{out}");
         }
@@ -1680,7 +3097,10 @@ mod tests {
             local_paths: true,
             trainer_name: None,
         };
-        let text = format!(r"note at {}\plans\a.md", std::env::var("USERPROFILE").unwrap_or_default());
+        let text = format!(
+            r"note at {}\plans\a.md",
+            std::env::var("USERPROFILE").unwrap_or_default()
+        );
         let out = scrub_outbound_cloud_text(&text, &opts);
         assert!(out.contains(USER_HOME) || out == text, "{out}");
         assert!(PrivacyOptions::default().is_noop());
@@ -1692,10 +3112,7 @@ mod tests {
     fn hmac_matches_the_rfc_vectors() {
         // RFC 4231 test case 2.
         assert_eq!(
-            hmac_sha256_hex(
-                b"Jefe",
-                b"what do ya want for nothing?"
-            ),
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
         let key = token_key(&"a".repeat(64));
@@ -1704,5 +3121,73 @@ mod tests {
         assert!(ct_eq(b"abc", b"abc"));
         assert!(!ct_eq(b"abc", b"abd"));
         assert!(!ct_eq(b"ab", b"abc"));
+    }
+
+    /// A `/v1beta/models` page keeps every model field the directory shows, plus the next token.
+    #[test]
+    fn google_models_page_parses_fields_and_pagination() {
+        let body = r#"{
+            "models": [
+                {
+                    "name": "models/gemini-4-carbon",
+                    "displayName": "Gemini 4 Carbon",
+                    "description": "Flagship model",
+                    "supportedGenerationMethods": ["generateContent", "countTokens"],
+                    "inputTokenLimit": 1048576,
+                    "outputTokenLimit": 65536,
+                    "unknownField": true
+                },
+                {
+                    "name": "models/gemini-embedding-001",
+                    "supportedGenerationMethods": ["embedContent"]
+                },
+                { "displayName": "no name" }
+            ],
+            "nextPageToken": "abc-123_XYZ"
+        }"#;
+        let (models, next) = google_models_page(body);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gemini-4-carbon");
+        assert_eq!(models[0].display_name, "Gemini 4 Carbon");
+        assert_eq!(models[0].description, "Flagship model");
+        assert!(models[0].supports("generateContent"));
+        assert!(!models[0].supports("embedContent"));
+        assert_eq!(models[0].input_token_limit, Some(1_048_576));
+        assert_eq!(models[0].output_token_limit, Some(65_536));
+        assert_eq!(models[1].id, "gemini-embedding-001");
+        assert_eq!(models[1].display_name, "");
+        assert_eq!(models[1].input_token_limit, None);
+        assert_eq!(next.as_deref(), Some("abc-123_XYZ"));
+    }
+
+    /// Only URL-safe pagination tokens are used, and malformed pages degrade gracefully.
+    #[test]
+    fn google_models_page_rejects_unsafe_tokens() {
+        assert!(url_safe_page_token("abc-123_XYZ.~"));
+        assert!(!url_safe_page_token(""));
+        assert!(!url_safe_page_token("bad&token=1"));
+        assert!(!url_safe_page_token("has space"));
+        assert!(!url_safe_page_token(&"a".repeat(MAX_PAGE_TOKEN_LEN + 1)));
+        assert_eq!(
+            google_models_page(r#"{"models": [], "nextPageToken": "a&b"}"#),
+            (Vec::new(), None)
+        );
+        assert_eq!(google_models_page("not json"), (Vec::new(), None));
+        assert_eq!(google_models_page("{}"), (Vec::new(), None));
+    }
+
+    #[test]
+    fn serpapi_key_validation_and_redaction() {
+        let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(validate_serpapi_api_key(hex).is_ok());
+        assert!(validate_serpapi_api_key_input(&format!("  \"{hex}\"\r\n")).is_ok());
+        assert!(validate_serpapi_api_key("short").is_err());
+        assert!(validate_serpapi_api_key("bad&key=1234567890abcdef").is_err());
+        assert!(validate_serpapi_api_key("has space 1234567890abcdef").is_err());
+
+        let leaked = format!("GET /search.json?q=test&api_key={hex}&num=5 failed");
+        let clean = redact_secrets(&leaked);
+        assert!(!clean.contains(hex));
+        assert!(clean.contains("api_key=[REDACTED_SECRET]"));
     }
 }

@@ -54,7 +54,9 @@ impl FfmpegProbeState {
 
     /// Whether recording can start: a completed probe with a usable encoder.
     pub fn is_ready(&self) -> bool {
-        self.result.as_ref().is_some_and(FfmpegProbeResult::is_ready)
+        self.result
+            .as_ref()
+            .is_some_and(FfmpegProbeResult::is_ready)
     }
 
     /// Starts a probe unless one is already running.
@@ -209,11 +211,7 @@ pub fn record_toggle_button(
 ) -> Option<bool> {
     let p = pal(ui);
     if rec.finalizing {
-        let label = if compact {
-            "⏳"
-        } else {
-            t!("⏳ Saving…")
-        };
+        let label = if compact { "⏳" } else { t!("⏳ Saving…") };
         let btn = egui::Button::new(RichText::new(label).size(9.5).color(p.warn))
             .fill(p.warn.gamma_multiply(0.12))
             .stroke(Stroke::new(1.0, p.warn.gamma_multiply(0.35)))
@@ -452,10 +450,8 @@ pub fn video_params_card_body(
             }
         }
         if rec.active {
-            let stop = egui::Button::new(
-                RichText::new(t!("⏹ Stop")).size(12.0).color(p.bad),
-            )
-            .min_size(vec2(88.0, 22.0));
+            let stop = egui::Button::new(RichText::new(t!("⏹ Stop")).size(12.0).color(p.bad))
+                .min_size(vec2(88.0, 22.0));
             if ui
                 .add(stop)
                 .on_hover_text(t!("Stop recording and save the file"))
@@ -519,8 +515,16 @@ pub fn video_params_card_body(
             ui.label(RichText::new(t!("Frame rate:")).size(11.5).color(p.weak));
             let mut fps = hub.config.fps;
             let options = [
-                (VideoFps::Fps30, t!("30 fps").to_string(), t!("Record at 30 fps")),
-                (VideoFps::Fps60, t!("60 fps").to_string(), t!("Record at 60 fps")),
+                (
+                    VideoFps::Fps30,
+                    t!("30 fps").to_string(),
+                    t!("Record at 30 fps"),
+                ),
+                (
+                    VideoFps::Fps60,
+                    t!("60 fps").to_string(),
+                    t!("Record at 60 fps"),
+                ),
             ];
             crate::ui_util::segmented(ui, &mut fps, &options);
             if fps != hub.config.fps {
@@ -549,8 +553,16 @@ pub fn video_params_card_body(
             ui.label(RichText::new(t!("Format:")).size(11.5).color(p.weak));
             let mut format = hub.config.format;
             let options = [
-                (VideoFormat::Mp4, "MP4".to_string(), VideoFormat::Mp4.tooltip()),
-                (VideoFormat::Mkv, "MKV".to_string(), VideoFormat::Mkv.tooltip()),
+                (
+                    VideoFormat::Mp4,
+                    "MP4".to_string(),
+                    VideoFormat::Mp4.tooltip(),
+                ),
+                (
+                    VideoFormat::Mkv,
+                    "MKV".to_string(),
+                    VideoFormat::Mkv.tooltip(),
+                ),
             ];
             crate::ui_util::segmented(ui, &mut format, &options);
             if format != hub.config.format {
@@ -591,11 +603,14 @@ pub fn video_params_card_body(
     ui.label(
         RichText::new(match hub.probe.result() {
             Some(probe) if probe.is_ready() => {
-                tf!("Saving to {}", hub.config.output_dir.clone().unwrap_or_else(|| {
-                    crate::gamelive::recording::resolve_video_dir(None)
-                        .display()
-                        .to_string()
-                }))
+                tf!(
+                    "Saving to {}",
+                    hub.config.output_dir.clone().unwrap_or_else(|| {
+                        crate::gamelive::recording::resolve_video_dir(None)
+                            .display()
+                            .to_string()
+                    })
+                )
             }
             _ => t!("Videos are saved to the video folder set in Settings.").to_string(),
         })

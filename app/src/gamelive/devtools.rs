@@ -1092,7 +1092,7 @@ impl LiveDevToolsPlugin {
                 .is_empty()
                 .then_some(())
                 .map(|_| None::<Vec<u8>>)
-                .unwrap_or_else(|| base64_decode(&png_b64))
+                .unwrap_or_else(|| crate::base64_util::decode(&png_b64, DEV_THUMB_B64_MAX_BYTES))
                 .and_then(|bytes| image::load_from_memory(&bytes).ok())
                 .map(|img| img.to_rgba8())
             {
@@ -1318,33 +1318,8 @@ fn fmt_sec(secs: f64) -> String {
     }
 }
 
-/// Tiny streaming base64 decoder (standard alphabet) for the DevTools thumbnails — a
-/// decode-only helper that avoids pulling in a dedicated crate for one direction.
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::with_capacity(input.len() / 4 * 3);
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    for &b in input.as_bytes() {
-        let v = match b {
-            b'A'..=b'Z' => (b - b'A') as u32,
-            b'a'..=b'z' => (b - b'a' + 26) as u32,
-            b'0'..=b'9' => (b - b'0' + 52) as u32,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\r' | b'\n' => continue,
-            _ => return None,
-        };
-        acc = (acc << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((acc >> bits) & 0xFF) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
-}
+/// Upper bound for a base64-encoded DevTools thumbnail payload.
+const DEV_THUMB_B64_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 #[cfg(test)]
 mod tests {

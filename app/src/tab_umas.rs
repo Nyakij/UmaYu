@@ -231,6 +231,14 @@ fn min_label(min: Option<u8>) -> &'static str {
 
 impl App {
     pub(crate) fn umas_tab(&mut self, ui: &mut egui::Ui) {
+        let missing: Vec<u32> = self
+            .roster
+            .umas
+            .iter()
+            .map(|uma| uma.id)
+            .filter(|id| !self.uma_art.contains(id))
+            .collect();
+        self.queue_uma_art(missing);
         let ctx = ui.ctx().clone();
         let mut collapsed = kit::rail_collapsed(&ctx, "umas");
         if collapsed && self.focus_search.get() {
@@ -1243,7 +1251,15 @@ impl App {
                     ui.label(RichText::new(t!("UNIQUE")).size(11.0).color(p.weak));
                     self.skill_link(ui, u, false);
                     if let Some(s) = self.kb.skills.get(&u) {
-                        ui.label(RichText::new(&s.summary).size(12.0).color(p.weak));
+                        ui.label(
+                            RichText::new(crate::skill_text::summary_line(
+                                s,
+                                self.sim_data.as_deref(),
+                                &self.kb,
+                            ))
+                            .size(12.0)
+                            .color(p.weak),
+                        );
                     }
                     ui.add_space(6.0);
                 }

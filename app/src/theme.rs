@@ -535,13 +535,11 @@ fn visuals(dark: bool) -> Visuals {
     v.window_corner_radius = CornerRadius::same(RADIUS);
     v.menu_corner_radius = CornerRadius::same(10);
     v.hyperlink_color = p.link;
-    v.selection.bg_fill = p
-        .accent
-        .gamma_multiply(if dark {
-            SELECTION_TINT.0
-        } else {
-            SELECTION_TINT.1
-        });
+    v.selection.bg_fill = p.accent.gamma_multiply(if dark {
+        SELECTION_TINT.0
+    } else {
+        SELECTION_TINT.1
+    });
     v.selection.stroke = Stroke::new(1.0, p.accent_strong);
 
     let r = CornerRadius::same(8);

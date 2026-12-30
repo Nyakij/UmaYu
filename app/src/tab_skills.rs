@@ -8,7 +8,8 @@ use egui_extras::Column;
 use serde::{Deserialize, Serialize};
 
 use crate::collection_kit::{self as kit, SortOption};
-use crate::knowledge::{Distance, SkillSource, Style, Surface, effects_text};
+use crate::knowledge::{Distance, SkillSource, Style, Surface};
+use crate::skill_text;
 use crate::tab_umas::FILTER_W;
 use crate::theme::{pal, size};
 use crate::ui_util::UiExt;
@@ -140,6 +141,14 @@ const SKILL_SORTS: [SortOption; 7] = [
 
 impl App {
     pub(crate) fn skills_tab(&mut self, ui: &mut egui::Ui) {
+        let missing: Vec<u32> = self
+            .roster
+            .umas
+            .iter()
+            .map(|uma| uma.id)
+            .filter(|id| !self.uma_art.contains(id))
+            .collect();
+        self.queue_uma_art(missing);
         if !self.skills.initialised {
             self.skills.initialised = true;
             if self.skills.selected.is_none() {
@@ -348,13 +357,18 @@ impl App {
             TIERS
                 .iter()
                 .filter(|t| f.tiers.contains(**t))
-                .map(|t| (t.to_string(), SkillChip::Tier(t))),
+                .map(|t| (t!(t).to_string(), SkillChip::Tier(t))),
         );
         out.extend(
             CATEGORIES
                 .iter()
                 .filter(|c| f.categories.contains(**c))
-                .map(|c| (format!("{} {c}", category_icon(c)), SkillChip::Category(c))),
+                .map(|c| {
+                    (
+                        format!("{} {}", category_icon(c), t!(c)),
+                        SkillChip::Category(c),
+                    )
+                }),
         );
         if let Some(s) = f.style {
             out.push((tf!("For {}", s.label()), SkillChip::Style));
@@ -429,7 +443,7 @@ impl App {
             .map(|t| {
                 (
                     *t,
-                    t.to_string(),
+                    t!(t).to_string(),
                     None,
                     Some(tier_color(ui, t)),
                     String::new(),
@@ -450,7 +464,7 @@ impl App {
             .map(|c| {
                 (
                     *c,
-                    format!("{} {c}", category_icon(c)),
+                    format!("{} {}", category_icon(c), t!(c)),
                     None,
                     None,
                     String::new(),
@@ -736,7 +750,13 @@ impl App {
                     && (q.is_empty()
                         || k.name.to_lowercase().contains(&q)
                         || k.summary.to_lowercase().contains(&q)
-                        || k.desc.to_lowercase().contains(&q))
+                        || k.desc.to_lowercase().contains(&q)
+                        || skill_text::effect_compact(k, self.sim_data.as_deref())
+                            .to_lowercase()
+                            .contains(&q)
+                        || skill_text::trigger_one_line(k, &self.kb)
+                            .to_lowercase()
+                            .contains(&q))
             })
             .collect();
         if s.sort.key != "game" {
@@ -823,7 +843,7 @@ impl App {
                 .hover("Its effect at base strength"),
             TableCol::new("trigger", "When")
                 .width(Column::initial(250.0).at_least(140.0).clip(true))
-                .hover("When it triggers, from uma.guide's summary. Hover a cell for all of it."),
+                .hover("When it triggers, from its activation conditions. Hover a cell for all of it."),
             TableCol::new("only", "Only for")
                 .width(Column::initial(130.0).at_least(80.0).clip(true))
                 .sort_asc()
@@ -859,8 +879,8 @@ impl App {
         match key {
             "name" => k.name.clone(),
             "sp" => k.sp.to_string(),
-            "effect" => k.effect_text(),
-            "trigger" => k.summary.clone(),
+            "effect" => skill_text::effect_compact(k, self.sim_data.as_deref()),
+            "trigger" => skill_text::trigger_one_line(k, &self.kb),
             "only" => self.kb.tag_line(&k.tags()),
             "from" => self
                 .owned_sources(id)
@@ -873,8 +893,8 @@ impl App {
                 .and_then(|g| g.rows.get(&id))
                 .map(|r| format!("{:.2}", r.mean))
                 .unwrap_or_default(),
-            "category" => k.category.clone(),
-            "tier" => k.tier().to_string(),
+            "category" => t!(k.category.as_str()).to_string(),
+            "tier" => t!(k.tier()).to_string(),
             _ => String::new(),
         }
     }
@@ -919,12 +939,14 @@ impl App {
                             ui.label(if k.sp == 0 { RichText::new("—").color(p.weak) } else { RichText::new(k.sp.to_string()) });
                         }
                         "effect" => {
-                            let mut job = egui::text::LayoutJob::simple(k.effect_text(), egui::FontId::proportional(size::SM), p.text, ui.available_width());
+                            let effect = skill_text::effect_compact(k, self.sim_data.as_deref());
+                            let mut job = egui::text::LayoutJob::simple(effect.clone(), egui::FontId::proportional(size::SM), p.text, ui.available_width());
                             job.wrap.max_rows = 2;
-                            ui.add(egui::Label::new(job).wrap()).on_hover_text(k.effect_text());
+                            ui.add(egui::Label::new(job).wrap()).on_hover_text(effect);
                         }
                         "trigger" => {
-                            ui.add(egui::Label::new(RichText::new(&k.summary).size(size::SM).color(p.weak)).truncate()).on_hover_text(&k.summary);
+                            let trigger = skill_text::trigger_one_line(k, &self.kb);
+                            ui.add(egui::Label::new(RichText::new(trigger.clone()).size(size::SM).color(p.weak)).truncate()).on_hover_text(trigger);
                         }
                         "only" => {
                             let t = k.tags();
@@ -954,10 +976,10 @@ impl App {
                             }
                         },
                         "category" => {
-                            ui.label(format!("{} {}", category_icon(&k.category), k.category));
+                            ui.label(format!("{} {}", category_icon(&k.category), t!(k.category.as_str())));
                         }
                         "tier" => {
-                            ui.label(RichText::new(k.tier()).color(tier_color(ui, k.tier())));
+                            ui.label(RichText::new(t!(k.tier())).color(tier_color(ui, k.tier())));
                         }
                         _ => {}
                     }
@@ -1029,8 +1051,8 @@ impl App {
             });
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
-                badge(ui, k.tier(), tier_color(ui, k.tier()));
-                badge(ui, format!("{} {}", category_icon(&k.category), k.category), p.link);
+                badge(ui, t!(k.tier()), tier_color(ui, k.tier()));
+                badge(ui, format!("{} {}", category_icon(&k.category), t!(k.category.as_str())), p.link);
                 if k.sp > 0 {
                     badge(ui, format!("{} SP", k.sp), p.text);
                 }
@@ -1090,8 +1112,37 @@ impl App {
         }
         ui.add_space(8.0);
 
+        let breakdown = skill_text::full_breakdown(&k, self.sim_data.as_deref(), &self.kb);
+        let triggers = skill_text::trigger_phrases(&k, &self.kb);
+        let scope = skill_text::scope_line(&k, &self.kb);
+        let effect_line = skill_text::effect_compact(&k, self.sim_data.as_deref());
         card_titled(ui, "Effect", |ui| {
-            ui.label(semibold(k.effect_text(), 15.0));
+            ui.label(semibold(effect_line, 15.0));
+            if !breakdown.benefits.is_empty() {
+                ui.add_space(4.0);
+                ui.label(semibold(t!("✔ Benefits"), size::SM).color(p.good));
+                for line in &breakdown.benefits {
+                    ui.label(RichText::new(format!("• {line}")).size(size::SM));
+                }
+            }
+            if !breakdown.rival_debuffs.is_empty() {
+                ui.add_space(4.0);
+                ui.label(semibold(t!("⚡ Rival debuffs"), size::SM).color(p.sky));
+                for line in &breakdown.rival_debuffs {
+                    ui.label(RichText::new(format!("• {line}")).size(size::SM));
+                }
+            }
+            if !breakdown.drawbacks.is_empty() {
+                ui.add_space(4.0);
+                ui.label(semibold(t!("⚠ Drawbacks / Trade-offs"), size::SM).color(p.warn));
+                for line in &breakdown.drawbacks {
+                    ui.label(
+                        RichText::new(format!("• {line}"))
+                            .size(size::SM)
+                            .color(p.warn),
+                    );
+                }
+            }
             if k.duration > 0.0 {
                 ui.add_space(4.0);
                 ui.label(RichText::new(tf!("Lasts {} s per 1000 m: a race scales it by its distance ÷ 1000, as the simulator does.", k.duration)).size(size::SM).color(p.weak));
@@ -1144,23 +1195,32 @@ impl App {
                 };
                 ui.label(RichText::new(cd).size(size::SM).color(p.weak));
             }
-            if !k.summary.is_empty() {
+            if !triggers.is_empty() {
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new(t!("WHEN IT TRIGGERS (uma.guide)"))
+                    RichText::new(t!("When it triggers"))
                         .size(11.0)
                         .color(p.weak),
                 );
-                ui.label(&k.summary);
+                for line in &triggers {
+                    ui.label(RichText::new(format!("• {line}")).size(size::SM));
+                }
+            }
+            if let Some(scope) = &scope {
+                ui.label(
+                    RichText::new(tf!("Only for: {}", scope))
+                        .size(size::SM)
+                        .color(p.gold),
+                );
             }
             if !k.desc.is_empty() {
                 ui.add_space(6.0);
-                ui.label(
-                    RichText::new(t!("IN-GAME DESCRIPTION"))
-                        .size(11.0)
-                        .color(p.weak),
-                );
-                ui.label(RichText::new(&k.desc).italics());
+                let label = match crate::lang::current() {
+                    crate::lang::Lang::En => t!("IN-GAME DESCRIPTION"),
+                    crate::lang::Lang::Vi => t!("Original in-game text (EN)"),
+                };
+                ui.label(RichText::new(label).size(11.0).color(p.weak));
+                ui.label(RichText::new(&k.desc).italics().color(p.weak));
             }
             ui.add_space(4.0);
             egui::CollapsingHeader::new(t!("Raw conditions"))
@@ -1184,7 +1244,9 @@ impl App {
                                 .monospace()
                                 .small(),
                         );
-                        ui.label(RichText::new(effects_text(&alt.effects)).small());
+                        ui.label(
+                            RichText::new(skill_text::compact_effects(&alt.effects)).small(),
+                        );
                     }
                 });
         });

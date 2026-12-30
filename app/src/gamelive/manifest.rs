@@ -473,7 +473,10 @@ mod tests {
             ),
             ("3d/env/live/common/pfb_env_live_common", "dd44"),
             ("sourceresources/3d/_setting/gallopdefault", "ee55"),
-            ("3d/chara/toonprop/toon_prop1143_00/pfb_toon_prop1143_00", "ff66"),
+            (
+                "3d/chara/toonprop/toon_prop1143_00/pfb_toon_prop1143_00",
+                "ff66",
+            ),
             (
                 "sourceresources/3d/chara/toonprop/toon_prop1143_00/materials/mtl_toon_prop1143_00",
                 "ab77",
@@ -497,20 +500,19 @@ mod tests {
                 "3d/env/live/live10155/pfb_env_live10155_controller000",
                 "cc33",
                 1,
-                Some("3d/env/live/common/pfb_env_live_common;shader;sourceresources/3d/_setting/gallopdefault"),
+                Some(
+                    "3d/env/live/common/pfb_env_live_common;shader;sourceresources/3d/_setting/gallopdefault",
+                ),
             ),
             entry("3d/env/live/common/pfb_env_live_common", "dd44", 1, None),
-            entry(
-                "sourceresources/3d/_setting/gallopdefault",
-                "ee55",
-                1,
-                None,
-            ),
+            entry("sourceresources/3d/_setting/gallopdefault", "ee55", 1, None),
             entry(
                 "3d/chara/toonprop/toon_prop1143_00/pfb_toon_prop1143_00",
                 "ff66",
                 1,
-                Some("sourceresources/3d/chara/toonprop/toon_prop1143_00/materials/mtl_toon_prop1143_00"),
+                Some(
+                    "sourceresources/3d/chara/toonprop/toon_prop1143_00/materials/mtl_toon_prop1143_00",
+                ),
             ),
             entry(
                 "sourceresources/3d/chara/toonprop/toon_prop1143_00/materials/mtl_toon_prop1143_00",
@@ -518,12 +520,7 @@ mod tests {
                 1,
                 Some("3d/chara/common/textures/tex_chr_env000;shader"),
             ),
-            entry(
-                "3d/chara/common/textures/tex_chr_env000",
-                "cd88",
-                1,
-                None,
-            ),
+            entry("3d/chara/common/textures/tex_chr_env000", "cd88", 1, None),
             entry("shader", "ef99", 1, None),
         ];
 
@@ -533,7 +530,10 @@ mod tests {
             "3d/chara/toonprop/toon_prop1143_00/pfb_toon_prop1143_00",
         ]);
         let missing = missing_assets(&m, &entries, &dir);
-        assert!(missing.is_empty(), "expected no missing assets, got {missing:?}");
+        assert!(
+            missing.is_empty(),
+            "expected no missing assets, got {missing:?}"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -560,7 +560,11 @@ mod tests {
         ];
         let m = manifest(&["3d/chara/toonprop/toon_prop_x/pfb_toon_prop_x"]);
         let missing = missing_assets(&m, &entries_missing_shader, &dir);
-        assert_eq!(missing.len(), 1, "numeric token must be ignored, shader reported");
+        assert_eq!(
+            missing.len(),
+            1,
+            "numeric token must be ignored, shader reported"
+        );
         assert_eq!(missing[0].name, "shader");
         assert_eq!(missing[0].reason, MissingAssetReason::DependencyMissing);
         assert_eq!(

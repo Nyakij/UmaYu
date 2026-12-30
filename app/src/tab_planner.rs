@@ -348,6 +348,77 @@ pub(crate) struct SkillJob {
     pub(crate) then_pick: bool,
 }
 
+/// A deep 6-card deck analysis running in the background for the working plan.
+pub(crate) struct DeckJob {
+    pub(crate) progress: Arc<crate::deck_advisor::DeckAnalysisProgress>,
+    pub(crate) cancel: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) rx: mpsc::Receiver<Option<crate::recommend::RecommendedDeckSet>>,
+    /// The job replaces every slot, so a result that leaves a slot out clears it.
+    pub(crate) replace_all: bool,
+}
+
+/// The last deep deck analysis applied to the working plan, shown in `✨ Why these cards`.
+#[derive(Clone, Default)]
+pub(crate) struct DeckAnalysisSummary {
+    /// Five own cards, then the Friend Borrow card.
+    pub deck: [Option<u32>; 6],
+    pub friend_lb: u8,
+    pub title: String,
+    pub engine_label: String,
+    pub is_ai: bool,
+    pub ai_notice: Option<String>,
+    pub synergy_verdict: String,
+    pub strengths: Vec<String>,
+    pub warnings: Vec<String>,
+    pub top_skills: Vec<String>,
+    pub deck_score: Option<f32>,
+    pub expected_stats: Option<[f64; 5]>,
+    pub expected_sp: Option<f64>,
+    pub claim_basis: String,
+    /// The five own cards, then the Friend Borrow card last when there is one.
+    pub cards: Vec<crate::agent::DeckSlotVisual>,
+}
+
+impl DeckAnalysisSummary {
+    pub(crate) fn from_set(set: &crate::recommend::RecommendedDeckSet, friend_lb: u8) -> Self {
+        let mut cards: Vec<crate::agent::DeckSlotVisual> = set
+            .cards
+            .iter()
+            .map(crate::agent::DeckSlotVisual::from)
+            .collect();
+        if let Some(friend) = set.friend.as_ref() {
+            cards.push(crate::agent::DeckSlotVisual::from(friend));
+        }
+        let mut deck: [Option<u32>; 6] = [None; 6];
+        for (slot, card) in set.cards.iter().take(5).enumerate() {
+            deck[slot] = Some(card.id);
+        }
+        deck[5] = set.friend.as_ref().map(|card| card.id);
+        Self {
+            deck,
+            friend_lb,
+            title: set.title.clone(),
+            engine_label: set.engine.label(),
+            is_ai: set.engine.is_ai(),
+            ai_notice: set.ai_notice.clone(),
+            synergy_verdict: set.synergy_verdict.clone(),
+            strengths: set.strengths.clone(),
+            warnings: set.warnings.clone(),
+            top_skills: set.top_skills.clone(),
+            deck_score: set.deck_score,
+            expected_stats: set.expected_stats,
+            expected_sp: set.expected_sp,
+            claim_basis: set.claim_basis.clone(),
+            cards,
+        }
+    }
+}
+
+/// Whether the summary describes the deck the plan holds right now.
+fn deck_analysis_matches(plan: &Plan, summary: &DeckAnalysisSummary) -> bool {
+    summary.deck[..5] == plan.deck[..] && summary.deck[5] == plan.friend
+}
+
 type CareerCache = Option<((u64, u64, [Option<u32>; 5], Option<u32>), CareerResult)>;
 
 pub(crate) struct PlannerState {
@@ -364,6 +435,12 @@ pub(crate) struct PlannerState {
     picker_type: Option<String>,
     pub skill_values: Option<SkillValues>,
     pub skill_job: Option<SkillJob>,
+    /// The deep deck analysis running in the background, if any.
+    pub(crate) deck_job: Option<DeckJob>,
+    /// The last deep deck analysis applied to the working deck.
+    pub(crate) deck_analysis: Option<DeckAnalysisSummary>,
+    /// The `🤖 AI` review toggle for deep deck analysis (`deck_advisor_use_ai` in settings.json).
+    pub(crate) deck_use_ai: bool,
     pub rank_cache: RefCell<RankCache>,
     pub career_cache: RefCell<CareerCache>,
     /// Per plan key: whether each skill can trigger on the plan's course.
@@ -409,6 +486,40 @@ struct DeckCard {
 }
 
 impl PlannerState {
+    /// Cheap shell state for the startup splash screen; the worker's loaded state replaces it.
+    pub(crate) fn placeholder() -> Self {
+        Self {
+            plan: Plan::default(),
+            files: Vec::new(),
+            open_file: None,
+            skill_status: None,
+            course_search: String::new(),
+            only_fitting: true,
+            picker: None,
+            picker_search: String::new(),
+            picker_type: None,
+            skill_values: None,
+            skill_job: None,
+            deck_job: None,
+            deck_analysis: None,
+            deck_use_ai: crate::settings::get("deck_advisor_use_ai")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            rank_cache: RefCell::new(RankCache::default()),
+            career_cache: RefCell::new(None),
+            activation_cache: RefCell::new((0, HashMap::new())),
+            key_memo: std::cell::Cell::new(None),
+            pick_job: None,
+            pick: None,
+            pick_sort: crate::ui_util::TableSort {
+                key: "pick",
+                desc: true,
+            },
+            shop_paste: None,
+            parent_sparks: RefCell::new(None),
+        }
+    }
+
     pub fn new(root: Option<&Path>) -> Self {
         let mut s = Self {
             plan: Plan::default(),
@@ -422,6 +533,11 @@ impl PlannerState {
             picker_type: None,
             skill_values: None,
             skill_job: None,
+            deck_job: None,
+            deck_analysis: None,
+            deck_use_ai: crate::settings::get("deck_advisor_use_ai")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
             rank_cache: RefCell::new(RankCache::default()),
             career_cache: RefCell::new(None),
             activation_cache: RefCell::new((0, HashMap::new())),
@@ -660,30 +776,11 @@ impl App {
     }
 
     pub(crate) fn skill_fit(&self, id: u32) -> Fit {
-        let Some(s) = self.kb.skills.get(&id) else {
-            return Fit::Other;
-        };
-        let p = &self.planner.plan;
-        let tags = s.tags();
-        if !tags.fits(Some(p.style), Some(p.distance), Some(p.surface)) {
-            return Fit::Other;
-        }
-        if !tags.tracks.is_empty() {
-            let course_track = p
-                .course
-                .and_then(|c| self.kb.races.iter().find(|r| r.id == c))
-                .and_then(|r| r.track_id);
-            return if course_track.is_some_and(|t| tags.tracks.contains(&t)) {
-                Fit::Target
-            } else {
-                Fit::Other
-            };
-        }
-        if tags.is_general() {
-            Fit::General
-        } else {
-            Fit::Target
-        }
+        self.skill_fit_for(&self.planner.plan, id)
+    }
+
+    pub(crate) fn skill_fit_for(&self, p: &Plan, id: u32) -> Fit {
+        skill_fit_for_kb(&self.kb, p, id)
     }
 
     pub(crate) fn planner_tab(&mut self, ui: &mut egui::Ui) {
@@ -1274,20 +1371,18 @@ impl App {
         }
     }
 
-    /// Whether the plan's Champions Meeting turns this skill off (official announcement).
-    pub(crate) fn plan_disabled(&self, skill: u32) -> bool {
-        self.plan_cm()
-            .is_some_and(|e| e.disabled_skills.contains(&skill))
+    #[cfg(test)]
+    pub(crate) fn plan_disabled_for(&self, p: &Plan, skill: u32) -> bool {
+        plan_disabled_for_kb(&self.kb, p, skill)
     }
 
     /// The Champions Meeting the plan was made for (`Knowledge::find_cm`).
     pub(crate) fn plan_cm(&self) -> Option<&EventPreset> {
-        let p = &self.planner.plan;
-        self.kb.find_cm(
-            p.cm_date.as_deref()?,
-            p.umalator_course,
-            p.cm_name.as_deref(),
-        )
+        self.plan_cm_for(&self.planner.plan)
+    }
+
+    pub(crate) fn plan_cm_for<'a>(&'a self, p: &Plan) -> Option<&'a EventPreset> {
+        plan_cm_for_kb(&self.kb, p)
     }
 
     /// One click on an upcoming Champions Meeting fills the course, distance, surface and conditions.
@@ -1375,17 +1470,41 @@ impl App {
     /// which cards are scenario-linked, for the career simulation and the card picks.
     fn scenario_row(&mut self, ui: &mut egui::Ui) {
         let p = pal(ui);
-        let Some(all) = self.kb.scenarios.as_ref().map(|s| s.scenarios.clone()) else {
+        let names = self.kb.available_scenarios(&today());
+        if names.is_empty() {
             return;
-        };
+        }
         let current = self.plan_scenario_name();
         let auto = self.planner.plan.scenario.is_empty();
+        let options: Vec<(String, Option<crate::career::Scenario>)> = names
+            .iter()
+            .map(|n| (n.clone(), self.kb.resolve_scenario_spec(n).map(|(sc, _)| sc)))
+            .collect();
+        let current_model = self.kb.resolve_scenario_spec(&current).map(|(sc, _)| sc);
+        let owned_linked: Vec<String> = current_model
+            .as_ref()
+            .map(|sc| {
+                sc.link
+                    .iter()
+                    .filter(|l| self.roster.cards.iter().any(|c| c.uma == **l))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut pick = None;
+        let kb = &self.kb;
         field_row(ui, RichText::new(t!("Scenario")).color(p.weak), |ui| {
-            for sc in all.iter().filter(|s| s.global) {
-                let on = sc.matches(&current);
-                let mut hover = sc.card_note.clone();
-                if !sc.link.is_empty() {
+            for (name, model) in &options {
+                let on = kb
+                    .canonical_scenario_name(name)
+                    .eq_ignore_ascii_case(&current);
+                let mut hover = model
+                    .as_ref()
+                    .map(|sc| sc.card_note.clone())
+                    .unwrap_or_default();
+                if let Some(sc) = model
+                    && !sc.link.is_empty()
+                {
                     hover += &tf!("\nLinked: {}. {}", sc.link.join(", "), sc.link_note);
                 }
                 if on && auto {
@@ -1395,7 +1514,7 @@ impl App {
                 }
                 if ui
                     .add(
-                        egui::Button::new(RichText::new(&sc.name).size(12.5))
+                        egui::Button::new(RichText::new(name).size(12.5))
                             .selected(on)
                             .corner_radius(CornerRadius::same(10))
                             .small(),
@@ -1403,24 +1522,25 @@ impl App {
                     .on_hover_text(hover)
                     .clicked()
                 {
-                    pick = Some(sc.name.clone());
+                    pick = Some(name.clone());
                 }
             }
-            if let Some(sc) = all.iter().find(|s| s.matches(&current))
+            if let Some(sc) = &current_model
                 && !sc.link.is_empty()
             {
-                let linked: Vec<&str> = sc
-                    .link
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|l| self.roster.cards.iter().any(|c| c.uma == *l))
-                    .collect();
-                let text = if linked.is_empty() {
+                let text = if owned_linked.is_empty() {
                     t!("you own no linked cards").to_string()
                 } else {
-                    tf!("you own linked: {}", linked.join(", "))
+                    tf!("you own linked: {}", owned_linked.join(", "))
                 };
                 ui.label(RichText::new(text).size(12.0).color(p.weak));
+            }
+            if auto {
+                ui.label(
+                    RichText::new(tf!("Auto (latest): {}", current))
+                        .size(12.0)
+                        .color(p.weak),
+                );
             }
         });
         if let Some(name) = pick {
@@ -1678,6 +1798,11 @@ impl App {
                 self.planner.plan.style = info.aptitude.best_style();
             }
         }
+        if let Some(id) = self.planner.plan.trainee
+            && !self.uma_art.contains(&id)
+        {
+            self.queue_uma_art([id]);
+        }
 
         let Some(id) = self.planner.plan.trainee else {
             return;
@@ -1842,18 +1967,44 @@ impl App {
                 ui.label(RichText::new(t!("five of your cards plus one borrowed from a friend; click a slot to change it")).size(12.0).color(p.weak));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let busy = self.planner.deck_job.is_some();
                 let recommend = crate::ui_util::primary_button(ui, t!("✨ Recommend whole deck"), 13.5);
                 let how = t!("The meta sheet's cards for this CM and style come first (★), strongest backing first; simulated careers rank the rest.");
-                if ui.add(recommend).on_hover_text(tf!("Replace all six slots with the best fits for this goal and trainee. {}", how)).clicked() {
-                    let picks = self.recommend_deck(true);
-                    self.toast(self.deck_fill_message(&picks, t!("Recommended")), crate::ui_util::ToastKind::Success);
+                if ui.add_enabled(!busy, recommend).on_hover_text(tf!("Replace all six slots with the best fits for this goal and trainee. {}", how)).clicked() {
+                    self.start_planner_deck_job(ui.ctx(), true);
                 }
-                if ui.button(t!("✨ Fill empty slots")).on_hover_text(tf!("Keep the cards you chose and fill the rest. {}", how)).clicked() {
-                    let picks = self.recommend_deck(false);
-                    self.toast(self.deck_fill_message(&picks, t!("Filled")), crate::ui_util::ToastKind::Success);
+                if ui.add_enabled(!busy, egui::Button::new(t!("✨ Fill empty slots"))).on_hover_text(tf!("Keep the cards you chose and fill the rest. {}", how)).clicked() {
+                    self.start_planner_deck_job(ui.ctx(), false);
+                }
+                if ui
+                    .checkbox(&mut self.planner.deck_use_ai, t!("🤖 AI"))
+                    .on_hover_text(t!("Let the configured AI model review and refine the deep 6-card analysis; falls back to the local deep analysis when no provider is configured."))
+                    .changed()
+                {
+                    crate::settings::set("deck_advisor_use_ai", serde_json::json!(self.planner.deck_use_ai));
                 }
             });
         });
+        if let Some((label, fraction)) = self
+            .planner
+            .deck_job
+            .as_ref()
+            .map(|job| (job.progress.label(), job.progress.fraction()))
+        {
+            let mut cancel = false;
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(label).size(12.5).color(p.weak));
+                ui.add(egui::ProgressBar::new(fraction).desired_width(150.0).show_percentage());
+                if ui.small_btn(t!("✖ Cancel")).clicked() {
+                    cancel = true;
+                }
+            });
+            if cancel && let Some(job) = self.planner.deck_job.as_ref() {
+                job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            ui.ctx().request_repaint();
+        }
         ui.add_space(4.0);
         let trainee_name = self
             .planner
@@ -1908,6 +2059,32 @@ impl App {
                             return;
                         };
                         ui.label(semibold(format!("{} [{}]", c.uma, c.title), 13.5));
+                        if let Some(slot_lb) = lb {
+                            let rar = Rarity::from_id(c.id);
+                            let slot_lv = if is_friend {
+                                rar.map_or(50, |r| r.max_level(slot_lb))
+                            } else {
+                                self.owned_card(c.id).map_or_else(
+                                    || rar.map_or(50, |r| r.max_level(slot_lb)),
+                                    |owned| owned.level,
+                                )
+                            };
+                            let mlb_lv = rar.map_or(50, |r| r.max_level(4));
+                            ui.horizontal(|ui| {
+                                crate::ui_util::lb_widget(ui, slot_lb, 5.0);
+                                let lbl = crate::ui_util::lb_label(slot_lb);
+                                let tail = if slot_lb < 4 {
+                                    tf!("{} · Lv {} (MLB Lv {})", lbl, slot_lv, mlb_lv)
+                                } else {
+                                    tf!("{} · Lv {}", lbl, slot_lv)
+                                };
+                                ui.label(
+                                    RichText::new(tail)
+                                        .size(12.0)
+                                        .color(crate::ui_util::lb_color(ui, slot_lb)),
+                                );
+                            });
+                        }
                         match self.card_value(c.id, ui.ctx()) {
                             Ok(Some((score, reason))) => {
                                 ui.label(tf!("Score {} · {}", format!("{score:.0}"), reason));
@@ -1927,9 +2104,13 @@ impl App {
                     }
                     ui.horizontal(|ui| {
                         if is_friend {
-                            ui.label(RichText::new("LB").size(12.0).color(p.weak));
-                            ui.add(
-                                egui::DragValue::new(&mut self.planner.plan.friend_lb).range(0..=4),
+                            let rar = id.and_then(Rarity::from_id).or(Some(Rarity::SSR));
+                            crate::ui_util::lb_selector(
+                                ui,
+                                &mut self.planner.plan.friend_lb,
+                                rar,
+                                4.8,
+                                "planner_friend_lb",
                             );
                         }
                         if id.is_some() && ui.small_btn("✖").on_hover_text(t!("Remove")).clicked()
@@ -2005,6 +2186,120 @@ impl App {
                     .size(12.0)
                     .color(p.weak),
                 );
+                if let Some(summary) = self
+                    .planner
+                    .deck_analysis
+                    .as_ref()
+                    .filter(|summary| deck_analysis_matches(&self.planner.plan, summary))
+                {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    if !summary.title.is_empty() {
+                        ui.label(semibold(summary.title.clone(), 13.5));
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        let engine_color = if summary.is_ai { p.good } else { p.accent_strong };
+                        badge(ui, summary.engine_label.clone(), engine_color);
+                        if summary.deck[5].is_some() {
+                            ui.label(
+                                RichText::new(tf!("LB{}", summary.friend_lb))
+                                    .size(12.0)
+                                    .color(p.weak),
+                            );
+                        }
+                        if let Some(score) = summary.deck_score {
+                            ui.label(
+                                RichText::new(format!("{score:.0}")).size(12.5).color(p.accent),
+                            );
+                        }
+                        if !summary.claim_basis.is_empty() {
+                            let basis: Vec<String> = summary
+                                .claim_basis
+                                .split(" + ")
+                                .map(|part| t!(part).to_string())
+                                .collect();
+                            ui.label(
+                                RichText::new(tf!("Basis: {}", basis.join(" · ")))
+                                    .size(12.0)
+                                    .color(p.weak),
+                            );
+                        }
+                    });
+                    if let Some(notice) = summary.ai_notice.as_ref() {
+                        ui.label(RichText::new(notice.clone()).size(12.0).color(p.warn));
+                    }
+                    if !summary.synergy_verdict.is_empty() {
+                        ui.label(RichText::new(summary.synergy_verdict.clone()).size(13.0));
+                    }
+                    if let Some(stats) = summary.expected_stats {
+                        let mut text = format!(
+                            "Speed {:.0} · Stamina {:.0} · Power {:.0} · Guts {:.0} · Wit {:.0}",
+                            stats[0], stats[1], stats[2], stats[3], stats[4]
+                        );
+                        if let Some(sp) = summary.expected_sp {
+                            text.push_str(&format!(" · SP {:.0}", sp));
+                        }
+                        ui.label(
+                            RichText::new(tf!("Expected (simulation): {}", text))
+                                .size(12.0)
+                                .color(p.weak),
+                        );
+                    }
+                    if !summary.strengths.is_empty() {
+                        ui.label(RichText::new(t!("Strengths")).size(12.0).color(p.good));
+                        for strength in &summary.strengths {
+                            ui.label(RichText::new(strength.clone()).size(12.0).color(p.good));
+                        }
+                    }
+                    if !summary.warnings.is_empty() {
+                        ui.label(RichText::new(t!("Warnings")).size(12.0).color(p.warn));
+                        for warning in &summary.warnings {
+                            ui.label(RichText::new(warning.clone()).size(12.0).color(p.warn));
+                        }
+                    }
+                    if !summary.top_skills.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(t!("Key skills")).size(12.0).color(p.weak));
+                            for skill in &summary.top_skills {
+                                badge(ui, skill.clone(), p.accent);
+                            }
+                        });
+                    }
+                    if !summary.cards.is_empty() {
+                        egui::Grid::new("deck_deep_cards")
+                            .num_columns(4)
+                            .spacing([10.0, 4.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.label(semibold(t!("Card"), 12.5));
+                                ui.label(semibold(t!("Score"), 12.5));
+                                ui.label(semibold(t!("Stats"), 12.5));
+                                ui.label(semibold(t!("Skill"), 12.5));
+                                ui.end_row();
+                                for card in &summary.cards {
+                                    let name = self
+                                        .kb
+                                        .cards
+                                        .get(&card.id)
+                                        .map_or_else(String::new, |info| format!("{} [{}]", info.uma, info.title));
+                                    ui.label(RichText::new(name).size(12.0));
+                                    ui.label(
+                                        RichText::new(
+                                            card.card_score
+                                                .map_or_else(String::new, |score| format!("{score:.0}")),
+                                        )
+                                        .size(12.0)
+                                        .color(p.accent),
+                                    );
+                                    ui.label(RichText::new(card.stat_summary.clone()).size(12.0).color(p.weak));
+                                    ui.label(RichText::new(card.skill_summary.clone()).size(12.0).color(p.weak));
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                    ui.add_space(4.0);
+                    ui.separator();
+                }
                 if self.ranking_busy() {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -2489,7 +2784,7 @@ impl App {
                 cands.entry(s).or_default().push(t!("her events").into());
             }
         }
-        let scenario = self.plan_scenario().cloned();
+        let scenario = self.plan_scenario();
         for d in self.deck_cards() {
             if let Some(c) = self.kb.cards.get(&d.id) {
                 for s in c.hints.iter().chain(&c.event_skills) {
@@ -2639,13 +2934,11 @@ impl App {
 
     /// The plan's scenario name: its own, else the one current for the next Champions Meeting.
     pub(crate) fn plan_scenario_name(&self) -> String {
-        let s = &self.planner.plan.scenario;
-        if !s.is_empty() {
-            return s.clone();
-        }
-        self.kb
-            .current_scenario(&today())
-            .unwrap_or_else(|| "URA Finale".into())
+        self.plan_scenario_name_for(&self.planner.plan)
+    }
+
+    pub(crate) fn plan_scenario_name_for(&self, p: &Plan) -> String {
+        plan_scenario_name_for_kb(&self.kb, p)
     }
 
     /// Umalator's paste format for one uma; returns the JSON and the skills it had to leave out.
@@ -2708,118 +3001,24 @@ impl App {
         {
             return key;
         }
-        let s = self.plan_race_setup();
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (
-            p.trainee,
-            p.target,
-            p.style.label(),
-            s.course,
-            s.ground,
-            s.weather,
-            s.season,
-            s.time,
-        )
-            .hash(&mut h);
-        let key = h.finish();
+        let key = self.plan_key_for(p);
         self.planner.key_memo.set(Some((inputs, key)));
         key
+    }
+
+    pub(crate) fn plan_key_for(&self, p: &Plan) -> u64 {
+        plan_key_for_kb(&self.kb, p)
     }
 
     /// The plan's Umalator course and condition codes: the CM preset's exact course when the goal
     /// still runs on it, else the race's course (preferring a layout an event uses); conditions from
     /// the plan's chips, then its CM or the nearest event on that course.
     pub(crate) fn plan_race_setup(&self) -> RaceSetup {
-        let p = &self.planner.plan;
-        let kb = &self.kb;
-        let mut notes = Vec::new();
-        let race = p.course.and_then(|id| kb.races.iter().find(|r| r.id == id));
-        // A CM preset's course is exact, layout included, as long as the goal still runs on it.
-        let exact = p
-            .umalator_course
-            .and_then(|id| kb.umalator_courses.iter().find(|c| c.id == id))
-            .filter(|c| match race {
-                Some(r) => runs_on(r, c),
-                None => {
-                    Distance::of_metres(c.distance) == p.distance && c.surface == p.surface.label()
-                }
-            });
-        // Otherwise: Umalator has inner and outer layouts where the race data doesn't; prefer one an event uses.
-        let course = exact.or_else(|| {
-            race.and_then(|race| {
-                let fits: Vec<_> = kb
-                    .umalator_courses
-                    .iter()
-                    .filter(|c| runs_on(race, c))
-                    .collect();
-                let pick = fits
-                    .iter()
-                    .find(|c| kb.umalator_presets.iter().any(|e| e.course == c.id))
-                    .or(fits.first())
-                    .copied();
-                match pick {
-                    Some(c) if fits.len() > 1 => {
-                        notes.push(tf!("picked the {} course; check the layout", c.layout))
-                    }
-                    None => notes.push(tf!(
-                        "{} isn't in Umalator; pick the course there",
-                        race.name
-                    )),
-                    _ => {}
-                }
-                pick
-            })
-        });
-        // Conditions from the plan, else from the plan's CM or the nearest event on this course,
-        // else Umalator's defaults.
-        let today = today();
-        let linked = self.plan_cm();
-        let preset = course.and_then(|c| {
-            let on_course = || kb.umalator_presets.iter().filter(move |e| e.course == c.id);
-            linked
-                .filter(|e| e.course == c.id)
-                .or_else(|| on_course().min_by_key(|e| days_apart(&e.date, &today)))
-        });
-        if let Some(e) = preset.filter(|e| exact.is_some() && !e.announced) {
-            notes.push(tf!(
-                "the {}'s course and conditions are estimated, not announced yet",
-                e.name
-            ));
-        }
-        let mut from_event = false;
-        let mut codes = [None; 3];
-        for (k, (group, event_code)) in [
-            (&GROUNDS, preset.map(|e| e.ground)),
-            (&WEATHERS, preset.map(|e| e.weather)),
-            (&SEASONS, preset.map(|e| e.season)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let planned = group
-                .iter()
-                .position(|v| has_condition(&p.conditions, v))
-                .map(|i| i as u8 + 1);
-            from_event |= planned.is_none() && event_code.is_some();
-            codes[k] = planned.or(event_code);
-        }
-        if let Some(e) = preset
-            && from_event
-        {
-            notes.push(tf!(
-                "conditions the plan leaves open come from {} ({})",
-                e.name,
-                e.date
-            ));
-        }
-        RaceSetup {
-            course: course.map(|c| c.id),
-            ground: codes[0],
-            weather: codes[1],
-            season: codes[2],
-            time: preset.map(|e| e.time),
-            notes,
-        }
+        self.plan_race_setup_for(&self.planner.plan)
+    }
+
+    pub(crate) fn plan_race_setup_for(&self, p: &Plan) -> RaceSetup {
+        plan_race_setup_for_kb(&self.kb, p)
     }
 
     fn umalator_uma(&self) -> Result<(serde_json::Value, Vec<String>), String> {
@@ -3194,6 +3393,167 @@ impl App {
             serde_json::to_string_pretty(p).unwrap_or_default()
         );
         md
+    }
+}
+
+/// The plan's scenario name: its own, else the latest active Global scenario from game data.
+/// Pure form shared by the Planner and background recommendation workers.
+pub(crate) fn plan_scenario_name_for_kb(kb: &Knowledge, p: &Plan) -> String {
+    let raw = if p.scenario.is_empty() {
+        kb.latest_active_scenario(&today())
+    } else {
+        p.scenario.clone()
+    };
+    kb.canonical_scenario_name(&raw)
+}
+
+/// The Champions Meeting the plan was made for, from the knowledge base alone.
+pub(crate) fn plan_cm_for_kb<'a>(kb: &'a Knowledge, p: &Plan) -> Option<&'a EventPreset> {
+    kb.find_cm(
+        p.cm_date.as_deref()?,
+        p.umalator_course,
+        p.cm_name.as_deref(),
+    )
+}
+
+/// Whether the plan's Champions Meeting turns a skill off.
+pub(crate) fn plan_disabled_for_kb(kb: &Knowledge, p: &Plan, skill: u32) -> bool {
+    plan_cm_for_kb(kb, p).is_some_and(|e| e.disabled_skills.contains(&skill))
+}
+
+/// Whether a skill's conditions fit the plan's style, distance, surface and track.
+pub(crate) fn skill_fit_for_kb(kb: &Knowledge, p: &Plan, id: u32) -> Fit {
+    let Some(s) = kb.skills.get(&id) else {
+        return Fit::Other;
+    };
+    let tags = s.tags();
+    if !tags.fits(Some(p.style), Some(p.distance), Some(p.surface)) {
+        return Fit::Other;
+    }
+    if !tags.tracks.is_empty() {
+        let course_track = p
+            .course
+            .and_then(|c| kb.races.iter().find(|r| r.id == c))
+            .and_then(|r| r.track_id);
+        return if course_track.is_some_and(|t| tags.tracks.contains(&t)) {
+            Fit::Target
+        } else {
+            Fit::Other
+        };
+    }
+    if tags.is_general() {
+        Fit::General
+    } else {
+        Fit::Target
+    }
+}
+
+/// Hash of the goal skill values depend on: trainee, stats, style, course and conditions.
+pub(crate) fn plan_key_for_kb(kb: &Knowledge, p: &Plan) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let s = plan_race_setup_for_kb(kb, p);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (
+        p.trainee,
+        p.target,
+        p.style.label(),
+        s.course,
+        s.ground,
+        s.weather,
+        s.season,
+        s.time,
+    )
+        .hash(&mut h);
+    h.finish()
+}
+
+/// The plan's Umalator course and condition codes: the CM preset's exact course when the goal
+/// still runs on it, else the race's course (preferring a layout an event uses); conditions from
+/// the plan's chips, then its CM or the nearest event on that course.
+pub(crate) fn plan_race_setup_for_kb(kb: &Knowledge, p: &Plan) -> RaceSetup {
+    let mut notes = Vec::new();
+    let race = p.course.and_then(|id| kb.races.iter().find(|r| r.id == id));
+    let exact = p
+        .umalator_course
+        .and_then(|id| kb.umalator_courses.iter().find(|c| c.id == id))
+        .filter(|c| match race {
+            Some(r) => runs_on(r, c),
+            None => {
+                Distance::of_metres(c.distance) == p.distance && c.surface == p.surface.label()
+            }
+        });
+    let course = exact.or_else(|| {
+        race.and_then(|race| {
+            let fits: Vec<_> = kb
+                .umalator_courses
+                .iter()
+                .filter(|c| runs_on(race, c))
+                .collect();
+            let pick = fits
+                .iter()
+                .find(|c| kb.umalator_presets.iter().any(|e| e.course == c.id))
+                .or(fits.first())
+                .copied();
+            match pick {
+                Some(c) if fits.len() > 1 => {
+                    notes.push(tf!("picked the {} course; check the layout", c.layout))
+                }
+                None => notes.push(tf!(
+                    "{} isn't in Umalator; pick the course there",
+                    race.name
+                )),
+                _ => {}
+            }
+            pick
+        })
+    });
+    let today = today();
+    let linked = plan_cm_for_kb(kb, p);
+    let preset = course.and_then(|c| {
+        let on_course = || kb.umalator_presets.iter().filter(move |e| e.course == c.id);
+        linked
+            .filter(|e| e.course == c.id)
+            .or_else(|| on_course().min_by_key(|e| days_apart(&e.date, &today)))
+    });
+    if let Some(e) = preset.filter(|e| exact.is_some() && !e.announced) {
+        notes.push(tf!(
+            "the {}'s course and conditions are estimated, not announced yet",
+            e.name
+        ));
+    }
+    let mut from_event = false;
+    let mut codes = [None; 3];
+    for (k, (group, event_code)) in [
+        (&GROUNDS, preset.map(|e| e.ground)),
+        (&WEATHERS, preset.map(|e| e.weather)),
+        (&SEASONS, preset.map(|e| e.season)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let planned = group
+            .iter()
+            .position(|v| has_condition(&p.conditions, v))
+            .map(|i| i as u8 + 1);
+        from_event |= planned.is_none() && event_code.is_some();
+        codes[k] = planned.or(event_code);
+    }
+    if let Some(e) = preset
+        && from_event
+    {
+        notes.push(tf!(
+            "conditions the plan leaves open come from {} ({})",
+            e.name,
+            e.date
+        ));
+    }
+    RaceSetup {
+        course: course.map(|c| c.id),
+        ground: codes[0],
+        weather: codes[1],
+        season: codes[2],
+        time: preset.map(|e| e.time),
+        notes,
     }
 }
 

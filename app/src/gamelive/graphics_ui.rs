@@ -44,10 +44,18 @@ impl StrengthFx {
     /// The hover text explaining what the effect does and its range.
     fn tooltip(self) -> &'static str {
         match self {
-            Self::Smaa => t!("Morphological anti-aliasing: smooths thin anime outlines and hair edges (0% – 100%)"),
-            Self::Fxaa => t!("Fast subpixel anti-aliasing: removes the residual shimmer left by MSAA (0% – 100%)"),
-            Self::PlanarReflection => t!("Mirrors characters and stage lights onto the stage floor (0% – 100%)"),
-            Self::Ssgi => t!("Screen-space indirect light bounced from stage lights and LED screens (0% – 100%)"),
+            Self::Smaa => t!(
+                "Morphological anti-aliasing: smooths thin anime outlines and hair edges (0% – 100%)"
+            ),
+            Self::Fxaa => t!(
+                "Fast subpixel anti-aliasing: removes the residual shimmer left by MSAA (0% – 100%)"
+            ),
+            Self::PlanarReflection => {
+                t!("Mirrors characters and stage lights onto the stage floor (0% – 100%)")
+            }
+            Self::Ssgi => t!(
+                "Screen-space indirect light bounced from stage lights and LED screens (0% – 100%)"
+            ),
             Self::Ssao => t!("Ambient occlusion and short-range contact shadows (0% – 100%)"),
         }
     }
@@ -147,7 +155,9 @@ pub(crate) fn msaa_row(ui: &mut egui::Ui, unity: &mut UnityBridge) {
         let mut on = unity.msaa != 0;
         if ui
             .checkbox(&mut on, "MSAA")
-            .on_hover_text(t!("Hardware multisampling: the sharpest, most expensive anti-aliasing"))
+            .on_hover_text(t!(
+                "Hardware multisampling: the sharpest, most expensive anti-aliasing"
+            ))
             .changed()
         {
             // `set_msaa` persists `gamelive_msaa` and remembers the level for the next toggle-on.
@@ -159,7 +169,11 @@ pub(crate) fn msaa_row(ui: &mut egui::Ui, unity: &mut UnityBridge) {
             (2u32, "2x", t!("2x multisampling")),
             (4u32, "4x", t!("4x multisampling (default)")),
             (8u32, "8x", t!("8x multisampling")),
-            (16u32, "16x", t!("16x multisampling (Unity URP clamps it to 8x)")),
+            (
+                16u32,
+                "16x",
+                t!("16x multisampling (Unity URP clamps it to 8x)"),
+            ),
         ];
         ui.add_enabled_ui(on, |ui| {
             // Tighter buttons keep the whole row inside the narrowest dock cell.
@@ -187,12 +201,7 @@ pub(crate) fn msaa_row(ui: &mut egui::Ui, unity: &mut UnityBridge) {
 /// A one-line row for one [`StrengthFx`]: on/off latch, the strength slider with its percent
 /// readout and a `↺` reset. The slider is dimmed and inert while the effect is off, but keeps
 /// the saved strength so switching back on restores it.
-pub(crate) fn strength_row(
-    ui: &mut egui::Ui,
-    unity: &mut UnityBridge,
-    fx: StrengthFx,
-    row_w: f32,
-) {
+pub(crate) fn strength_row(ui: &mut egui::Ui, unity: &mut UnityBridge, fx: StrengthFx, row_w: f32) {
     let p = pal(ui);
     let enabled = fx.enabled(unity);
     ui.horizontal(|ui| {
@@ -214,11 +223,7 @@ pub(crate) fn strength_row(
         let mut readout = format!("{:.0}%", weight * 100.0);
         let readout_w = ui
             .painter()
-            .layout_no_wrap(
-                readout.clone(),
-                egui::FontId::proportional(11.0),
-                p.text,
-            )
+            .layout_no_wrap(readout.clone(), egui::FontId::proportional(11.0), p.text)
             .size()
             .x;
         ui.add_enabled_ui(enabled, |ui| {
@@ -227,7 +232,11 @@ pub(crate) fn strength_row(
             let rail = (row_w - used - readout_w - RESET_WIDTH - 3.0 * gap).max(MIN_RAIL_WIDTH);
             ui.spacing_mut().slider_width = rail;
             let resp = ui
-                .add(egui::Slider::new(&mut weight, 0.0..=1.0).step_by(0.01).show_value(false))
+                .add(
+                    egui::Slider::new(&mut weight, 0.0..=1.0)
+                        .step_by(0.01)
+                        .show_value(false),
+                )
                 .on_hover_text(fx.tooltip());
             if resp.changed() {
                 readout = format!("{:.0}%", weight * 100.0);
@@ -275,9 +284,11 @@ where
                 };
                 for (v, label, hover) in ordered {
                     let on = *value == *v;
-                    let text = RichText::new(label.as_ref())
-                        .size(10.5)
-                        .color(if on { p.text } else { p.weak });
+                    let text = RichText::new(label.as_ref()).size(10.5).color(if on {
+                        p.text
+                    } else {
+                        p.weak
+                    });
                     let b = egui::Button::new(text)
                         .fill(if on { p.raised } else { Color32::TRANSPARENT })
                         .stroke(if on {

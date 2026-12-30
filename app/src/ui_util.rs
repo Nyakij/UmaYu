@@ -11,6 +11,67 @@ use crate::data::CardType;
 use crate::knowledge::grade_rank;
 use crate::theme::{SEMIBOLD, pal, size};
 
+/// Duration the inline checkmark highlight stays visible after clicking an ID tag.
+const ID_TAG_COPIED_SECS: f64 = 1.5;
+
+/// A compact, click-to-copy monospace tag for a conversation or message id.
+///
+/// Returns `true` on the frame the user clicks the tag and copies `full_id`.
+pub(crate) fn id_tag(
+    ui: &mut egui::Ui,
+    p: &crate::theme::Palette,
+    full_id: &str,
+    label: Option<&str>,
+    hover: &str,
+) -> bool {
+    if full_id.is_empty() {
+        return false;
+    }
+    let short = crate::ask_history::short_id(full_id);
+    let text = match label {
+        Some(prefix) => format!("{prefix} {short}"),
+        None => format!("#{short}"),
+    };
+    let mem_id = egui::Id::unique(("id_tag_copied", ui.scope_id(), full_id));
+    let now = ui.ctx().input(|i| i.time);
+    let copied_at = ui.ctx().data(|d| d.get_temp::<f64>(mem_id));
+    let age = copied_at.map(|at| now - at);
+    let recently_copied = age.is_some_and(|dt| dt >= 0.0 && dt < ID_TAG_COPIED_SECS);
+    if !recently_copied && copied_at.is_some() {
+        ui.ctx().data_mut(|d| d.remove::<f64>(mem_id));
+    }
+    let (display, color, tooltip) = if recently_copied {
+        (
+            format!("✔ {text}"),
+            p.good,
+            format!("{}\n{full_id}", t!("Copied ID")),
+        )
+    } else {
+        (text, p.weak, format!("{hover}\n{full_id}"))
+    };
+    let button = egui::Button::new(
+        RichText::new(display)
+            .size(size::XS)
+            .monospace()
+            .color(color),
+    )
+    .frame(false);
+    let response = ui.add(button).on_hover_text(tooltip);
+    if response.clicked() {
+        ui.ctx().copy_text(full_id.to_string());
+        ui.ctx().data_mut(|d| d.insert_temp(mem_id, now));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(ID_TAG_COPIED_SECS));
+        return true;
+    }
+    if let Some(dt) = age.filter(|_| recently_copied) {
+        let remaining = (ID_TAG_COPIED_SECS - dt).max(0.05);
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+    }
+    false
+}
+
 /// Star fill. For gold *text*, use `pal(ui).gold`, which is darker in light mode.
 pub const GOLD: Color32 = Color32::from_rgb(250, 204, 21);
 pub const DIM: Color32 = Color32::from_gray(85);
@@ -449,6 +510,23 @@ pub fn pill(ui: &mut egui::Ui, text: RichText, fill: Color32, stroke: Stroke) ->
     pill_padded(ui, text, fill, stroke, vec2(16.0, 6.0))
 }
 
+/// Paints `text` on one line inside `rect`, elided with `…` when it does not fit.
+pub fn paint_text_elided(painter: &Painter, rect: Rect, text: &str, font: FontId, color: Color32) {
+    if rect.width() <= 1.0 {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping {
+        max_width: rect.width(),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = painter.layout_job(job);
+    let pos = Pos2::new(rect.left(), rect.center().y - galley.size().y * 0.5);
+    painter.galley(pos, galley, color);
+}
+
 fn pill_padded(
     ui: &mut egui::Ui,
     text: RichText,
@@ -717,7 +795,15 @@ fn dim(p: &Painter) -> Color32 {
 }
 
 /// Four LB diamonds starting at `left_center`, filled up to `lb`.
+/// MLB (`lb >= 4`) highlights all four diamonds in gold.
 pub fn draw_lb(p: &Painter, left_center: Pos2, lb: u8, r: f32) {
+    let lb = lb.min(4);
+    let fill_on = if lb >= 4 { GOLD } else { LB_ON };
+    let outline = if p.ctx().global_style().visuals.dark_mode {
+        Color32::from_white_alpha(65)
+    } else {
+        Color32::from_black_alpha(60)
+    };
     for i in 0..4u8 {
         let c = Pos2::new(
             left_center.x + r + f32::from(i) * (2.0 * r + 2.5),
@@ -725,13 +811,147 @@ pub fn draw_lb(p: &Painter, left_center: Pos2, lb: u8, r: f32) {
         );
         let pts = vec![
             c + vec2(0.0, -r),
-            c + vec2(r * 0.8, 0.0),
+            c + vec2(r * 0.82, 0.0),
             c + vec2(0.0, r),
-            c + vec2(-r * 0.8, 0.0),
+            c + vec2(-r * 0.82, 0.0),
         ];
-        let fill = if i < lb { LB_ON } else { dim(p) };
-        p.add(Shape::convex_polygon(pts, fill, Stroke::NONE));
+        let (fill, stroke) = if i < lb {
+            (fill_on, Stroke::NONE)
+        } else {
+            (dim(p), Stroke::new(0.8, outline))
+        };
+        p.add(Shape::convex_polygon(pts, fill, stroke));
     }
+}
+
+/// Compact display text for a card's limit break (`0LB`..`3LB`, or `MLB` at 4).
+pub fn lb_label(lb: u8) -> String {
+    let lb = lb.min(4);
+    if lb >= 4 {
+        "MLB".to_string()
+    } else {
+        format!("{lb}LB")
+    }
+}
+
+/// Readable foreground color for an LB badge/label on the active theme.
+pub fn lb_color(ui: &egui::Ui, lb: u8) -> Color32 {
+    if lb >= 4 {
+        readable(ui, pal(ui).gold)
+    } else if lb > 0 {
+        readable(ui, LB_ON)
+    } else {
+        pal(ui).weak
+    }
+}
+
+/// Level-cap breakdown tooltip for every limit break tier of `rarity`.
+pub fn lb_caps_tooltip(rarity: crate::data::Rarity) -> String {
+    let parts: Vec<String> = (0..=4u8)
+        .map(|lb| format!("{} Lv {}", lb_label(lb), rarity.max_level(lb)))
+        .collect();
+    format!("{}: {}", rarity.label(), parts.join(" · "))
+}
+
+/// Interactive 4-diamond Limit Break ("hột") selector (`0LB`–`3LB`/`MLB`) with a compact label.
+/// Clicking the current top filled diamond steps down by one so `0LB` is reachable in one click.
+pub fn lb_selector(
+    ui: &mut egui::Ui,
+    lb: &mut u8,
+    rarity: Option<crate::data::Rarity>,
+    r: f32,
+    id_salt: impl egui::AsIdSalt,
+) -> bool {
+    let mut changed = false;
+    *lb = (*lb).min(4);
+    let step = 2.0 * r + 3.5;
+    let total_w = 4.0 * step;
+    let h = (2.0 * r + 6.0).max(18.0);
+    let p = pal(ui);
+    let tip = rarity.map_or_else(
+        || t!("Click a diamond to set limit break (0LB–MLB)").to_string(),
+        |rar| {
+            format!(
+                "{}\n{}",
+                lb_caps_tooltip(rar),
+                t!("Click a diamond to set limit break (0LB–MLB)")
+            )
+        },
+    );
+    ui.push_id(id_salt, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            let (rect, resp) = ui.allocate_exact_size(vec2(total_w, h), Sense::click());
+            let hover_pos = resp.hover_pos();
+            let hovered_idx = hover_pos.and_then(|pos| {
+                let rel = pos.x - rect.left();
+                if rel >= 0.0 && rel <= total_w {
+                    Some((rel / step).floor().clamp(0.0, 3.0) as u8)
+                } else {
+                    None
+                }
+            });
+            let preview = hovered_idx.map(|idx| if *lb == idx + 1 { idx } else { idx + 1 });
+            let active_lb = preview.unwrap_or(*lb);
+            let fill_on = if active_lb >= 4 { GOLD } else { LB_ON };
+            let outline = if ui.visuals().dark_mode {
+                Color32::from_white_alpha(90)
+            } else {
+                Color32::from_black_alpha(75)
+            };
+            let painter = ui.painter();
+            for i in 0..4u8 {
+                let c = Pos2::new(
+                    rect.left() + r + 1.5 + f32::from(i) * step,
+                    rect.center().y,
+                );
+                let rr = if hovered_idx == Some(i) { r + 0.8 } else { r };
+                let pts = vec![
+                    c + vec2(0.0, -rr),
+                    c + vec2(rr * 0.82, 0.0),
+                    c + vec2(0.0, rr),
+                    c + vec2(-rr * 0.82, 0.0),
+                ];
+                let (fill, stroke) = if i < active_lb {
+                    (fill_on, Stroke::NONE)
+                } else {
+                    (dim(painter), Stroke::new(1.0, outline))
+                };
+                painter.add(Shape::convex_polygon(pts, fill, stroke));
+            }
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked()
+                && let Some(idx) = hovered_idx
+            {
+                let next = if *lb == idx + 1 { idx } else { idx + 1 };
+                if next != *lb {
+                    *lb = next;
+                    changed = true;
+                }
+            }
+            resp.on_hover_text(tip);
+            let label = lb_label(*lb);
+            let fg = lb_color(ui, *lb);
+            let bg = if *lb >= 4 {
+                p.gold.gamma_multiply(0.18)
+            } else if *lb > 0 {
+                LB_ON.gamma_multiply(0.14)
+            } else {
+                p.raised
+            };
+            egui::Frame::new()
+                .fill(bg)
+                .stroke(Stroke::new(1.0, fg.gamma_multiply(0.45)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(5, 1))
+                .show(ui, |ui| {
+                    ui.label(semibold(label, (r * 1.9).clamp(10.0, 12.0)).color(fg));
+                });
+        });
+    });
+    changed
 }
 
 /// LB diamonds as a widget.
@@ -1644,6 +1864,8 @@ pub enum ToastAction {
     Undo,
     /// Open a saved plan in the Planner.
     OpenPlan(std::path::PathBuf),
+    /// Undo an agent Draft snapshot by its index in `agent.undo`.
+    AgentUndo(usize),
 }
 
 #[derive(Clone)]
@@ -1726,6 +1948,49 @@ pub fn toasts_now(ctx: &egui::Context) -> Vec<(String, ToastKind)> {
         .into_iter()
         .map(|t| (t.text, t.kind))
         .collect()
+}
+
+/// The center of the first painted text shape whose galley text matches `text` (for tests).
+#[cfg(test)]
+pub fn painted_text_center(out: &egui::FullOutput, text: &str) -> Option<Pos2> {
+    fn find(shape: &Shape, text: &str) -> Option<Pos2> {
+        match shape {
+            Shape::Text(t) if t.galley.text() == text => {
+                Some(Rect::from_min_size(t.pos, t.galley.size()).center())
+            }
+            Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, text)),
+            _ => None,
+        }
+    }
+    out.shapes.iter().find_map(|clipped| find(&clipped.shape, text))
+}
+
+/// Sends a primary button press at `pos` and release on the next frame, returning the release
+/// frame's output (for tests).
+#[cfg(test)]
+pub fn click_at(
+    ctx: &egui::Context,
+    screen: Rect,
+    pos: Pos2,
+    mut run_ui: impl FnMut(&mut egui::Ui),
+) -> egui::FullOutput {
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let input = |events| egui::RawInput {
+        screen_rect: Some(screen),
+        events,
+        ..Default::default()
+    };
+    test_frame(
+        ctx,
+        input(vec![egui::Event::PointerMoved(pos), button(true)]),
+        &mut run_ui,
+    );
+    test_frame(ctx, input(vec![button(false)]), &mut run_ui)
 }
 
 /// Draw the toasts over everything; returns the action of a toast button clicked this frame.
@@ -2186,5 +2451,19 @@ mod tests {
         let t = super::today();
         assert_eq!(t.len(), 10);
         assert!(t.starts_with("20"));
+    }
+
+    #[test]
+    fn lb_label_and_caps_tooltip_match_rarity_rules() {
+        assert_eq!(super::lb_label(0), "0LB");
+        assert_eq!(super::lb_label(3), "3LB");
+        assert_eq!(super::lb_label(4), "MLB");
+        assert_eq!(super::lb_label(9), "MLB");
+        let ssr = super::lb_caps_tooltip(crate::data::Rarity::SSR);
+        assert!(ssr.contains("0LB Lv 30") && ssr.contains("MLB Lv 50"), "{ssr}");
+        let sr = super::lb_caps_tooltip(crate::data::Rarity::SR);
+        assert!(sr.contains("0LB Lv 25") && sr.contains("MLB Lv 45"), "{sr}");
+        let r = super::lb_caps_tooltip(crate::data::Rarity::R);
+        assert!(r.contains("0LB Lv 20") && r.contains("MLB Lv 40"), "{r}");
     }
 }

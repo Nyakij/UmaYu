@@ -8,13 +8,15 @@ use std::sync::{Arc, mpsc};
 use eframe::egui;
 
 use crate::App;
+use crate::deck_advisor::{AnalysisDepth, DeckAiOptions, DeckAnalysisProgress};
+use crate::recommend::{RecommendEnv, RecommendedDeckSet};
 use crate::sim::builder::build_skill_data;
 use crate::sim::params::strategy_name;
 use crate::sim::run::{
     ChartRow, Progress, UmaBuild, chart_options, race_params, run_chart, run_comparison,
 };
 use crate::sim::solver::Perspective;
-use crate::tab_planner::{SkillJob, SkillValues, umalator_hash};
+use crate::tab_planner::{DeckAnalysisSummary, DeckJob, SkillJob, SkillValues, umalator_hash};
 use crate::tab_sim::{conditions_text, game_time};
 use crate::ui_util::today;
 
@@ -183,59 +185,194 @@ impl App {
         Ok(())
     }
 
-    pub(crate) fn planner_poll(&mut self, ctx: &egui::Context) {
-        let Some(job) = &self.planner.skill_job else {
+    /// Kick off the deep 6-card deck analysis for the working plan in the background. With
+    /// `replace_all` every slot is re-picked; otherwise the cards already in the deck stay locked.
+    pub(crate) fn start_planner_deck_job(&mut self, ctx: &egui::Context, replace_all: bool) {
+        let Some(trainee) = self
+            .planner
+            .plan
+            .trainee
+            .filter(|id| self.kb.umas.contains_key(id))
+        else {
+            self.toast(
+                t!("Pick a trainee before recommending a deck.").to_string(),
+                crate::ui_util::ToastKind::Info,
+            );
             return;
         };
-        match job.rx().try_recv() {
-            Ok((rows, speed_gain)) => {
-                let job = self.planner.skill_job.take().expect("job present");
-                let w_speed = self.plan_weights()[0];
-                let stats_per_length = speed_gain.map(|g| 50.0 * w_speed / g);
-                // A skill point's worth: lengths per SP of the better half of skills, at half value
-                // (the last skills a budget buys are worse), in stat points.
-                let mut eff: Vec<f64> = rows
-                    .iter()
-                    .filter_map(|r| {
-                        let sp = self.kb.skills.get(&r.id)?.sp;
-                        (sp > 0 && r.mean > 0.0).then(|| r.mean / f64::from(sp))
-                    })
-                    .collect();
-                eff.sort_by(|a, b| b.total_cmp(a));
-                let top = &eff[..eff.len().min(10)];
-                let sp_value = (!top.is_empty()).then(|| {
-                    top.iter().sum::<f64>() / top.len() as f64
-                        * 0.5
-                        * stats_per_length.unwrap_or(60.0)
-                });
-                self.planner.skill_values = Some(SkillValues {
-                    key: job.key(),
-                    rows: rows
-                        .into_iter()
-                        .map(|r| (r.id, r))
-                        .collect::<HashMap<u32, ChartRow>>(),
-                    stats_per_length,
-                    sp_value,
-                    label: job.label().to_string(),
-                });
-                self.planner.rank_cache.borrow_mut().clear();
-                let mut msg = tf!("Simulated {} skills on {}.", job.count(), job.label());
-                if job.then_pick() {
-                    msg = format!("{msg} {}", self.auto_pick_skills());
+        if let Some(job) = self.planner.deck_job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        let mut plan = self.planner.plan.clone();
+        plan.trainee = Some(trainee);
+        let mut locked = [false; 6];
+        if replace_all {
+            plan.deck = [None; 5];
+            plan.friend = None;
+        } else {
+            for slot in 0..5 {
+                locked[slot] = plan.deck[slot].is_some();
+            }
+            locked[5] = plan.friend.is_some();
+        }
+        let progress = Arc::new(DeckAnalysisProgress::default());
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let kb = self.kb.clone();
+        let roster = self.roster.clone();
+        let sim_data = self.sim_data.clone();
+        let provider = crate::inheritance::detect_ai_provider(self);
+        let privacy = self.privacy_options();
+        let use_ai = self.planner.deck_use_ai;
+        let thinking = self.ask.thinking;
+        let (tx, rx) = mpsc::channel();
+        let worker_progress = progress.clone();
+        let worker_cancel = cancel.clone();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let env = RecommendEnv {
+                kb: &kb,
+                roster: &roster,
+                sim_data: sim_data.as_deref(),
+            };
+            let ai = DeckAiOptions {
+                provider,
+                privacy,
+                use_ai,
+                thinking,
+                ..Default::default()
+            };
+            let result = crate::deck_advisor::recommend_plan_deep(
+                &env,
+                &plan,
+                locked,
+                AnalysisDepth::Deep,
+                Some(&ai),
+                Some(worker_progress),
+                Some(worker_cancel),
+            );
+            let _ = tx.send(result);
+            repaint.request_repaint();
+        });
+        self.planner.deck_job = Some(DeckJob {
+            progress,
+            cancel,
+            rx,
+            replace_all,
+        });
+        ctx.request_repaint();
+    }
+
+    /// Polls the background skill simulation and deep deck analysis jobs.
+    pub(crate) fn planner_poll(&mut self, ctx: &egui::Context) {
+        if let Some(job) = &self.planner.skill_job {
+            match job.rx().try_recv() {
+                Ok((rows, speed_gain)) => {
+                    let job = self.planner.skill_job.take().expect("job present");
+                    let w_speed = self.plan_weights()[0];
+                    let stats_per_length = speed_gain.map(|g| 50.0 * w_speed / g);
+                    // A skill point's worth: lengths per SP of the better half of skills, at half value
+                    // (the last skills a budget buys are worse), in stat points.
+                    let mut eff: Vec<f64> = rows
+                        .iter()
+                        .filter_map(|r| {
+                            let sp = self.kb.skills.get(&r.id)?.sp;
+                            (sp > 0 && r.mean > 0.0).then(|| r.mean / f64::from(sp))
+                        })
+                        .collect();
+                    eff.sort_by(|a, b| b.total_cmp(a));
+                    let top = &eff[..eff.len().min(10)];
+                    let sp_value = (!top.is_empty()).then(|| {
+                        top.iter().sum::<f64>() / top.len() as f64
+                            * 0.5
+                            * stats_per_length.unwrap_or(60.0)
+                    });
+                    self.planner.skill_values = Some(SkillValues {
+                        key: job.key(),
+                        rows: rows
+                            .into_iter()
+                            .map(|r| (r.id, r))
+                            .collect::<HashMap<u32, ChartRow>>(),
+                        stats_per_length,
+                        sp_value,
+                        label: job.label().to_string(),
+                    });
+                    self.planner.rank_cache.borrow_mut().clear();
+                    let mut msg = tf!("Simulated {} skills on {}.", job.count(), job.label());
+                    if job.then_pick() {
+                        msg = format!("{msg} {}", self.auto_pick_skills());
+                    }
+                    self.planner.skill_status = Some((msg, false));
                 }
-                self.planner.skill_status = Some((msg, false));
-            }
-            Err(mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(150))
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.planner.skill_job = None;
-                self.planner.skill_status = Some((
-                    t!("The skill simulation stopped unexpectedly.").into(),
-                    true,
-                ));
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(150))
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.planner.skill_job = None;
+                    self.planner.skill_status = Some((
+                        t!("The skill simulation stopped unexpectedly.").into(),
+                        true,
+                    ));
+                }
             }
         }
+        if let Some(job) = &self.planner.deck_job {
+            match job.rx.try_recv() {
+                Ok(result) => {
+                    let job = self.planner.deck_job.take().expect("job present");
+                    match result {
+                        Some(set) => self.apply_planner_deck_set(ctx, &set, job.replace_all),
+                        None => self.toast(
+                            t!("The deck analysis found no legal 6-card deck for this plan.")
+                                .to_string(),
+                            crate::ui_util::ToastKind::Error,
+                        ),
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(150))
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.planner.deck_job = None;
+                    self.toast(
+                        t!("The deck analysis stopped unexpectedly.").to_string(),
+                        crate::ui_util::ToastKind::Error,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Apply a finished deep deck analysis to the working plan as one undoable change.
+    fn apply_planner_deck_set(
+        &mut self,
+        ctx: &egui::Context,
+        set: &RecommendedDeckSet,
+        replace_all: bool,
+    ) {
+        let idx = self.agent_snapshot(t!("Deep deck recommendation"));
+        if replace_all {
+            self.planner.plan.deck = [None; 5];
+        }
+        for slot in 0..5 {
+            self.planner.plan.deck[slot] = set.cards.get(slot).map(|card| card.id);
+        }
+        self.planner.plan.friend = set.friend.as_ref().map(|card| card.id);
+        if let Some(friend) = set.friend.as_ref() {
+            self.planner.plan.friend_lb = friend.lb;
+        }
+        self.planner.deck_analysis = Some(DeckAnalysisSummary::from_set(
+            set,
+            self.planner.plan.friend_lb,
+        ));
+        self.planner.skill_status = None;
+        self.planner.rank_cache.borrow_mut().clear();
+        crate::ui_util::toast_action(
+            ctx,
+            tf!("Deep analysis applied: {}", set.title),
+            crate::ui_util::ToastKind::Success,
+            t!("↶ Undo"),
+            crate::ui_util::ToastAction::AgentUndo(idx),
+        );
     }
 
     /// Headless: load a saved plan, race it like the Planner's Simulate button (1000 runs, a fixed
@@ -461,5 +598,122 @@ impl SkillJob {
     }
     pub fn cancel(&self) {
         self.progress.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::Rarity;
+    use crate::deck_advisor::DeckAnalysisEngine;
+    use crate::knowledge::{Distance, Style, Surface};
+    use crate::recommend::DeckSlotCard;
+
+    /// A finished deep analysis over six distinct SSR characters from the sample roster.
+    fn sample_set(app: &crate::App) -> RecommendedDeckSet {
+        let trainee_name = app.kb.umas[&100601].name.clone();
+        let mut used = vec![trainee_name];
+        let mut cards: Vec<DeckSlotCard> = Vec::new();
+        for card in &app.roster.cards {
+            let Some(info) = app.kb.cards.get(&card.id) else {
+                continue;
+            };
+            if Rarity::from_id(card.id) != Some(Rarity::SSR) || used.contains(&info.uma) {
+                continue;
+            }
+            used.push(info.uma.clone());
+            let borrowed = cards.len() == 5;
+            let mut slot =
+                crate::recommend::deck_slot_card_in(&app.roster, card.id, "test", borrowed);
+            slot.stat_summary = "Training 10".into();
+            slot.skill_summary = "1 fitting skill".into();
+            slot.card_score = Some(42.0);
+            cards.push(slot);
+            if cards.len() == 6 {
+                break;
+            }
+        }
+        assert_eq!(cards.len(), 6, "six distinct sample cards");
+        let friend = cards.pop();
+        RecommendedDeckSet {
+            title: "Deep deck analysis".into(),
+            uma_id: 100601,
+            style: Style::Pace,
+            surface: Surface::Turf,
+            distance: Distance::Medium,
+            scenario: "Trackblazer".into(),
+            inferred_goal: false,
+            cards,
+            friend,
+            expected_stats: Some([1200.0, 800.0, 1000.0, 600.0, 900.0]),
+            expected_sp: Some(1500.0),
+            claim_basis: "simulation".into(),
+            deck_score: Some(1234.0),
+            synergy_verdict: "Verified 6-card deck".into(),
+            strengths: vec!["Balanced 6-card set".into()],
+            warnings: Vec::new(),
+            top_skills: vec!["Corner Adept".into()],
+            engine: DeckAnalysisEngine::LocalDeep,
+            ai_notice: None,
+        }
+    }
+
+    fn finished_job(set: RecommendedDeckSet, replace_all: bool) -> DeckJob {
+        let (tx, rx) = mpsc::channel();
+        tx.send(Some(set)).expect("send the finished set");
+        DeckJob {
+            progress: Arc::new(DeckAnalysisProgress::default()),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            rx,
+            replace_all,
+        }
+    }
+
+    #[test]
+    fn planner_poll_applies_a_deep_deck_job_undoably() {
+        let mut app = crate::App::for_tests();
+        let set = sample_set(&app);
+        app.planner.plan.trainee = Some(100601);
+        app.planner.plan.deck = [None; 5];
+        app.planner.plan.friend = None;
+        app.planner.deck_job = Some(finished_job(set.clone(), true));
+        let undo_before = app.agent.undo.len();
+        let ctx = egui::Context::default();
+        app.planner_poll(&ctx);
+        let expected: Vec<Option<u32>> = set.cards.iter().map(|card| Some(card.id)).collect();
+        assert_eq!(app.planner.plan.deck.to_vec(), expected);
+        assert_eq!(
+            app.planner.plan.friend,
+            set.friend.as_ref().map(|card| card.id)
+        );
+        let summary = app
+            .planner
+            .deck_analysis
+            .as_ref()
+            .expect("a deck analysis summary");
+        let mut expected_deck = expected;
+        expected_deck.push(set.friend.as_ref().map(|card| card.id));
+        assert_eq!(summary.deck.to_vec(), expected_deck);
+        assert_eq!(summary.cards.len(), 6);
+        assert_eq!(summary.title, set.title);
+        assert_eq!(summary.engine_label, set.engine.label());
+        assert!(!summary.is_ai);
+        assert_eq!(summary.synergy_verdict, set.synergy_verdict);
+        assert_eq!(summary.expected_sp, set.expected_sp);
+        assert_eq!(summary.expected_stats, set.expected_stats);
+        assert_eq!(summary.top_skills, set.top_skills);
+        assert_eq!(app.agent.undo.len(), undo_before + 1);
+        assert!(app.planner.deck_job.is_none());
+        assert!(app.agent_undo(undo_before).is_ok());
+        assert_eq!(app.planner.plan.deck, [None; 5]);
+    }
+
+    #[test]
+    fn start_planner_deck_job_needs_a_trainee() {
+        let mut app = crate::App::for_tests();
+        app.planner.plan.trainee = None;
+        let ctx = egui::Context::default();
+        app.start_planner_deck_job(&ctx, true);
+        assert!(app.planner.deck_job.is_none());
     }
 }

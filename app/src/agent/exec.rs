@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use eframe::egui;
 use serde_json::{Value, json};
 
-use super::{Approval, Exec, Kind, OpenAt, SimSetup, Snapshot, ToolOut, Visual, Wait};
+use super::{Approval, DeckSetVisual, Exec, Kind, OpenAt, SimSetup, Snapshot, ToolOut, Visual, Wait};
 use crate::App;
 use crate::knowledge::{Distance, EventPreset, Style, Surface, grade_rank};
 use crate::onboarding::Edit;
@@ -85,17 +85,24 @@ const LOG_KEYS: [&str; 5] = [
     "sparks",
 ];
 
+/// The background deep deck analysis for `suggest_card_sets` (`Wait::SuggestDeckSets`).
+pub(crate) struct SuggestJob {
+    pub(crate) progress: std::sync::Arc<crate::deck_advisor::DeckAnalysisProgress>,
+    pub(crate) cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) rx: std::sync::mpsc::Receiver<
+        Result<Vec<crate::recommend::RecommendedDeckSet>, String>,
+    >,
+    pub(crate) result: Option<Result<Vec<crate::recommend::RecommendedDeckSet>, String>>,
+    pub(crate) uma_id: u32,
+    pub(crate) uma_label: String,
+}
+
 impl App {
     // -----------------------------------------------------------------------
     // Lookups shared by the tools
 
-    pub(crate) fn find_uma_id(&self, q: &str) -> Result<u32, String> {
+    fn find_uma_candidates(&self, q: &str) -> Vec<u32> {
         let ql = q.trim().to_lowercase();
-        if let Ok(id) = ql.parse::<u32>()
-            && self.kb.umas.contains_key(&id)
-        {
-            return Ok(id);
-        }
         let mut hits: Vec<u32> = self
             .kb
             .umas
@@ -118,6 +125,17 @@ impl App {
                 .collect();
         }
         hits.sort_by_key(|id| (self.owned_uma(*id).is_none(), *id));
+        hits
+    }
+
+    pub(crate) fn find_uma_id(&self, q: &str) -> Result<u32, String> {
+        let ql = q.trim().to_lowercase();
+        if let Ok(id) = ql.parse::<u32>()
+            && self.kb.umas.contains_key(&id)
+        {
+            return Ok(id);
+        }
+        let hits = self.find_uma_candidates(q);
         match hits.as_slice() {
             [] => Err(format!("No uma matches '{q}'.")),
             [one] => Ok(*one),
@@ -577,7 +595,43 @@ impl App {
                 })
             }
             "get_uma" => {
-                let id = self.find_uma_id(input["query"].as_str().unwrap_or_default())?;
+                let q = input["query"].as_str().unwrap_or_default();
+                let id = match self.find_uma_id(q) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        let candidates = self.find_uma_candidates(q);
+                        if candidates.len() <= 1 {
+                            return Err(err);
+                        }
+                        let lines: Vec<String> = candidates
+                            .iter()
+                            .map(|id| {
+                                let u = &self.kb.umas[id];
+                                let unique = u.unique_skill.map_or_else(
+                                    || "unknown".to_string(),
+                                    |s| self.kb.skill_name(s),
+                                );
+                                format!(
+                                    "- {} [{}] (id {}, released {}, unique: {}){}",
+                                    u.name,
+                                    u.outfit,
+                                    u.id,
+                                    u.release,
+                                    unique,
+                                    if self.owned_uma(*id).is_some() {
+                                        " [owned]"
+                                    } else {
+                                        ""
+                                    }
+                                )
+                            })
+                            .collect();
+                        return Ok(format!(
+                            "Multiple trainees match '{q}'. Call get_uma again with the exact outfit name or numeric id:\n{}",
+                            lines.join("\n")
+                        ));
+                    }
+                };
                 let i = &self.kb.umas[&id];
                 let owned = self.owned_uma(id);
                 let a = &i.aptitude;
@@ -1066,6 +1120,75 @@ impl App {
         }
     }
 
+    fn run_web_search_tool(&mut self, input: &Value) -> Result<String, String> {
+        let query = input["query"].as_str().unwrap_or_default().trim();
+        if query.is_empty() {
+            return Err("web_search requires a non-empty query.".into());
+        }
+        let max_results = input["max_results"]
+            .as_u64()
+            .unwrap_or(crate::ai_search::MAX_RESULTS_LIMIT as u64)
+            .clamp(1, crate::ai_search::MAX_RESULTS_LIMIT as u64) as usize;
+        if self.agent.web_searches >= crate::ai_search::MAX_WEB_SEARCHES_PER_QUESTION {
+            return Ok(format!(
+                "Web search limit reached ({} calls per question). Answer using the local game data and results already gathered.",
+                crate::ai_search::MAX_WEB_SEARCHES_PER_QUESTION
+            ));
+        }
+        let search_cfg = if self.agent.mcp {
+            crate::ai_search::SearchConfig::load_fresh()
+        } else {
+            self.ask.search
+        };
+        let privacy = self.privacy_options();
+        let lang = crate::lang::current();
+        let cancel = crate::ai_security::WinHttpCancelHandle::default();
+
+        // Gemini combined-tool fallback: reuse grounded Google Search without functionDeclarations.
+        if !self.agent.mcp && self.agent.gemini_search_fallback && search_cfg.native_enabled {
+            if let Some(key) = self.ask.google_key() {
+                let model = self.ask.google.model.clone();
+                self.agent.web_searches += 1;
+                let (summary, sources) = crate::ask_gemini::grounded_search(
+                    query,
+                    lang,
+                    &key,
+                    &model,
+                    &privacy,
+                    &cancel,
+                )?;
+                self.agent.last_web_sources.extend(sources.clone());
+                return Ok(serde_json::json!({
+                    "query": query,
+                    "provider": "google_search",
+                    "claim_label": "online search",
+                    "summary": summary,
+                    "sources": sources,
+                })
+                .to_string());
+            }
+        }
+
+        if !search_cfg.third_party_enabled {
+            return Ok("Third-party web search (SerpAPI) is currently turned OFF. Answer from local game data, or ask the user to enable Web Search and save a SerpAPI key in Settings → AI assistant.".into());
+        }
+        let Some(key) = crate::ai_search::load_serpapi_key() else {
+            return Ok("No SerpAPI key is configured in the Windows Credential Vault (UmaYu/SerpApiKey) or SERPAPI_API_KEY. Answer from local game data, or ask the user to save a SerpAPI key in Settings → AI assistant.".into());
+        };
+        self.agent.web_searches += 1;
+        let items = crate::ai_search::serpapi_search(
+            query,
+            lang,
+            max_results,
+            &key,
+            &privacy,
+            &cancel,
+        )?;
+        let sources = crate::ai_search::sources_from_items(&items);
+        self.agent.last_web_sources.extend(sources);
+        Ok(crate::ai_search::format_results_for_tool(query, &items))
+    }
+
     fn account_summary(&self) -> String {
         use std::fmt::Write;
         let r = &self.roster;
@@ -1458,6 +1581,221 @@ impl App {
         out
     }
 
+    /// Resolve a trainee for card-set suggestions: when a bare name matches several outfits,
+    /// pick the account's best owned copy (else the newest id) instead of stopping.
+    fn resolve_uma_for_sets(&self, q: &str) -> Result<u32, String> {
+        match self.find_uma_id(q) {
+            Ok(id) => Ok(id),
+            Err(e) => {
+                let ql = q.trim().to_lowercase();
+                let mut hits: Vec<u32> = self
+                    .kb
+                    .umas
+                    .values()
+                    .filter(|u| {
+                        format!("{} [{}]", u.name, u.outfit)
+                            .to_lowercase()
+                            .contains(&ql)
+                            || u.name.to_lowercase() == ql
+                    })
+                    .map(|u| u.id)
+                    .collect();
+                if hits.is_empty() {
+                    return Err(e);
+                }
+                hits.sort_by(|a, b| {
+                    let oa = self.owned_uma(*a);
+                    let ob = self.owned_uma(*b);
+                    ob.is_some()
+                        .cmp(&oa.is_some())
+                        .then_with(|| {
+                            ob.map_or(0, |o| o.potential)
+                                .cmp(&oa.map_or(0, |o| o.potential))
+                        })
+                        .then_with(|| ob.map_or(0, |o| o.stars).cmp(&oa.map_or(0, |o| o.stars)))
+                        .then_with(|| b.cmp(a))
+                });
+                Ok(hits[0])
+            }
+        }
+    }
+
+    /// The deep deck analysis for the Ask model: every audited card, the whole-deck verdict and
+    /// the expected simulation numbers, each claim grounded in the set's own fields.
+    fn suggest_card_sets_text(
+        &self,
+        sets: &[crate::recommend::RecommendedDeckSet],
+        uma_id: u32,
+    ) -> String {
+        let info = &self.kb.umas[&uma_id];
+        let apt = &info.aptitude;
+        let mut out = format!("Card sets for {}", self.uma_label(uma_id));
+        if sets[0].inferred_goal {
+            out += ", goal auto-selected from her aptitudes";
+        }
+        out += ":\n";
+        for set in sets {
+            out += &format!(
+                "\n{} — {} {} · {} {} · {} {}, scenario {}, engine {}, basis: {}\n",
+                set.title,
+                set.surface.label(),
+                apt.surface(set.surface),
+                set.distance.label(),
+                apt.distance(set.distance),
+                set.style.short(),
+                apt.style(set.style),
+                set.scenario,
+                set.engine.label(),
+                set.claim_basis
+            );
+            for (i, c) in set.cards.iter().enumerate() {
+                let mut parts = vec![if c.owned {
+                    format!("owned LB{} Lv{}", c.lb, c.level)
+                } else {
+                    format!("not owned, shown at MLB Lv{}", c.level)
+                }];
+                if let Some(score) = c.card_score {
+                    parts.push(format!("score {:.0}", score));
+                }
+                parts.extend(
+                    [&c.stat_summary, &c.skill_summary, &c.role_reason]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .cloned(),
+                );
+                out += &format!(
+                    "  {}. {} — {}\n",
+                    i + 1,
+                    self.card_label(c.id),
+                    parts.join("; ")
+                );
+            }
+            if let Some(f) = &set.friend {
+                let mut parts = vec![format!("MLB Lv{}", f.level)];
+                if let Some(score) = f.card_score {
+                    parts.push(format!("score {:.0}", score));
+                }
+                parts.extend(
+                    [&f.stat_summary, &f.skill_summary, &f.role_reason]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .cloned(),
+                );
+                out += &format!(
+                    "  Friend borrow: {} — {}\n",
+                    self.card_label(f.id),
+                    parts.join("; ")
+                );
+            }
+            if let (Some(st), Some(sp)) = (set.expected_stats, set.expected_sp) {
+                out += &format!(
+                    "  Expected (simulation): Speed {:.0} · Stamina {:.0} · Power {:.0} · Guts {:.0} · Wit {:.0} · SP {:.0}\n",
+                    st[0], st[1], st[2], st[3], st[4], sp
+                );
+            }
+            if !set.synergy_verdict.is_empty() {
+                out += &format!("  Whole-deck synergy: {}\n", set.synergy_verdict);
+            }
+            if !set.strengths.is_empty() {
+                out += &format!("  Strengths: {}\n", set.strengths.join("; "));
+            }
+            if !set.warnings.is_empty() {
+                out += &format!("  Warnings: {}\n", set.warnings.join("; "));
+            }
+            if !set.top_skills.is_empty() {
+                out += &format!("  Key combined skills: {}\n", set.top_skills.join(", "));
+            }
+            if let Some(notice) = &set.ai_notice
+                && !notice.is_empty()
+            {
+                out += &format!("  AI notice: {}\n", notice);
+            }
+        }
+        out += "\nModel and simulation output, suggestions not game data: each set has 5 own cards plus 1 Friend Borrow; label claims (data / simulation / community meta / opinion).\n";
+        out
+    }
+
+    /// Start the deep deck analysis on a worker thread: `suggest_card_sets` finishes through
+    /// `Wait::SuggestDeckSets` instead of blocking the UI.
+    fn start_suggest_card_sets(&mut self, ctx: &egui::Context, input: &Value) -> Exec {
+        let Some(uma_q) = text(input, "uma") else {
+            return Exec::Done(ToolOut::err(t!("Missing \"uma\".")));
+        };
+        let uma_id = match self.resolve_uma_for_sets(uma_q) {
+            Ok(id) => id,
+            Err(e) => return Exec::Done(ToolOut::err(e)),
+        };
+        let count = int(input, "count").unwrap_or(1).clamp(1, 3) as usize;
+        let style = parse_style(&input["style"]);
+        let surface = parse_surface(&input["surface"]);
+        let distance = parse_distance(&input["distance"]);
+        let scenario = match text(input, "scenario") {
+            Some(s) => match self.check_scenario(s) {
+                Ok(name) => Some(name),
+                Err(e) => return Exec::Done(ToolOut::err(e)),
+            },
+            None => None,
+        };
+        let owned_only = input["owned_only"].as_bool().unwrap_or(false);
+        let deep = input["deep"].as_bool().unwrap_or(true);
+        if let Some(j) = &self.agent.suggest_job {
+            j.cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let kb = self.kb.clone();
+        let roster = self.roster.clone();
+        let sim_data = self.sim_data.clone();
+        let uma_label = self.uma_label(uma_id);
+        let label = uma_label.clone();
+        let progress = std::sync::Arc::new(crate::deck_advisor::DeckAnalysisProgress::default());
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_progress = progress.clone();
+        let worker_cancel = cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            let env = crate::recommend::RecommendEnv {
+                kb: &kb,
+                roster: &roster,
+                sim_data: sim_data.as_deref(),
+            };
+            let depth = if deep {
+                crate::deck_advisor::AnalysisDepth::Deep
+            } else {
+                crate::deck_advisor::AnalysisDepth::Fast
+            };
+            let sets = crate::recommend::suggest_decks_deep(
+                &env,
+                uma_id,
+                style,
+                surface,
+                distance,
+                scenario.as_deref(),
+                count,
+                owned_only,
+                depth,
+                Some(worker_progress),
+                Some(worker_cancel),
+            );
+            let result = if sets.is_empty() {
+                Err(tf!("No card sets could be suggested for {}.", label))
+            } else {
+                Ok(sets)
+            };
+            let _ = tx.send(result);
+            wake.request_repaint();
+        });
+        self.agent.suggest_job = Some(SuggestJob {
+            progress,
+            cancel,
+            rx,
+            result: None,
+            uma_id,
+            uma_label,
+        });
+        Exec::Wait(Wait::SuggestDeckSets)
+    }
+
     // -----------------------------------------------------------------------
     // Running a tool
 
@@ -1481,13 +1819,20 @@ impl App {
                 .unwrap_or_default()
         };
         match spec.kind {
-            Kind::Read => Exec::Done(match self.run_tool(spec.name, &input) {
-                Ok(t) => {
-                    let s = first(&t);
-                    ToolOut::ok(t, s)
-                }
-                Err(e) => ToolOut::err(e),
-            }),
+            Kind::Read => {
+                let res = if spec.name == "web_search" {
+                    self.run_web_search_tool(&input)
+                } else {
+                    self.run_tool(spec.name, &input)
+                };
+                Exec::Done(match res {
+                    Ok(t) => {
+                        let s = first(&t);
+                        ToolOut::ok(t, s)
+                    }
+                    Err(e) => ToolOut::err(e),
+                })
+            }
             Kind::Draft => Exec::Done(self.draft_tool(spec.name, &input)),
             Kind::Ui => Exec::Done(self.ui_tool(spec.name, &input)),
             Kind::Long => self.long_tool(ctx, spec.name, &input),
@@ -1498,11 +1843,31 @@ impl App {
         }
     }
 
+    /// Collect the background deck analysis for `suggest_card_sets` (`Wait::SuggestDeckSets`)
+    /// whenever it has finished. Must be polled every live UI frame and inside `ask_poll`.
+    pub(crate) fn suggest_poll(&mut self, ctx: &egui::Context) {
+        if let Some(job) = self.agent.suggest_job.as_mut()
+            && job.result.is_none()
+        {
+            match job.rx.try_recv() {
+                Ok(res) => job.result = Some(res),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(120))
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    job.result =
+                        Some(Err(t!("The deck analysis stopped unexpectedly.").to_string()));
+                }
+            }
+        }
+    }
+
     /// Background jobs keep going while the caller waits: collect what finished.
     pub(crate) fn agent_poll_jobs(&mut self, ctx: &egui::Context) {
         self.sim_poll(ctx);
         self.planner_poll(ctx);
         self.pick_poll(ctx);
+        self.suggest_poll(ctx);
     }
 
     /// Stop a job the caller no longer waits for.
@@ -1520,6 +1885,12 @@ impl App {
             }
             Wait::Compare { .. } | Wait::Chart { .. } | Wait::Stamina { .. } | Wait::Extra(_) => {
                 self.cancel_sim_jobs()
+            }
+            Wait::SuggestDeckSets => {
+                if let Some(j) = self.agent.suggest_job.take() {
+                    j.cancel
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
     }
@@ -1642,6 +2013,54 @@ impl App {
         }
     }
 
+    /// Apply a recommended card set to the working plan as one undoable Draft change.
+    pub(crate) fn apply_deck_set(&mut self, set: &DeckSetVisual) -> Result<usize, String> {
+        for slot in set.cards.iter().chain(set.friend.iter()) {
+            if !self.kb.cards.contains_key(&slot.id) {
+                return Err(format!("Unknown card id {}.", slot.id));
+            }
+        }
+        let own: Vec<u32> = set
+            .cards
+            .iter()
+            .filter(|c| self.owned_card(c.id).is_some())
+            .map(|c| c.id)
+            .take(5)
+            .collect();
+        let friend = set
+            .friend
+            .as_ref()
+            .map(|f| f.id)
+            .filter(|id| self.kb.cards.contains_key(id));
+        let trainee = (set.uma_id != 0 && self.owned_uma(set.uma_id).is_some())
+            .then_some(set.uma_id);
+        let scenario = (!set.scenario.is_empty())
+            .then(|| self.check_scenario(&set.scenario).ok())
+            .flatten();
+        let idx = self.agent_snapshot(t!("Applied card set to Planner"));
+        let p = &mut self.planner.plan;
+        p.style = set.style;
+        p.surface = set.surface;
+        p.distance = set.distance;
+        if let Some(scenario) = scenario {
+            p.scenario = scenario;
+        }
+        if let Some(t) = trainee {
+            p.trainee = Some(t);
+        }
+        p.deck = [None; 5];
+        for (i, id) in own.into_iter().enumerate() {
+            p.deck[i] = Some(id);
+        }
+        p.friend = friend;
+        if p.friend.is_some() {
+            p.friend_lb = 4;
+        }
+        self.planner.skill_status = None;
+        self.after_draft();
+        Ok(idx)
+    }
+
     // -----------------------------------------------------------------------
     // Draft tools
 
@@ -1671,9 +2090,12 @@ impl App {
                     }
                     text += &format!("\n{}", a.plan_brief());
                     let p = &a.planner.plan;
-                    let deck = Visual::Deck {
-                        cards: p.deck.iter().flatten().copied().collect(),
-                        friend: p.friend,
+                    let cards: Vec<u32> = p.deck.iter().flatten().copied().collect();
+                    let friend = p.friend;
+                    let deck = if cards.is_empty() && friend.is_none() {
+                        Visual::None
+                    } else {
+                        Visual::Deck { cards, friend }
                     };
                     Ok(ToolOut::ok(text, msg).visual(deck).open(OpenAt::Plan))
                 })
@@ -1722,11 +2144,13 @@ impl App {
             Some(Ok(id)) => Some(id),
             None => None,
         };
-        if let Some(s) = text(input, "scenario")
-            && let Err(e) = self.check_scenario(s)
-        {
-            return ToolOut::err(e);
-        }
+        let scenario = match text(input, "scenario") {
+            Some(s) => match self.check_scenario(s) {
+                Ok(canonical) => Some(canonical),
+                Err(e) => return ToolOut::err(e),
+            },
+            None => None,
+        };
         self.drafted("new plan", |a| {
             let mut plan = Plan {
                 purpose,
@@ -1743,8 +2167,8 @@ impl App {
             } else if let Some(info) = trainee.and_then(|t| a.kb.umas.get(&t)) {
                 plan.style = info.aptitude.best_style();
             }
-            if let Some(s) = text(input, "scenario") {
-                plan.scenario = s.to_string();
+            if let Some(s) = &scenario {
+                plan.scenario = s.clone();
             }
             if let Some(t) = text(input, "title") {
                 plan.title = t.to_string();
@@ -1765,26 +2189,21 @@ impl App {
         })
     }
 
-    fn check_scenario(&self, s: &str) -> Result<(), String> {
-        let names: Vec<String> = self
-            .kb
-            .scenarios
-            .as_ref()
-            .map(|x| {
-                x.scenarios
-                    .iter()
-                    .filter(|x| x.global)
-                    .map(|x| x.name.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        if names.is_empty() || names.iter().any(|n| n == s) {
-            Ok(())
-        } else {
-            Err(format!(
+    fn check_scenario(&self, s: &str) -> Result<String, String> {
+        let names = self.kb.available_scenarios(&today());
+        if names.is_empty() {
+            return Ok(s.to_string());
+        }
+        let canonical = self.kb.canonical_scenario_name(s);
+        let hit = names.iter().find(|n| {
+            n.eq_ignore_ascii_case(s) || n.eq_ignore_ascii_case(&canonical)
+        });
+        match hit {
+            Some(name) => Ok(name.clone()),
+            None => Err(format!(
                 "Unknown scenario '{s}'. Global scenarios: {}.",
                 names.join(", ")
-            ))
+            )),
         }
     }
 
@@ -1898,7 +2317,7 @@ impl App {
         }
         if let Some(s) = text(input, "scenario") {
             match self.check_scenario(s) {
-                Ok(()) => p.scenario = s.to_string(),
+                Ok(canonical) => p.scenario = canonical,
                 Err(e) => errors.push(e),
             }
             changed.push("scenario");
@@ -2030,9 +2449,15 @@ impl App {
             if let Some(lb) = friend_lb {
                 p.friend_lb = lb.min(4) as u8;
             }
-            let deck = Visual::Deck {
-                cards: p.deck.iter().flatten().copied().collect(),
-                friend: p.friend,
+            let cards: Vec<u32> = p.deck.iter().flatten().copied().collect();
+            let friend_id = p.friend;
+            let deck = if cards.is_empty() && friend_id.is_none() {
+                Visual::None
+            } else {
+                Visual::Deck {
+                    cards,
+                    friend: friend_id,
+                }
             };
             Ok(ToolOut::ok(
                 a.plan_brief(),
@@ -2478,6 +2903,7 @@ impl App {
                 self.start_extra(ctx, kind);
                 Exec::Wait(Wait::Extra(kind))
             }
+            "suggest_card_sets" => self.start_suggest_card_sets(ctx, input),
             other => Exec::Done(ToolOut::err(format!("Unknown tool {other}"))),
         }
     }
@@ -2767,6 +3193,48 @@ impl App {
                         .open(OpenAt::Race),
                 )
             }
+            Wait::SuggestDeckSets => {
+                let Some(job) = self.agent.suggest_job.as_mut() else {
+                    return Some(ToolOut::err(t!(
+                        "The deck analysis stopped before it finished."
+                    )));
+                };
+                if job.result.is_none() {
+                    match job.rx.try_recv() {
+                        Ok(res) => job.result = Some(res),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            job.result = Some(Err(t!(
+                                "The deck analysis stopped unexpectedly."
+                            )
+                            .to_string()));
+                        }
+                    }
+                }
+                let Some(job) = self.agent.suggest_job.take() else {
+                    return Some(ToolOut::err(t!(
+                        "The deck analysis stopped before it finished."
+                    )));
+                };
+                match job.result {
+                    Some(Ok(sets)) if !sets.is_empty() => {
+                        let text = self.suggest_card_sets_text(&sets, job.uma_id);
+                        let visual =
+                            Visual::DeckSets(sets.iter().map(DeckSetVisual::from).collect());
+                        let summary =
+                            tf!("Suggested {} card set(s) for {}", sets.len(), job.uma_label);
+                        Some(ToolOut::ok(text, summary).visual(visual))
+                    }
+                    Some(Ok(_)) => Some(ToolOut::err(tf!(
+                        "No card sets could be suggested for {}.",
+                        job.uma_label
+                    ))),
+                    Some(Err(e)) => Some(ToolOut::err(e)),
+                    None => Some(ToolOut::err(t!(
+                        "The deck analysis stopped before it finished."
+                    ))),
+                }
+            }
         }
     }
 
@@ -2986,6 +3454,7 @@ impl App {
                 "home" => OpenAt::Home,
                 "umas" => OpenAt::Umas,
                 "cards" => OpenAt::Cards,
+                "card_gallery" | "gallery" => OpenAt::CardGallery,
                 "skills" => OpenAt::Skills,
                 "race" => OpenAt::Race,
                 "results" => OpenAt::Results(0),
@@ -3295,5 +3764,130 @@ impl App {
             };
             Ok((Edit::Card { id, lb, level }, what))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn suggest_card_sets_is_a_long_tool_with_the_deep_options() {
+        let spec =
+            crate::agent::find("suggest_card_sets").expect("suggest_card_sets is registered");
+        assert_eq!(spec.kind, crate::agent::Kind::Long);
+        let props = &spec.schema["properties"];
+        for key in ["owned_only", "deep", "scenario"] {
+            assert!(props.get(key).is_some(), "schema is missing {key}");
+        }
+        assert!(
+            crate::agent::validate(
+                &spec.schema,
+                &json!({"uma": "Oguri Cap", "scenario": "Grand Masters", "owned_only": true, "deep": false}),
+                "",
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn suggest_card_sets_runs_in_the_background_and_returns_deck_grids() {
+        let ctx = egui::Context::default();
+        let (mut a, dir) = crate::onboarding::tests::scratch_app("suggest-sets");
+        a.roster = crate::data::Roster::sample();
+        let today = crate::ui_util::today();
+        {
+            let Exec::Done(out) = a.agent_call_blocking(
+                &ctx,
+                "suggest_card_sets",
+                &json!({"uma": "Oguri Cap", "count": 1, "deep": false}),
+                std::time::Duration::from_secs(120),
+            ) else {
+                panic!("suggest_card_sets should finish as a tool result");
+            };
+            assert!(!out.is_error, "{}", out.text);
+            let default_scenario = a
+                .kb
+                .canonical_scenario_name(&a.kb.latest_active_scenario(&today));
+            assert!(
+                !out.text.trim().is_empty()
+                    && (out.text.contains("scenario") || out.text.contains(&default_scenario)),
+                "{}",
+                out.text
+            );
+            let Visual::DeckSets(ref sets) = out.card.visual else {
+                panic!("expected a deck-set visual");
+            };
+            assert_eq!(sets.len(), 1);
+            assert_eq!(sets[0].cards.len(), 5);
+            assert!(sets[0].friend.is_some());
+            assert_eq!(sets[0].scenario, default_scenario);
+        }
+        {
+            let Exec::Done(out) = a.agent_call_blocking(
+                &ctx,
+                "suggest_card_sets",
+                &json!({"uma": "Oguri Cap", "count": 1, "deep": false, "scenario": "Grand Masters"}),
+                std::time::Duration::from_secs(120),
+            ) else {
+                panic!("suggest_card_sets with a scenario should finish as a tool result");
+            };
+            assert!(!out.is_error, "{}", out.text);
+            let Visual::DeckSets(ref sets) = out.card.visual else {
+                panic!("expected a deck-set visual");
+            };
+            assert_eq!(sets[0].scenario, a.kb.canonical_scenario_name("Grand Masters"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn get_uma_ambiguous_query_returns_metadata_candidates_as_a_result() {
+        let ctx = egui::Context::default();
+        let (mut a, dir) = crate::onboarding::tests::scratch_app("get-uma-candidates");
+        assert!(
+            a.find_uma_id("Kitasan Black New Year").is_err(),
+            "single-id tools keep strict disambiguation errors"
+        );
+        let Exec::Done(out) = a.agent_call(
+            &ctx,
+            "get_uma",
+            &json!({"query": "Kitasan Black New Year"}),
+        ) else {
+            panic!("get_uma should finish synchronously");
+        };
+        assert!(!out.is_error, "{}", out.text);
+        assert!(
+            out.text.contains("Multiple trainees match 'Kitasan Black New Year'"),
+            "{}",
+            out.text
+        );
+        let kitasan: Vec<_> = a
+            .kb
+            .umas
+            .values()
+            .filter(|u| u.name == "Kitasan Black")
+            .collect();
+        assert!(kitasan.len() > 1, "data has multiple Kitasan Black outfits");
+        for u in kitasan {
+            let unique = u
+                .unique_skill
+                .map_or_else(|| "unknown".to_string(), |s| a.kb.skill_name(s));
+            assert!(
+                out.text.contains(&format!("{} [{}]", u.name, u.outfit))
+                    && out.text.contains(&format!("id {}", u.id))
+                    && out.text.contains(&format!("released {}", u.release))
+                    && out.text.contains(&format!("unique: {unique}")),
+                "{}",
+                out.text
+            );
+        }
+        let err = a
+            .run_tool("get_uma", &json!({"query": "No Such Uma Zzz"}))
+            .unwrap_err();
+        assert!(err.contains("No uma matches"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

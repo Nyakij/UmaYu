@@ -107,7 +107,7 @@ pub fn normalize_path(path: &Path) -> PathBuf {
 
 /// Normalizes a raw path string lexically, returning an empty string for blank inputs.
 pub fn normalize_path_str(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim().trim_matches('"').trim();
     if trimmed.is_empty() {
         return String::new();
     }
@@ -230,9 +230,7 @@ mod tests {
         #[cfg(windows)]
         {
             assert_eq!(
-                normalize_path_str(
-                    r"C:\Users\Test\AppData\Local\..\LocalLow\Cygames\umamusume\"
-                ),
+                normalize_path_str(r"C:\Users\Test\AppData\Local\..\LocalLow\Cygames\umamusume\"),
                 r"C:\Users\Test\AppData\LocalLow\Cygames\umamusume"
             );
             assert_eq!(
@@ -242,6 +240,18 @@ mod tests {
             assert_eq!(normalize_path_str(r"D:\"), r"D:\");
             assert!(!normalize_path_str(r"D:\Umamusume\").starts_with(r"\\?\"));
         }
+    }
+
+    #[test]
+    fn normalize_path_str_strips_copy_as_path_quotes() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                normalize_path_str("\"C:\\Users\\Test\\AppData\\LocalLow\\Cygames\\umamusume\""),
+                r"C:\Users\Test\AppData\LocalLow\Cygames\umamusume"
+            );
+        }
+        assert_eq!(normalize_path_str("\"\""), "");
     }
 
     #[test]

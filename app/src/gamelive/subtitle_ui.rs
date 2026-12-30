@@ -222,7 +222,10 @@ impl SubtitleHub {
                     .to_string_lossy()
                     .to_string();
                 let text = if done.preserved_existing {
-                    tf!("📝 Subtitles exported: {} (existing translation kept)", name)
+                    tf!(
+                        "📝 Subtitles exported: {} (existing translation kept)",
+                        name
+                    )
                 } else {
                     tf!("📝 Subtitles exported: {}", name)
                 };
@@ -364,7 +367,8 @@ impl SubtitleHub {
 
     /// The label Unity echoes for the selected track (`vi (.srt)`).
     pub fn track_label(&self) -> Option<String> {
-        self.selected_track().map(|track| track.display_name.clone())
+        self.selected_track()
+            .map(|track| track.display_name.clone())
     }
 
     /// Queues a toast for the app to show.
@@ -459,7 +463,10 @@ impl SubtitleHub {
         duration_ms: Option<u32>,
     ) {
         if self.export_rx.is_some() {
-            self.push_toast(t!("An export is already running.").to_string(), ToastKind::Info);
+            self.push_toast(
+                t!("An export is already running.").to_string(),
+                ToastKind::Info,
+            );
             return;
         }
         if game.game_path.trim().is_empty() {
@@ -555,10 +562,7 @@ pub fn subtitle_source_row(
             )
             .truncate()
             .fill(if active { p.accent } else { p.input })
-            .stroke(Stroke::new(
-                1.0,
-                if active { p.accent } else { p.border },
-            ))
+            .stroke(Stroke::new(1.0, if active { p.accent } else { p.border }))
             .min_size(vec2(slot, height))
             .corner_radius(CornerRadius::same(5));
             let response = ui.add_enabled(enabled, button).on_hover_text(if enabled {
@@ -594,14 +598,10 @@ pub fn subtitle_track_combo(
     let p = pal(ui);
     let size = if compact { 9.5 } else { 11.5 };
     if !hub.has_custom_tracks() {
-        ui.label(
-            RichText::new(t!("No custom sub"))
-                .size(size)
-                .color(p.weak),
-        )
-        .on_hover_text(t!(
-            "Export this song's lyrics, translate the file, then press ↻"
-        ));
+        ui.label(RichText::new(t!("No custom sub")).size(size).color(p.weak))
+            .on_hover_text(t!(
+                "Export this song's lyrics, translate the file, then press ↻"
+            ));
         return;
     }
     let selected = hub
@@ -711,7 +711,11 @@ pub fn subtitle_font_controls(
                 let step = egui::Button::new(RichText::new("−").size(size).color(p.text))
                     .min_size(vec2(20.0, height))
                     .corner_radius(CornerRadius::same(5));
-                if ui.add(step).on_hover_text(t!("Smaller subtitles")).clicked() {
+                if ui
+                    .add(step)
+                    .on_hover_text(t!("Smaller subtitles"))
+                    .clicked()
+                {
                     hub.style.font_size = hub.style.font_size.saturating_sub(1).max(MIN_FONT_SIZE);
                     changed = true;
                 }
@@ -760,14 +764,15 @@ pub fn subtitle_font_controls(
             ui.horizontal(|ui| {
                 ui.label(RichText::new(t!("Size:")).size(size).color(p.weak));
                 let mut font_size = hub.style.font_size as f32;
-                let slider = egui::Slider::new(&mut font_size, MIN_FONT_SIZE as f32..=MAX_FONT_SIZE as f32)
-                    .step_by(1.0)
-                    .show_value(true);
+                let slider =
+                    egui::Slider::new(&mut font_size, MIN_FONT_SIZE as f32..=MAX_FONT_SIZE as f32)
+                        .step_by(1.0)
+                        .show_value(true);
                 if ui.add_sized(vec2(150.0, height), slider).changed() {
-                    hub.style.font_size = font_size.round().clamp(
-                        MIN_FONT_SIZE as f32,
-                        MAX_FONT_SIZE as f32,
-                    ) as u32;
+                    hub.style.font_size = font_size
+                        .round()
+                        .clamp(MIN_FONT_SIZE as f32, MAX_FONT_SIZE as f32)
+                        as u32;
                     hub.commit_style(unity);
                 }
                 let bold = toggle_button(ui, "B", hub.style.bold, height, size, p.accent);
@@ -787,11 +792,10 @@ pub fn subtitle_font_controls(
                 if color_swatch(ui, hub, height, size) {
                     hub.commit_style(unity);
                 }
-                let reset = egui::Button::new(
-                    RichText::new(t!("↺ Reset style")).size(size).color(p.weak),
-                )
-                .min_size(vec2(0.0, height))
-                .corner_radius(CornerRadius::same(5));
+                let reset =
+                    egui::Button::new(RichText::new(t!("↺ Reset style")).size(size).color(p.weak))
+                        .min_size(vec2(0.0, height))
+                        .corner_radius(CornerRadius::same(5));
                 if ui
                     .add(reset)
                     .on_hover_text(t!("Reset the custom subtitle font and colour"))
@@ -857,7 +861,9 @@ pub fn subtitle_card_body(
             .size(10.5)
             .color(p.weak),
     )
-    .on_hover_text(t!("Custom subtitle files are never written into the game folder."));
+    .on_hover_text(t!(
+        "Custom subtitle files are never written into the game folder."
+    ));
 }
 
 /// The toolbar's compact `Game/Custom` pill; drawn only while the song has a subtitle file.
@@ -867,11 +873,11 @@ pub fn subtitle_pill(ui: &mut egui::Ui, hub: &mut SubtitleHub, unity: &mut Unity
     }
     let p = pal(ui);
     let custom = hub.effective_source() == SubtitleSource::Custom;
-    let button = egui::Button::new(
-        RichText::new(t!("Sub"))
-            .size(12.5)
-            .color(if custom { p.accent } else { p.weak }),
-    )
+    let button = egui::Button::new(RichText::new(t!("Sub")).size(12.5).color(if custom {
+        p.accent
+    } else {
+        p.weak
+    }))
     .fill(if custom {
         p.accent.gamma_multiply(0.18)
     } else {
@@ -976,25 +982,28 @@ fn toggle_button(
     accent: Color32,
 ) -> egui::Response {
     let p = pal(ui);
-    let text = RichText::new(label).size(size).strong().color(if on {
-        accent
-    } else {
-        p.weak
-    });
+    let text = RichText::new(label)
+        .size(size)
+        .strong()
+        .color(if on { accent } else { p.weak });
     let text = if label == "I" { text.italics() } else { text };
     ui.add(
         egui::Button::new(text)
-        .fill(if on {
-            accent.gamma_multiply(0.16)
-        } else {
-            Color32::TRANSPARENT
-        })
-        .stroke(Stroke::new(
-            1.0,
-            if on { accent.gamma_multiply(0.6) } else { p.border },
-        ))
-        .min_size(vec2(20.0, height))
-        .corner_radius(CornerRadius::same(5)),
+            .fill(if on {
+                accent.gamma_multiply(0.16)
+            } else {
+                Color32::TRANSPARENT
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if on {
+                    accent.gamma_multiply(0.6)
+                } else {
+                    p.border
+                },
+            ))
+            .min_size(vec2(20.0, height))
+            .corner_radius(CornerRadius::same(5)),
     )
 }
 
@@ -1005,15 +1014,11 @@ fn color_swatch(ui: &mut egui::Ui, hub: &mut SubtitleHub, height: f32, size: f32
     let swatch = subtitles::parse_hex_color(&current)
         .map(|(r, g, b)| Color32::from_rgb(r, g, b))
         .unwrap_or(p.text);
-    let button = egui::Button::new(
-        RichText::new("●▾")
-            .size(size)
-            .color(swatch),
-    )
-    .fill(p.input)
-    .stroke(Stroke::new(1.0, p.border))
-    .min_size(vec2(30.0, height))
-    .corner_radius(CornerRadius::same(5));
+    let button = egui::Button::new(RichText::new("●▾").size(size).color(swatch))
+        .fill(p.input)
+        .stroke(Stroke::new(1.0, p.border))
+        .min_size(vec2(30.0, height))
+        .corner_radius(CornerRadius::same(5));
     let response = ui
         .add(button)
         .on_hover_text(t!("Custom subtitle text color"));
@@ -1028,7 +1033,10 @@ fn color_swatch(ui: &mut egui::Ui, hub: &mut SubtitleHub, height: f32, size: f32
                     .unwrap_or(p.text);
                 let label = format!("● {}", preset.label());
                 if ui
-                    .selectable_label(current.eq_ignore_ascii_case(preset.hex), RichText::new(label).color(color))
+                    .selectable_label(
+                        current.eq_ignore_ascii_case(preset.hex),
+                        RichText::new(label).color(color),
+                    )
                     .clicked()
                 {
                     picked = Some(preset.hex.to_string());
@@ -1106,7 +1114,11 @@ mod tests {
             "m1181_vi.srt",
             "1\r\n00:00:01,000 --> 00:00:03,000\r\nXin chào\r\n",
         );
-        write_file(&dir, "m1010_vi.srt", "1\r\n00:00:01,000 --> 00:00:02,000\r\nx\r\n");
+        write_file(
+            &dir,
+            "m1010_vi.srt",
+            "1\r\n00:00:01,000 --> 00:00:02,000\r\nx\r\n",
+        );
         let songs = scan_song_in(&dir, 1181, None);
         assert_eq!(songs.tracks.len(), 1);
         assert_eq!(songs.tracks[0].id, "m1181_vi.srt");
@@ -1201,7 +1213,9 @@ mod tests {
         let text = std::fs::read_to_string(&outcome.path).expect("read the export back");
         assert!(text.contains("-->"), "the export must be SubRip");
         assert_eq!(
-            parse_subtitle_file(&outcome.path).expect("re-parse the export").len(),
+            parse_subtitle_file(&outcome.path)
+                .expect("re-parse the export")
+                .len(),
             outcome.cue_count,
             "the export must round-trip"
         );

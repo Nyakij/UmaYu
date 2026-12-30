@@ -1,7 +1,7 @@
 //! The daily Windows 11 schedule notification: at a time the user picks (05:00 by default) the
-//! app posts one toast with what starts today, what ends today, today's Champions Meeting phases
-//! and what is live right now — every timestamp shown in the user's living timezone **and** in the
-//! Global server's `UTC`, so the two can be compared at a glance.
+//! app posts one toast with at most a few single-line items — today's Champions Meeting phases,
+//! what ends today, what starts today and what is live right now, in that order of urgency — with
+//! every timestamp shown on the user's own clock and the timezone pair in the footer.
 //!
 //! The toast itself is dispatched on a worker thread through a fixed PowerShell script that reads
 //! its payload from the environment (never interpolated into script source), with a pure Win32
@@ -25,8 +25,14 @@ const REFRESH_WAIT: Duration = Duration::from_secs(15);
 /// A schedule older than this is refreshed before the notification is built.
 const STALE_SECS: i64 = 2 * 3600;
 
-/// How many schedule lines one toast carries before it is truncated.
-const MAX_LINES: usize = 4;
+/// How many body lines one toast carries at most.
+const MAX_LINES: usize = 3;
+
+/// How many characters of an event title fit on one toast line before an ellipsis.
+const MAX_NAME_CHARS: usize = 38;
+
+/// Win32 `NOTIFYICONDATAW.szInfo` holds 255 UTF-16 code units plus its terminator.
+const BALLOON_MAX_UTF16: usize = 255;
 
 /// The default delivery time: 05:00 local, the hour the Global server's day usually resets.
 pub const DEFAULT_HOUR: u32 = 5;
@@ -75,16 +81,26 @@ fn last_sent_date() -> String {
         .unwrap_or_default()
 }
 
-/// "05:00": one instant as hours and minutes.
-fn hhmm(t: i64) -> String {
-    let secs = t.rem_euclid(86_400);
-    format!("{:02}:{:02}", secs / 3600, (secs / 60) % 60)
+/// "05:00": one instant on the user's own local clock.
+fn local_hhmm(t: i64) -> String {
+    let (_, _, _, h, mi, _) = live::local(t);
+    format!("{h:02}:{mi:02}")
 }
 
-/// "05:00 (22:00 UTC)": a timestamp in the living timezone with the Global server's time beside it.
-fn stamp_both(t: i64) -> String {
-    let (_, _, _, h, mi, _) = live::local(t);
-    format!("{h:02}:{mi:02} ({} UTC)", hhmm(t))
+/// A single-line event title: whitespace collapsed, the internal "CM: " prefix dropped, and any
+/// title beyond `MAX_NAME_CHARS` cut on a character boundary with an ellipsis.
+fn short_name(name: &str) -> String {
+    let trimmed = name.trim();
+    let without_cm = trimmed.strip_prefix("CM: ").unwrap_or(trimmed);
+    let collapsed = without_cm.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= MAX_NAME_CHARS {
+        return collapsed;
+    }
+    let mut cut: String = collapsed.chars().take(MAX_NAME_CHARS - 1).collect();
+    let trimmed_len = cut.trim_end().len();
+    cut.truncate(trimmed_len);
+    cut.push('…');
+    cut
 }
 
 /// Today's schedule as one toast payload.
@@ -93,13 +109,14 @@ pub struct DailyDigest {
     pub title: String,
     /// The body lines, most useful first.
     pub lines: Vec<String>,
-    /// The `Server: UTC · Local: UTC+7` footer that keeps both clocks visible.
+    /// The `Local: UTC+7 · Server UTC` footer that anchors the single local time used above.
     pub attribution: String,
 }
 
 impl DailyDigest {
-    /// Builds today's digest: events starting or ending inside `[day_start, day_end)`, Champions
-    /// Meeting phases falling in that day, and everything running at `now`.
+    /// Builds today's digest: one line for each event that starts or ends inside
+    /// `[day_start, day_end)`, has a Champions Meeting milestone today, or is running at `now` —
+    /// each event shown once at its most urgent status, ordered milestone > ends > starts > live.
     pub fn build(
         day_start: i64,
         day_end: i64,
@@ -109,55 +126,67 @@ impl DailyDigest {
     ) -> DailyDigest {
         let items = crate::home::timeline_in_window(cms, news, day_start, day_end);
         let today = |at: i64| at >= day_start && at < day_end;
-        let mut live_now: Vec<String> = Vec::new();
-        let mut starting: Vec<String> = Vec::new();
-        let mut ending: Vec<String> = Vec::new();
-        let mut phases: Vec<String> = Vec::new();
+        let mut ranked: Vec<(u8, i64, String, String)> = Vec::new();
         for item in &items {
-            if item.start <= now && item.end > now {
-                live_now.push(tf!("Live now · until {} · {}", stamp_both(item.end), item.name));
-            }
-            if today(item.start) {
-                starting.push(tf!("Starts {} · {}", stamp_both(item.start), item.name));
-            }
-            if today(item.end) {
-                ending.push(tf!("Ends {} · {}", stamp_both(item.end), item.name));
-            }
-            for (label, at) in &item.milestones {
-                if today(*at) {
-                    phases.push(tf!("{} {} · {}", label, stamp_both(*at), item.name));
-                }
+            let name = short_name(&item.name);
+            let milestone = item
+                .milestones
+                .iter()
+                .filter(|(_, at)| today(*at))
+                .min_by_key(|(_, at)| *at);
+            let line = if let Some((label, at)) = milestone {
+                Some((0, *at, tf!("🏁 {} · {} ({})", local_hhmm(*at), name, label)))
+            } else if today(item.end) {
+                Some((
+                    1,
+                    item.end,
+                    format!("⏳ {}", tf!("Ends {} · {}", local_hhmm(item.end), name)),
+                ))
+            } else if today(item.start) {
+                Some((
+                    2,
+                    item.start,
+                    format!("✨ {}", tf!("Starts {} · {}", local_hhmm(item.start), name)),
+                ))
+            } else if item.start <= now && item.end > now {
+                Some((3, 0, format!("• {name}")))
+            } else {
+                None
+            };
+            if let Some((priority, at, line)) = line {
+                ranked.push((priority, at, name, line));
             }
         }
-        for list in [&mut live_now, &mut starting, &mut ending, &mut phases] {
-            list.sort();
-            list.dedup();
-        }
+        ranked.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let total = ranked.len();
         let mut lines: Vec<String> = Vec::new();
-        lines.extend(live_now);
-        lines.extend(starting);
-        lines.extend(ending);
-        lines.extend(phases);
-        let mut hidden = 0;
-        if lines.len() > MAX_LINES {
-            hidden = lines.len() - MAX_LINES;
-            lines.truncate(MAX_LINES);
-        }
-        if hidden > 0 {
-            lines.push(tf!("… and {} more today", hidden));
+        if total > MAX_LINES {
+            // Leave the last line for the overflow count so Windows 11 never clips the toast.
+            lines.extend(
+                ranked
+                    .iter()
+                    .take(MAX_LINES - 1)
+                    .map(|(_, _, _, line)| line.clone()),
+            );
+            lines.push(tf!("+{} more in Coming up", total - (MAX_LINES - 1)));
+        } else {
+            lines.extend(ranked.into_iter().map(|(_, _, _, line)| line));
         }
         if lines.is_empty() {
-            lines.push(t!(
+            lines.push(tf!(
                 "Nothing starts or ends today; check Coming up for what is next."
-            )
-            .to_string());
+            ));
         }
         let date = live::fmt_short_calendar_date(day_start);
         DailyDigest {
-            title: tf!("☀ Today's schedule · {}", date),
+            title: tf!("☀ {} · Today's schedule", date),
             lines,
             attribution: tf!(
-                "Server: UTC · Local: {}",
+                "Local {} · Server UTC",
                 live::tz_label(live::tz_offset_mins(now))
             ),
         }
@@ -195,20 +224,26 @@ fn xml_escape(text: &str) -> String {
     out
 }
 
-/// The `ToastGeneric` payload: app logo, a bold title, one line per schedule entry and the
-/// server/local attribution footer.
+/// The `ToastGeneric` payload: app logo, a bold single-line title, one single-line text per
+/// schedule entry and the compact server/local attribution footer.
 fn toast_xml(icon: Option<&str>, digest: &DailyDigest) -> String {
     let mut xml = String::with_capacity(512);
-    xml.push_str(r#"<toast activationType="foreground" duration="long"><visual><binding template="ToastGeneric">"#);
+    xml.push_str(r#"<toast activationType="foreground"><visual><binding template="ToastGeneric">"#);
     if let Some(icon) = icon {
         xml.push_str(&format!(
             r#"<image placement="appLogoOverride" hint-crop="circle" src="{}"/>"#,
             xml_escape(icon)
         ));
     }
-    xml.push_str(&format!("<text>{}</text>", xml_escape(&digest.title)));
+    xml.push_str(&format!(
+        r#"<text hint-maxLines="1">{}</text>"#,
+        xml_escape(&digest.title)
+    ));
     for line in &digest.lines {
-        xml.push_str(&format!("<text>{}</text>", xml_escape(line)));
+        xml.push_str(&format!(
+            r#"<text hint-maxLines="1">{}</text>"#,
+            xml_escape(line)
+        ));
     }
     xml.push_str(&format!(
         r#"<text placement="attribution">{}</text>"#,
@@ -251,6 +286,7 @@ pub fn register_identity() {
 /// Posts one toast through PowerShell's WinRT projection.
 fn powershell_toast(xml: &str) -> Result<(), String> {
     let mut cmd = std::process::Command::new("powershell.exe");
+    crate::ai_security::strip_sensitive_env(&mut cmd);
     cmd.args([
         "-NoProfile",
         "-NonInteractive",
@@ -285,16 +321,47 @@ fn powershell_toast(xml: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The Win32 balloon fallback body: up to two lines joined with a newline, capped so it fits the
+/// fixed `szInfo` field.
+fn balloon_body(digest: &DailyDigest) -> String {
+    let joined = digest
+        .lines
+        .iter()
+        .take(2)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    cap_utf16(&joined, BALLOON_MAX_UTF16)
+}
+
+/// Cuts `text` to at most `max_units` UTF-16 code units on a character boundary.
+fn cap_utf16(text: &str, max_units: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut units = 0;
+    for ch in text.chars() {
+        let len = ch.len_utf16();
+        if units + len > max_units {
+            break;
+        }
+        out.push(ch);
+        units += len;
+    }
+    out
+}
+
 /// Shows one notification, WinRT first and the Win32 balloon when that path is blocked. Runs on a
 /// worker thread; the message is what the Settings page reports back.
 fn deliver(digest: &DailyDigest) -> Result<String, String> {
     let icon = toast_icon_path();
-    let xml = toast_xml(icon.as_ref().map(|p| p.display().to_string()).as_deref(), digest);
+    let xml = toast_xml(
+        icon.as_ref().map(|p| p.display().to_string()).as_deref(),
+        digest,
+    );
     match powershell_toast(&xml) {
         Ok(()) => Ok(t!("Delivered to the Windows notification centre.").to_string()),
         Err(err) => {
-            // Never fail silently: the balloon always gets the title and the first line.
-            let body = digest.lines.first().cloned().unwrap_or_default();
+            // Never fail silently: the balloon carries the title and up to two body lines.
+            let body = balloon_body(digest);
             crate::win32::balloon_notice(&digest.title, &body)
                 .map(|()| tf!("Delivered as a balloon notification ({})", err))
                 .map_err(|fallback| {
@@ -309,7 +376,10 @@ fn deliver(digest: &DailyDigest) -> Result<String, String> {
 }
 
 /// Dispatches a digest on a worker thread; the receiver gets the outcome once.
-fn spawn_delivery(digest: DailyDigest, ctx: Option<eframe::egui::Context>) -> Receiver<Result<String, String>> {
+fn spawn_delivery(
+    digest: DailyDigest,
+    ctx: Option<eframe::egui::Context>,
+) -> Receiver<Result<String, String>> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         let result = deliver(&digest);
@@ -386,7 +456,7 @@ impl crate::App {
             && let Ok(result) = rx.try_recv()
         {
             self.notifications.sending = None;
-            if result.is_ok() {
+            if result.is_ok() && !self.notifications.sent_day.is_empty() {
                 settings::set(
                     "notif_last_sent_date",
                     serde_json::json!(self.notifications.sent_day.clone()),
@@ -451,6 +521,35 @@ impl crate::App {
 mod tests {
     use super::*;
 
+    fn announcement(id: u32, title: &str, start: i64, end: i64) -> Announcement {
+        Announcement {
+            id,
+            title: title.into(),
+            posted: start - 86_400,
+            kind: live::Kind::Other,
+            starts: Some(start),
+            ends: Some(end),
+            periods: vec![(start, end)],
+            ..Default::default()
+        }
+    }
+
+    fn cm_preset(day: i64) -> EventPreset {
+        EventPreset {
+            id: 21,
+            event: "Champions Meeting".into(),
+            name: "Capricorn Cup".into(),
+            date: "2026-12-08".into(),
+            course_name: "Nakayama Turf 2500m".into(),
+            conditions: "Good".into(),
+            league_selection: Some(day - 86_400),
+            round1: Some(day + 5 * 3600),
+            ends: Some(day + 10 * 86_400),
+            announced: true,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn xml_escapes_markup_and_drops_controls() {
         let out = xml_escape("Capricorn <Cup> & \"more\"\n");
@@ -462,18 +561,15 @@ mod tests {
         let day = live::epoch(2026, 12, 7, 0, 0);
         // An hour before the event opens, so only "starts today" applies.
         let now = day + 3600;
-        let news = vec![Announcement {
-            id: 1,
-            title: "The event Happy New Future! is here!".into(),
-            posted: day - 86_400,
-            kind: live::Kind::Other,
-            starts: Some(day + 5 * 3600),
-            ends: Some(day + 20 * 86_400),
-            periods: vec![(day + 5 * 3600, day + 20 * 86_400)],
-            ..Default::default()
-        }];
+        let news = vec![announcement(
+            1,
+            "The event Happy New Future! is here!",
+            day + 5 * 3600,
+            day + 20 * 86_400,
+        )];
         let digest = DailyDigest::build(day, day + 86_400, now, &[], &news);
         assert_eq!(digest.lines.len(), 1);
+        assert!(digest.lines[0].starts_with("✨"));
         assert!(digest.lines[0].contains("Happy New Future"));
     }
 
@@ -482,5 +578,125 @@ mod tests {
         let day = live::epoch(2026, 12, 7, 0, 0);
         let digest = DailyDigest::build(day, day + 86_400, day + 3600, &[], &[]);
         assert_eq!(digest.lines.len(), 1);
+    }
+
+    #[test]
+    fn one_event_gets_one_highest_priority_line() {
+        let day = live::epoch(2026, 12, 7, 0, 0);
+        let now = day + 6 * 3600;
+        // Live right now and also started today: starts-today wins over live-now.
+        let starting = vec![announcement(
+            1,
+            "The event Alpha is here!",
+            day + 5 * 3600,
+            day + 20 * 3600,
+        )];
+        let digest = DailyDigest::build(day, day + 86_400, now, &[], &starting);
+        assert_eq!(digest.lines.len(), 1);
+        assert!(digest.lines[0].starts_with("✨"), "{:?}", digest.lines);
+        // Live right now and also ending today: ends-today wins over live-now.
+        let ending = vec![announcement(
+            1,
+            "The event Beta is here!",
+            day - 86_400,
+            day + 20 * 3600,
+        )];
+        let digest = DailyDigest::build(day, day + 86_400, now, &[], &ending);
+        assert_eq!(digest.lines.len(), 1);
+        assert!(digest.lines[0].starts_with("⏳"), "{:?}", digest.lines);
+    }
+
+    #[test]
+    fn urgency_orders_milestones_then_ends_then_starts_then_live() {
+        let day = live::epoch(2026, 12, 7, 0, 0);
+        let now = day + 6 * 3600;
+        let cm = cm_preset(day);
+        let news = vec![
+            announcement(1, "The event Beta is here!", day - 86_400, day + 20 * 3600),
+            announcement(
+                2,
+                "The event Gamma is here!",
+                day - 20 * 86_400,
+                day + 20 * 86_400,
+            ),
+        ];
+        let cms: Vec<&EventPreset> = vec![&cm];
+        let digest = DailyDigest::build(day, day + 86_400, now, &cms, &news);
+        assert_eq!(digest.lines.len(), 3, "{:?}", digest.lines);
+        assert!(digest.lines[0].starts_with("🏁"), "{:?}", digest.lines);
+        assert!(
+            digest.lines[0].contains("Capricorn Cup (Round 1)"),
+            "{:?}",
+            digest.lines
+        );
+        assert!(digest.lines[1].starts_with("⏳"), "{:?}", digest.lines);
+        assert!(digest.lines[1].contains("Beta"), "{:?}", digest.lines);
+        assert!(digest.lines[2].starts_with("•"), "{:?}", digest.lines);
+        assert!(digest.lines[2].contains("Gamma"), "{:?}", digest.lines);
+    }
+
+    #[test]
+    fn toast_keeps_two_lines_and_an_overflow_count() {
+        let day = live::epoch(2026, 12, 7, 0, 0);
+        let now = day + 2 * 3600;
+        let news: Vec<Announcement> = (0..5)
+            .map(|i| {
+                announcement(
+                    i + 1,
+                    &format!("The event Item{i} is here!"),
+                    day - 86_400,
+                    day + (3 + i as i64) * 3600,
+                )
+            })
+            .collect();
+        let digest = DailyDigest::build(day, day + 86_400, now, &[], &news);
+        assert_eq!(digest.lines.len(), MAX_LINES, "{:?}", digest.lines);
+        assert!(digest.lines[..2].iter().all(|l| l.starts_with("⏳")));
+        assert!(
+            digest.lines[2].starts_with("+3 more in Coming up"),
+            "{:?}",
+            digest.lines
+        );
+    }
+
+    #[test]
+    fn long_titles_are_shortened_to_one_line() {
+        let long = "A Very Long Official Announcement Title That Would Otherwise Wrap Across Several Toast Lines Today";
+        let short = short_name(&format!("CM: {long}"));
+        assert!(short.chars().count() <= MAX_NAME_CHARS);
+        assert!(short.ends_with('…'));
+        assert!(!short.contains('\n'));
+        assert_eq!(short_name("  CM:  Capricorn   Cup "), "Capricorn Cup");
+    }
+
+    #[test]
+    fn toast_xml_keeps_every_line_to_one_line() {
+        let digest = DailyDigest {
+            title: "☀ Dec 7, 2026 · Today's schedule".into(),
+            lines: vec!["• Alpha".into(), "• Beta".into()],
+            attribution: "Local UTC+7 · Server UTC".into(),
+        };
+        let xml = toast_xml(None, &digest);
+        assert!(!xml.contains("duration=\"long\""));
+        assert_eq!(
+            xml.matches(r#"hint-maxLines="1""#).count(),
+            1 + digest.lines.len()
+        );
+    }
+
+    #[test]
+    fn balloon_body_has_two_lines_and_fits_the_win32_field() {
+        let digest = DailyDigest {
+            title: "t".into(),
+            lines: vec!["one".into(), "two".into(), "three".into()],
+            attribution: String::new(),
+        };
+        assert_eq!(balloon_body(&digest), "one\ntwo");
+        let long = DailyDigest {
+            lines: vec!["A".repeat(400)],
+            ..digest
+        };
+        let body = balloon_body(&long);
+        assert!(body.encode_utf16().count() <= BALLOON_MAX_UTF16);
     }
 }

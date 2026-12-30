@@ -75,6 +75,23 @@ pub struct LinkBonus {
     pub assumed: String,
 }
 
+/// A scenario-specific core support card requirement matched declaratively by character name
+/// and optional card type (no hard-coded card IDs).
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct ScenarioCoreSupport {
+    pub characters: Vec<String>,
+    #[serde(default)]
+    pub card_types: Vec<String>,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub bonus_stats: f64,
+    #[serde(default)]
+    pub bonus_sp: f64,
+    #[serde(default)]
+    pub note: String,
+}
+
 #[derive(Deserialize, Clone, Debug)]
 pub struct Scenario {
     pub name: String,
@@ -91,6 +108,8 @@ pub struct Scenario {
     pub link: Vec<String>,
     #[serde(default)]
     pub link_note: String,
+    #[serde(default)]
+    pub core_supports: Vec<ScenarioCoreSupport>,
     #[serde(default)]
     pub link_golds: HashMap<String, String>,
     pub race_sp: HashMap<String, f64>,
@@ -118,7 +137,26 @@ impl Scenario {
     }
 
     pub fn is_linked(&self, uma: &str) -> bool {
-        self.link.iter().any(|l| l == uma)
+        self.link.iter().any(|l| l.eq_ignore_ascii_case(uma))
+    }
+
+    pub fn core_support_matches(core: &ScenarioCoreSupport, uma: &str, kind: &str) -> bool {
+        let char_match = core.characters.iter().any(|c| c.eq_ignore_ascii_case(uma));
+        let type_match = core.card_types.is_empty()
+            || core.card_types.iter().any(|t| t.eq_ignore_ascii_case(kind));
+        char_match && type_match
+    }
+
+    pub fn core_support_for(&self, uma: &str, kind: &str) -> Option<&ScenarioCoreSupport> {
+        self.core_supports
+            .iter()
+            .find(|core| Self::core_support_matches(core, uma, kind))
+    }
+
+    pub fn is_required_core_support(&self, uma: &str, kind: &str) -> bool {
+        self.core_supports
+            .iter()
+            .any(|core| core.required && Self::core_support_matches(core, uma, kind))
     }
 }
 
@@ -156,6 +194,7 @@ pub fn facility_of(kind: &str) -> Option<usize> {
 pub struct CardStats {
     pub id: u32,
     pub uma: String,
+    pub kind: String,
     pub facility: Option<usize>,
     pub friendship: f64,
     pub mood: f64,
@@ -307,6 +346,7 @@ pub fn card_stats(
     let mut s = CardStats {
         id: info.id,
         uma: info.uma.clone(),
+        kind: info.kind.clone(),
         facility: facility_of(&info.kind),
         friendship: e(effect::FRIENDSHIP),
         mood: e(effect::MOOD),
@@ -751,6 +791,33 @@ pub fn simulate(input: &CareerInput) -> CareerResult {
         src[3] += lb;
         for s in &mut stats {
             *s += sc.link_bonus.stats * linked / 5.0;
+        }
+        // Core scenario support bonuses apply once per satisfied requirement (even if Pal/Group
+        // cards have no training facility) and distribute proportionally to the target curve.
+        let share_base = if target_total > 0.0 {
+            input.target
+        } else {
+            weights
+        };
+        let share_sum = share_base.iter().sum::<f64>().max(1e-9);
+        for core in &sc.core_supports {
+            let matched = deck
+                .iter()
+                .any(|d| Scenario::core_support_matches(core, &d.uma, &d.kind));
+            if !matched {
+                continue;
+            }
+            if core.bonus_sp > 0.0 {
+                sp += core.bonus_sp;
+                src[3] += core.bonus_sp;
+            }
+            if core.bonus_stats > 0.0 {
+                for i in 0..5 {
+                    stats[i] =
+                        (stats[i] + core.bonus_stats * (share_base[i] / share_sum))
+                            .min(sc.stat_caps[i]);
+                }
+            }
         }
         sps.push(sp);
         for i in 0..4 {

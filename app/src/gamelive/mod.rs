@@ -9,11 +9,11 @@
 
 #![allow(dead_code, unused_imports)]
 
-pub mod graphics_ui;
-pub mod installer;
 pub mod catalog;
 pub mod costume;
 pub mod devtools;
+pub mod graphics_ui;
+pub mod installer;
 pub mod lineup;
 pub mod live_dock;
 pub mod live_popup;
@@ -90,6 +90,10 @@ pub use playback::{
     build_performer_configs, format_time_display, is_slot_active_singing, start_live_playback,
     sync_live_mixer,
 };
+pub use recording::{
+    FfmpegProbeResult, VideoEncoder, VideoFormat, VideoFps, VideoQuality, VideoRecordingConfig,
+    VideoResolution,
+};
 pub use screenshot::{
     calculate_live_cache_footprint, clear_live_cache, default_screenshot_dir, format_byte_size,
     open_screenshot_dir, resolve_screenshot_dir, save_screenshot_png, sync_unity_shared_config,
@@ -98,10 +102,6 @@ pub use screenshot::{
 pub use unity_bridge::{
     UnityBridge, UnityBridgeStatus, UnityCameraMode, UnityColorFilter, UnityFxState, UnityLaunch,
     UnityLoaded, UnityRecordingState, UnityResolutionPreset, UnityState, UnityWindowMode,
-};
-pub use recording::{
-    FfmpegProbeResult, VideoEncoder, VideoFormat, VideoFps, VideoQuality, VideoRecordingConfig,
-    VideoResolution,
 };
 
 use crate::tab_live::LiveTabState;
@@ -382,7 +382,10 @@ impl GameLiveState {
                         .to_string_lossy()
                         .to_string();
                     self.toast_msg = Some(if preserved_existing {
-                        tf!("📝 Subtitles exported: {} (existing translation kept)", name)
+                        tf!(
+                            "📝 Subtitles exported: {} (existing translation kept)",
+                            name
+                        )
                     } else {
                         tf!("📝 Subtitles exported: {}", name)
                     });

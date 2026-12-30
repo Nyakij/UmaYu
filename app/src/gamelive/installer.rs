@@ -27,7 +27,8 @@ use sha2::{Digest, Sha256};
 /// The add-on kit: setup script, `addon/` files and the patch manifest.
 pub const ADDON_REPOSITORY: &str = "https://github.com/Nyakij/UmaYuLive";
 /// Default-branch archive of [`ADDON_REPOSITORY`]: the default download source.
-pub const ADDON_ARCHIVE_URL: &str = "https://github.com/Nyakij/UmaYuLive/archive/refs/heads/main.zip";
+pub const ADDON_ARCHIVE_URL: &str =
+    "https://github.com/Nyakij/UmaYuLive/archive/refs/heads/main.zip";
 /// The standalone installer shipped inside the kit; the guide card prints its name.
 pub const ADDON_SETUP_SCRIPT: &str = "Setup-UmaYuLive.bat";
 /// Upstream viewer revision the add-on's patches are authored against.
@@ -181,10 +182,7 @@ pub struct PrereqReport {
 impl PrereqReport {
     /// Whether every tool the automatic build needs is present.
     pub fn tools_ready(&self) -> bool {
-        self.editor.is_some()
-            && self.il2cpp
-            && self.vs_cpp_tools
-            && self.curl_exe.is_some()
+        self.editor.is_some() && self.il2cpp && self.vs_cpp_tools && self.curl_exe.is_some()
     }
 }
 
@@ -197,15 +195,17 @@ pub struct PrereqProbe {
 }
 
 impl PrereqProbe {
-    /// Starts a probe unless one is already in flight, so the guide can call this every frame.
+    /// Starts a probe unless one is already in flight or a previous report exists, so the guide
+    /// can call this every frame without restarting the probe once a result is on screen.
     pub fn start_if_idle(&mut self) {
-        if self.rx.is_none() {
+        if self.rx.is_none() && self.report.is_none() {
             self.rx = Some(probe_prereqs_async());
         }
     }
 
-    /// Starts a fresh probe, replacing any result on screen.
+    /// Starts a fresh probe, clearing any result on screen.
     pub fn recheck(&mut self) {
+        self.report = None;
         self.rx = Some(probe_prereqs_async());
     }
 
@@ -620,7 +620,9 @@ impl std::fmt::Display for SetupNote {
         match self {
             Self::KitFromLocalFolder(dir) => write!(f, "add-on kit: {}", dir.display()),
             Self::KitExtracted { files } => write!(f, "add-on kit extracted: {files} files"),
-            Self::UpstreamFromCache(path) => write!(f, "upstream archive from cache: {}", path.display()),
+            Self::UpstreamFromCache(path) => {
+                write!(f, "upstream archive from cache: {}", path.display())
+            }
             Self::ProjectReady { files } => write!(f, "upstream project ready: {files} files"),
             Self::FilesDeleted { files } => write!(f, "legacy files removed: {files}"),
             Self::PatchesApplied { applied, ready } => {
@@ -1059,7 +1061,10 @@ pub fn run_pipeline(
 
     emit(tx, SetupEvent::Stage(SetupStage::Patch));
     let deleted = delete_legacy_files(&project, &delete_list.files)?;
-    emit(tx, SetupEvent::Note(SetupNote::FilesDeleted { files: deleted }));
+    emit(
+        tx,
+        SetupEvent::Note(SetupNote::FilesDeleted { files: deleted }),
+    );
     let (patched, already_patched) = apply_all_patches(&project, &kit, &manifest.patches)?;
     emit(
         tx,
@@ -1134,7 +1139,10 @@ fn io_err(action: &'static str, path: &Path, error: &std::io::Error) -> SetupErr
 
 /// `path` with `suffix` appended to its file name: `a.zip` + `.part` is `a.zip.part`.
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
     name.push(suffix);
     path.with_file_name(name)
 }
@@ -1163,7 +1171,10 @@ fn resolve_kit(
                 dir.display()
             )));
         }
-        emit(tx, SetupEvent::Note(SetupNote::KitFromLocalFolder(dir.clone())));
+        emit(
+            tx,
+            SetupEvent::Note(SetupNote::KitFromLocalFolder(dir.clone())),
+        );
         return Ok(dir);
     }
 
@@ -1237,9 +1248,8 @@ struct DeleteList {
 fn load_manifest(kit: &Path) -> Result<Manifest, SetupError> {
     let path = kit.join(MANIFEST_PATH);
     let text = fs::read_to_string(&path).map_err(|e| io_err("read", &path, &e))?;
-    let manifest: Manifest = serde_json::from_str(&text).map_err(|e| SetupError::KitInvalid(
-        format!("{MANIFEST_PATH}: {e}"),
-    ))?;
+    let manifest: Manifest = serde_json::from_str(&text)
+        .map_err(|e| SetupError::KitInvalid(format!("{MANIFEST_PATH}: {e}")))?;
     if manifest.patches.is_empty() {
         return Err(SetupError::KitInvalid(format!(
             "{MANIFEST_PATH} lists no patches"
@@ -1252,9 +1262,8 @@ fn load_manifest(kit: &Path) -> Result<Manifest, SetupError> {
 fn load_delete_list(kit: &Path) -> Result<DeleteList, SetupError> {
     let path = kit.join(DELETE_LIST_PATH);
     let text = fs::read_to_string(&path).map_err(|e| io_err("read", &path, &e))?;
-    serde_json::from_str(&text).map_err(|e| SetupError::KitInvalid(
-        format!("{DELETE_LIST_PATH}: {e}"),
-    ))
+    serde_json::from_str(&text)
+        .map_err(|e| SetupError::KitInvalid(format!("{DELETE_LIST_PATH}: {e}")))
 }
 
 /// Refuses a manifest that names an upstream other than the pinned `katboi01/UmaViewer` over
@@ -1267,7 +1276,10 @@ fn verify_upstream_source(upstream: &Upstream) -> Result<(), SetupError> {
         )));
     }
     let commit = upstream.commit.trim();
-    if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    if commit.len() != 40
+        || !commit
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
         return Err(SetupError::UpstreamSource(format!(
             "commit '{commit}' is not a full lowercase SHA-1"
@@ -1355,7 +1367,9 @@ fn reset_dir(dir: &Path, keep: &[&str]) -> Result<(), SetupError> {
             continue;
         }
         let path = entry.path();
-        let kind = entry.file_type().map_err(|e| io_err("inspect", &path, &e))?;
+        let kind = entry
+            .file_type()
+            .map_err(|e| io_err("inspect", &path, &e))?;
         if kind.is_dir() {
             fs::remove_dir_all(&path).map_err(|e| io_err("remove", &path, &e))?;
         } else {
@@ -1374,16 +1388,16 @@ fn extract_github_zip_stripped(
     cancel: &AtomicBool,
 ) -> Result<usize, SetupError> {
     let file = fs::File::open(zip_path).map_err(|e| io_err("open", zip_path, &e))?;
-    let mut archive =
-        zip::ZipArchive::new(file).map_err(|e| SetupError::Archive(format!("{}: {e}", zip_path.display())))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| SetupError::Archive(format!("{}: {e}", zip_path.display())))?;
     fs::create_dir_all(dest).map_err(|e| io_err("create", dest, &e))?;
 
     let mut written = 0usize;
     for index in 0..archive.len() {
         check_cancel(cancel)?;
-        let mut entry = archive
-            .by_index(index)
-            .map_err(|e| SetupError::Archive(format!("{}: entry {index}: {e}", zip_path.display())))?;
+        let mut entry = archive.by_index(index).map_err(|e| {
+            SetupError::Archive(format!("{}: entry {index}: {e}", zip_path.display()))
+        })?;
         let raw = entry
             .name()
             .map(|name| name.into_owned())
@@ -1741,7 +1755,10 @@ fn apply_all_patches(
         if patch.path != entry.path {
             return Err(SetupError::PatchFormat {
                 file: entry.patch_file.clone(),
-                detail: format!("it patches '{}' but the manifest lists '{}'", patch.path, entry.path),
+                detail: format!(
+                    "it patches '{}' but the manifest lists '{}'",
+                    patch.path, entry.path
+                ),
             });
         }
         plans.push(PatchPlan {
@@ -1777,11 +1794,10 @@ fn apply_all_patches(
 /// Reads a `.upatch.json` and refuses a format this pipeline does not understand.
 fn read_upatch(path: &Path) -> Result<Upatch, SetupError> {
     let text = fs::read_to_string(path).map_err(|e| io_err("read", path, &e))?;
-    let patch: Upatch =
-        serde_json::from_str(&text).map_err(|e| SetupError::PatchFormat {
-            file: path.display().to_string(),
-            detail: e.to_string(),
-        })?;
+    let patch: Upatch = serde_json::from_str(&text).map_err(|e| SetupError::PatchFormat {
+        file: path.display().to_string(),
+        detail: e.to_string(),
+    })?;
     if patch.format != UPATCH_FORMAT {
         return Err(SetupError::PatchFormat {
             file: path.display().to_string(),
@@ -1874,7 +1890,9 @@ fn install_addon_files(kit: &Path, project: &Path) -> Result<usize, SetupError> 
         for entry in entries {
             let entry = entry.map_err(|e| io_err("list", &dir, &e))?;
             let path = entry.path();
-            let kind = entry.file_type().map_err(|e| io_err("inspect", &path, &e))?;
+            let kind = entry
+                .file_type()
+                .map_err(|e| io_err("inspect", &path, &e))?;
             if kind.is_dir() {
                 pending.push(path);
                 continue;
@@ -1901,7 +1919,10 @@ fn install_addon_files(kit: &Path, project: &Path) -> Result<usize, SetupError> 
 /// so treat this as best-effort progress reporting and never as a stable format.
 const BUILD_MILESTONE_MARKERS: [(&str, BuildMilestone); 6] = [
     ("start importing", BuildMilestone::ImportingAssets),
-    ("displayprogressbar: compiling scripts", BuildMilestone::CompilingScripts),
+    (
+        "displayprogressbar: compiling scripts",
+        BuildMilestone::CompilingScripts,
+    ),
     ("[umayulivebuild] building", BuildMilestone::BuildingScenes),
     ("il2cpp_codegen", BuildMilestone::ConvertingIl2cpp),
     ("c_win64_vs2022", BuildMilestone::CompilingCpp),
@@ -2009,9 +2030,7 @@ impl BuildLogTail {
     fn read_new(&mut self) -> BuildProgress {
         if let Ok(mut file) = fs::File::open(&self.path) {
             let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-            if len > self.offset
-                && file.seek(SeekFrom::Start(self.offset)).is_ok()
-            {
+            if len > self.offset && file.seek(SeekFrom::Start(self.offset)).is_ok() {
                 let mut appended = String::new();
                 let mut chunk = file.take(len - self.offset);
                 if chunk.read_to_string(&mut appended).is_ok() {
@@ -2033,7 +2052,9 @@ impl BuildLogTail {
             let line = self.partial[..index].trim_end_matches('\r').to_string();
             self.partial.drain(..=index);
             if let Some(milestone) = milestone_of_line(&line) {
-                let advanced = self.milestone.is_none_or(|seen| milestone.rank() > seen.rank());
+                let advanced = self
+                    .milestone
+                    .is_none_or(|seen| milestone.rank() > seen.rank());
                 if advanced {
                     self.milestone = Some(milestone);
                 }
@@ -2059,15 +2080,25 @@ fn milestone_of_line(line: &str) -> Option<BuildMilestone> {
 /// log ends up tens of megabytes long and the failure is always near its end.
 fn build_error_lines(log: &Path) -> Vec<String> {
     let text = read_log_tail(log, BUILD_ERROR_WINDOW);
-    let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
     let mut found: Vec<String> = lines
         .iter()
-        .filter(|line| BUILD_ERROR_MARKERS.iter().any(|marker| line.contains(marker)))
+        .filter(|line| {
+            BUILD_ERROR_MARKERS
+                .iter()
+                .any(|marker| line.contains(marker))
+        })
         .map(|line| line.trim().to_string())
         .collect();
     if found.is_empty() {
         let from = lines.len().saturating_sub(BUILD_ERROR_FALLBACK_LINES);
-        found = lines[from..].iter().map(|line| line.trim().to_string()).collect();
+        found = lines[from..]
+            .iter()
+            .map(|line| line.trim().to_string())
+            .collect();
     }
     found.truncate(BUILD_ERROR_LIMIT);
     found
@@ -2175,7 +2206,10 @@ fn run_unity_build(
 
     let log = opts.build_log();
     let _ = fs::remove_file(&log);
-    emit(tx, SetupEvent::Note(SetupNote::BuildStarted { log: log.clone() }));
+    emit(
+        tx,
+        SetupEvent::Note(SetupNote::BuildStarted { log: log.clone() }),
+    );
 
     let mut cmd = crate::ask_opencode::command(&editor.exe);
     cmd.args(UNITY_BATCH_FLAGS)
@@ -2189,9 +2223,7 @@ fn run_unity_build(
         .arg(&log)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let child = cmd
-        .spawn()
-        .map_err(|e| io_err("start", &editor.exe, &e))?;
+    let child = cmd.spawn().map_err(|e| io_err("start", &editor.exe, &e))?;
     *lock_child_slot(child_slot) = Some(child);
 
     let mut tail = BuildLogTail::new(&log);
@@ -2240,7 +2272,10 @@ fn run_unity_build(
     }
     if opts.clean_build {
         let removed = clean_build_artifacts(&output)?;
-        emit(tx, SetupEvent::Note(SetupNote::DebugFilesRemoved { removed }));
+        emit(
+            tx,
+            SetupEvent::Note(SetupNote::DebugFilesRemoved { removed }),
+        );
     }
     Ok(exe)
 }
@@ -2259,6 +2294,33 @@ mod tests {
             "2022.3.62f3"
         );
         assert_eq!(version_of(Path::new("Unity.exe")), "");
+    }
+
+    /// The setup guide calls `start_if_idle` every frame: the probe starts once while empty and a
+    /// finished report keeps it idle until an explicit `recheck` clears it.
+    #[test]
+    fn prereq_probe_runs_once_and_rechecks_only_on_request() {
+        let mut probe = PrereqProbe::default();
+        probe.start_if_idle();
+        assert!(probe.is_probing(), "the first call starts a probe");
+
+        let (tx, rx) = channel();
+        let mut finished = PrereqProbe {
+            rx: Some(rx),
+            report: None,
+        };
+        tx.send(PrereqReport::default()).expect("send report");
+        assert!(finished.poll(), "the finished report is collected");
+        assert!(!finished.is_probing());
+        finished.start_if_idle();
+        assert!(
+            !finished.is_probing(),
+            "a finished report stops automatic probes"
+        );
+
+        finished.recheck();
+        assert!(finished.is_probing(), "recheck starts a fresh probe");
+        assert!(finished.report.is_none(), "recheck clears the stale report");
     }
 
     /// The probe resolves a workspace, never claims an IL2CPP module without an editor, and
@@ -2318,7 +2380,12 @@ mod tests {
         );
 
         let rejected = [
-            ("branch instead of a sha", UPSTREAM_REPOSITORY_URL, "main", pinned_zip.clone()),
+            (
+                "branch instead of a sha",
+                UPSTREAM_REPOSITORY_URL,
+                "main",
+                pinned_zip.clone(),
+            ),
             (
                 "another host",
                 UPSTREAM_REPOSITORY_URL,
@@ -2427,7 +2494,10 @@ mod tests {
                 matches!(result, Err(SetupError::UnsafePath(_))),
                 "{tag}: {result:?}"
             );
-            assert!(!dir.join("evil.txt").exists(), "{tag} escaped the destination");
+            assert!(
+                !dir.join("evil.txt").exists(),
+                "{tag} escaped the destination"
+            );
             assert!(!dest.join("link.txt").exists(), "{tag} wrote a symlink");
         }
         let _ = fs::remove_dir_all(&dir);
@@ -2549,13 +2619,25 @@ mod tests {
     fn legacy_deletions_fold_empty_directories_and_meta() {
         let dir = scratch("delete");
         let project = dir.join("project");
-        let legacy = project.join("Assets").join("Plugins").join("StandaloneFileBrowser");
+        let legacy = project
+            .join("Assets")
+            .join("Plugins")
+            .join("StandaloneFileBrowser");
         fs::create_dir_all(&legacy).expect("legacy folder");
         fs::write(legacy.join("Ookii.Dialogs.dll"), b"dll").expect("legacy file");
-        fs::write(project.join("Assets").join("Plugins").join("StandaloneFileBrowser.meta"), b"")
-            .expect("legacy meta");
-        fs::write(project.join("Assets").join("Plugins").join("Keep.dll"), b"keep")
-            .expect("kept file");
+        fs::write(
+            project
+                .join("Assets")
+                .join("Plugins")
+                .join("StandaloneFileBrowser.meta"),
+            b"",
+        )
+        .expect("legacy meta");
+        fs::write(
+            project.join("Assets").join("Plugins").join("Keep.dll"),
+            b"keep",
+        )
+        .expect("kept file");
 
         let files = vec!["Assets/Plugins/StandaloneFileBrowser/Ookii.Dialogs.dll".to_string()];
         assert_eq!(delete_legacy_files(&project, &files).expect("delete"), 1);
@@ -2567,7 +2649,13 @@ mod tests {
                 .join("StandaloneFileBrowser.meta")
                 .exists()
         );
-        assert!(project.join("Assets").join("Plugins").join("Keep.dll").is_file());
+        assert!(
+            project
+                .join("Assets")
+                .join("Plugins")
+                .join("Keep.dll")
+                .is_file()
+        );
         assert!(project.join("Assets").join("Plugins").is_dir());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2633,10 +2721,7 @@ mod tests {
             clean_build: false,
         };
         let outcome = run_pipeline(&opts, &AtomicBool::new(true), &slot, &tx);
-        assert!(
-            matches!(outcome, Err(SetupError::Cancelled)),
-            "{outcome:?}"
-        );
+        assert!(matches!(outcome, Err(SetupError::Cancelled)), "{outcome:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2646,7 +2731,9 @@ mod tests {
     #[ignore = "downloads over the network to have something to cancel"]
     fn cancelling_a_running_job_cleans_up_its_partial_download() {
         let Some(work) = std::env::var_os("UMAYU_LIVE_WORK_DIR").map(PathBuf::from) else {
-            eprintln!("set UMAYU_LIVE_WORK_DIR to a throwaway folder to run the cancellation check");
+            eprintln!(
+                "set UMAYU_LIVE_WORK_DIR to a throwaway folder to run the cancellation check"
+            );
             return;
         };
         let dir = work.join("cancel");
@@ -2690,7 +2777,9 @@ mod tests {
             .map(|entries| entries.filter_map(Result::ok).map(|e| e.path()).collect())
             .unwrap_or_default();
         assert!(
-            leftovers.iter().all(|path| !path.to_string_lossy().ends_with(".part")),
+            leftovers
+                .iter()
+                .all(|path| !path.to_string_lossy().ends_with(".part")),
             "a partial download was left behind: {leftovers:?}"
         );
         let _ = fs::remove_dir_all(&dir);
@@ -2734,11 +2823,18 @@ mod tests {
             }
         }
 
-        let kit = opts.addon_local_dir.clone().unwrap_or_else(|| opts.kit_dir());
+        let kit = opts
+            .addon_local_dir
+            .clone()
+            .unwrap_or_else(|| opts.kit_dir());
         let manifest = load_manifest(&kit).expect("manifest");
         let delete_list = load_delete_list(&kit).expect("delete list");
         assert_eq!(outcome.patched, manifest.patches.len(), "applied patches");
-        assert_eq!(outcome.deleted, delete_list.files.len(), "deleted legacy files");
+        assert_eq!(
+            outcome.deleted,
+            delete_list.files.len(),
+            "deleted legacy files"
+        );
         assert_eq!(
             outcome.addon_files,
             count_files(&kit.join(ADDON_TREE)),
@@ -2746,7 +2842,9 @@ mod tests {
         );
         assert!(outcome.project_dir.join(QUARANTINE_PROBE).is_file());
         for entry in &manifest.patches {
-            let file = outcome.project_dir.join(safe_relative(&entry.path).expect("path"));
+            let file = outcome
+                .project_dir
+                .join(safe_relative(&entry.path).expect("path"));
             assert_eq!(
                 sha256_hex(read_lf_text(&file).expect("patched file").as_bytes()),
                 entry.target_sha256_lf,
@@ -2802,14 +2900,21 @@ mod tests {
         let report = tail.read_new();
         assert_eq!(report.milestone, Some(BuildMilestone::BuildingScenes));
         assert_eq!(report.tail.len(), BUILD_TAIL_LINES);
-        assert_eq!(report.tail.last().expect("last line"), "[UmaYuLiveBuild] Building 2 scenes");
+        assert_eq!(
+            report.tail.last().expect("last line"),
+            "[UmaYuLiveBuild] Building 2 scenes"
+        );
         assert!(
             report.tail.iter().all(|line| !line.contains('\r')),
             "CRLF was not folded"
         );
 
         // Appending keeps only the new bytes and never re-reads the file's head.
-        fs::write(&log, format!("{body}[UmaYuLiveBuild] Succeeded: 4096 bytes\n")).expect("grow log");
+        fs::write(
+            &log,
+            format!("{body}[UmaYuLiveBuild] Succeeded: 4096 bytes\n"),
+        )
+        .expect("grow log");
         let grown = tail.read_new();
         assert_eq!(grown.milestone, Some(BuildMilestone::Succeeded));
         assert_eq!(
@@ -2818,7 +2923,11 @@ mod tests {
         );
 
         // An import message Unity emits after the player build starts must not walk the milestone back.
-        fs::write(&log, format!("{body}Start importing Assets/Scripts/Thing.cs\n")).expect("late import");
+        fs::write(
+            &log,
+            format!("{body}Start importing Assets/Scripts/Thing.cs\n"),
+        )
+        .expect("late import");
         assert_eq!(
             tail.read_new().milestone,
             Some(BuildMilestone::Succeeded),
@@ -2870,11 +2979,14 @@ mod tests {
         let output = dir.join("build");
         fs::create_dir_all(&output).expect("output");
 
-        assert_eq!(missing_build_parts(&output), vec![
-            "UnityPlayer.dll".to_string(),
-            "GameAssembly.dll".to_string(),
-            PLAYER_DATA_DIR.to_string(),
-        ]);
+        assert_eq!(
+            missing_build_parts(&output),
+            vec![
+                "UnityPlayer.dll".to_string(),
+                "GameAssembly.dll".to_string(),
+                PLAYER_DATA_DIR.to_string(),
+            ]
+        );
         assert_eq!(
             missing_build_parts(&dir.join("nope")),
             vec![dir.join("nope").display().to_string()]
@@ -2923,11 +3035,13 @@ mod tests {
         assert!(!output.join("UmaYuLive_BackUpThisFolder_12345").exists());
         assert!(!output.join("Crashes_DoNotShip").exists());
         assert!(!output.join("UnityPlayer.pdb").exists());
-        assert!(!output
-            .join("UmaYuLive_Data")
-            .join("Resources")
-            .join("managed.pdb")
-            .exists());
+        assert!(
+            !output
+                .join("UmaYuLive_Data")
+                .join("Resources")
+                .join("managed.pdb")
+                .exists()
+        );
         assert!(output.join("UmaYuLive.exe").is_file());
         assert!(output.join("UnityPlayer.dll").is_file());
         assert!(output.join("UmaYuLive_Data").join("Resources").is_dir());
@@ -2991,7 +3105,9 @@ mod tests {
     #[ignore = "waits for a real Unity build to start before cancelling it"]
     fn cancelling_a_running_build_kills_the_editor() {
         let Some(work) = std::env::var_os("UMAYU_LIVE_WORK_DIR").map(PathBuf::from) else {
-            eprintln!("set UMAYU_LIVE_WORK_DIR to a throwaway folder to run the build cancel check");
+            eprintln!(
+                "set UMAYU_LIVE_WORK_DIR to a throwaway folder to run the build cancel check"
+            );
             return;
         };
         let opts = SetupOptions {

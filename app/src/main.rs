@@ -8,20 +8,36 @@
 #[macro_use]
 mod lang;
 mod agent;
+mod ai_search;
 mod ai_security;
+mod ai_thinking;
 mod ask;
+mod ask_beta_ui;
+mod ask_commandcode;
+mod ask_gemini;
+mod ask_history;
+mod ask_log;
+mod ask_media;
 mod ask_opencode;
+mod ask_rich;
+mod ask_watchdog;
+mod base64_util;
 mod career;
 mod charts;
 mod collection_kit;
 mod course_notes;
 mod data;
+mod deck_advisor;
+mod deck_card_ui;
 mod digest;
 mod event_banners;
+mod factory_reset;
 mod gameaudio;
 mod gamelive;
 mod home;
+mod inheritance;
 mod knowledge;
+mod lifecycle;
 mod live;
 mod meta;
 mod notes;
@@ -30,9 +46,12 @@ mod onboarding;
 mod onboarding_grid;
 mod paste;
 mod plan_sim;
+mod plugin_gate;
 mod profile;
+mod process_hardening;
 mod race3d;
 mod recommend;
+mod secret_vault;
 mod settings;
 mod settings_page;
 #[macro_use]
@@ -42,6 +61,8 @@ mod sim;
 mod single_instance;
 mod skill_opt;
 mod skill_pick;
+mod skill_text;
+mod tab_card_gallery;
 mod tab_cards;
 mod tab_career;
 mod tab_collection;
@@ -57,6 +78,8 @@ mod theme;
 mod time_sync;
 mod tray;
 mod ui_util;
+mod uma_profile;
+mod umamoe;
 mod win32;
 mod window_layout;
 
@@ -120,6 +143,7 @@ fn repair_startup_entry() {
 }
 
 fn main() -> eframe::Result {
+    let _ = process_hardening::apply_startup_hardening();
     settings::migrate_appdata();
 
     // `umayu --simulate plans/<plan>.md`: race the plan (1000 runs, same setup as the Planner's
@@ -233,12 +257,10 @@ fn main() -> eframe::Result {
     // UMALORD_WINDOW=WxH overrides the start size (dev aid for full-page screenshots). Otherwise
     // the window layout engine sizes and centres the window for the detected desktop, so a
     // 1366×768 laptop, a 1080p screen at 150 % DPI and an ultrawide all get a fitting window.
-    let override_size = std::env::var("UMALORD_WINDOW")
-        .ok()
-        .and_then(|s| {
-            s.split_once('x')
-                .and_then(|(w, h)| Some([w.trim().parse().ok()?, h.trim().parse().ok()?]))
-        });
+    let override_size = std::env::var("UMALORD_WINDOW").ok().and_then(|s| {
+        s.split_once('x')
+            .and_then(|(w, h)| Some([w.trim().parse().ok()?, h.trim().parse().ok()?]))
+    });
     let arranged = window_layout::WindowLayoutManager::initial_main_viewport();
     let size = override_size
         .or_else(|| arranged.map(|(size, _)| [size.x, size.y]))
@@ -271,10 +293,16 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
-            let mut app = App::new(root);
+            let interactive = std::env::var_os("UMALORD_SCREENSHOT").is_none();
+            let mut app = if interactive {
+                App::new_shell(root)
+            } else {
+                App::new(root)
+            };
             app.single_instance_flag = activate_flag;
             // A profile shown with UMALORD_PROFILE isn't the account: keep the digest of the real one.
-            if std::env::var_os("UMALORD_PROFILE").is_none() {
+            // The interactive splash-shell boot writes it on its background worker instead.
+            if !interactive && std::env::var_os("UMALORD_PROFILE").is_none() {
                 app.write_digest();
             }
             theme::install(&cc.egui_ctx, app.mode);
@@ -309,6 +337,29 @@ mod tests {
 
     fn app() -> App {
         App::for_tests()
+    }
+
+    #[test]
+    fn art_uri_falls_back_to_appdata_uma_cache() {
+        let mut a = app();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "umayu-art-uri-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        a.uma_art.insert(100101);
+        let bundled = a.art_uri_with_cache("umas", 100101, Some(&dir)).unwrap();
+        assert!(bundled.ends_with("/app/assets/umas/100101.webp"), "{bundled}");
+        std::fs::write(dir.join("106501.webp"), b"x").unwrap();
+        a.uma_art.insert(106501);
+        let cached = a.art_uri_with_cache("umas", 106501, Some(&dir)).unwrap();
+        assert!(cached.starts_with("file:///") && cached.ends_with("/106501.webp"), "{cached}");
+        a.uma_art.remove(&106501);
+        assert!(a.art_uri_with_cache("umas", 106501, Some(&dir)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Every Ask tool runs against the real files and returns something useful.
@@ -790,7 +841,7 @@ mod tests {
             (cm.name.as_str(), cm.date.as_str(), cm.announced),
             ("Capricorn Cup", "2026-10-31", true)
         );
-        assert!(a.plan_disabled(202231), "Night Races ◎");
+        assert!(a.plan_disabled_for(&a.planner.plan, 202231), "Night Races ◎");
         assert_eq!(a.can_activate_on_plan(202231), Some(false));
         let picks = a.recommend_skills(&[202231, 202232, 202233, 200512]);
         assert!(
@@ -950,6 +1001,8 @@ pub(crate) enum Tab {
     Home,
     /// Umas, support cards and skills, as sub-tabs.
     Collection,
+    /// The renamed Encyclopedia tab: every support card and Umamusume profile with instant search.
+    CardGallery,
     /// Planner, race sim and results, as sub-tabs.
     Career,
     Ask,
@@ -997,6 +1050,7 @@ impl Tab {
         match self {
             Tab::Home => "home",
             Tab::Collection => "collection",
+            Tab::CardGallery => "card_gallery",
             Tab::Career => "career",
             Tab::Ask => "ask",
             Tab::Notes => "notes",
@@ -1010,6 +1064,7 @@ impl Tab {
         match k {
             "home" => Some(Tab::Home),
             "collection" => Some(Tab::Collection),
+            "card_gallery" | "gallery" | "encyclopedia" => Some(Tab::CardGallery),
             "career" => Some(Tab::Career),
             "ask" => Some(Tab::Ask),
             "music" => Some(Tab::Music),
@@ -1030,6 +1085,11 @@ impl Tab {
                 "📚",
                 "Collection",
                 "Everything you own: umas and support cards, plus every skill in the game and where you can get it.",
+            ),
+            Tab::CardGallery => (
+                "📖",
+                "Encyclopedia",
+                "Browse every support card and Umamusume profile, with deck recommendations and the inheritance advisor.",
             ),
             Tab::Career => (
                 "🏇",
@@ -1306,6 +1366,8 @@ pub(crate) struct App {
     pub kb: Knowledge,
     pub card_art: HashSet<u32>,
     pub uma_art: HashSet<u32>,
+    /// Shared background queue for missing Umamusume avatars.
+    pub uma_art_queue: crate::uma_profile::UmaArtQueue,
     pub tab: Tab,
     pub collection_tab: CollectionTab,
     pub career_tab: CareerTab,
@@ -1336,6 +1398,9 @@ pub(crate) struct App {
     pub focus_search: Cell<bool>,
     pub umas: tab_umas::UmasState,
     pub cards: tab_cards::CardsState,
+    pub gallery: tab_card_gallery::CardGalleryState,
+    /// Optional uma.moe key vault, sync state and cached snapshot.
+    pub umamoe: umamoe::UmaMoeState,
     pub skills: tab_skills::SkillsState,
     pub planner: tab_planner::PlannerState,
     pub results: tab_results::ResultsState,
@@ -1354,8 +1419,12 @@ pub(crate) struct App {
     pub dark: bool,
     /// The colour theme (accent and background); saved in settings.json.
     pub look: theme::Look,
+    /// The Settings window and the Full Factory Reset confirmation/progress modal.
+    pub factory_reset: factory_reset::FactoryResetUi,
     /// The Settings window.
     pub settings: settings_page::SettingsState,
+    /// The unofficial `UmaYuChi` plug-in gate: the `TEST` switch and its arrow-key pass.
+    pub gate: plugin_gate::PluginGate,
     /// The in-app `UmaYuLive` setup pipeline; polled from `App::logic` so it survives closing
     /// Settings or switching tabs.
     pub setup: settings_page::UnitySetupState,
@@ -1496,8 +1565,14 @@ pub(crate) struct App {
     pub tray: Option<tray::Tray>,
     /// The tray icon is shown; `tray_enabled` in settings.json (default on).
     pub tray_enabled: bool,
-    /// Closing the window hides it to the tray; `tray_close_to_tray` in settings.json (default on).
+    /// Closing the window hides it to the tray; kept in sync with `close_action` for older builds.
     pub tray_close_to_tray: bool,
+    /// What the window's close button does; `close_action` in settings.json (default ask).
+    pub close_behavior: tray::CloseBehavior,
+    /// Whether the close confirmation modal is currently displayed.
+    pub close_prompt_open: bool,
+    /// The close prompt's choice: `false` = just this once, `true` = remember in Settings.
+    pub close_prompt_remember: bool,
     /// Windows opens UmaYu hidden in the tray at login; `autostart_background` in settings.json.
     pub autostart_background: bool,
     /// When the background tick last looked at how old the schedule is (`live_stale_poll`).
@@ -1511,6 +1586,10 @@ pub(crate) struct App {
     /// Set by the single-instance activate listener (`single_instance.rs`): a second copy
     /// asked this one to show its window. None in the screenshot pipeline and headless runs.
     single_instance_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Startup splash screen progress and the background boot worker's payload channel.
+    pub startup: lifecycle::StartupState,
+    /// Graceful shutdown progress and the background teardown worker's event channel.
+    pub shutdown: lifecycle::ShutdownState,
 }
 
 /// The frame every page's central panel uses: see-through, with the same margins everywhere.
@@ -1544,17 +1623,58 @@ fn load_sim(root: Option<&Path>) -> (Option<std::sync::Arc<sim::data::SimData>>,
     }
 }
 
-/// IDs of the `.webp` files in `<root>/app/assets/<sub>/`.
+/// `%APPDATA%\UmaYu\cache\uma_art`: writable cache for avatars absent from the install folder.
+pub(crate) fn uma_art_cache_dir() -> Option<PathBuf> {
+    let app_dir = crate::settings::path()?.parent()?.to_path_buf();
+    let cache = app_dir.join("cache");
+    if crate::win32::is_reparse_point(&app_dir) || crate::win32::is_reparse_point(&cache) {
+        return None;
+    }
+    let dir = cache.join("uma_art");
+    if crate::win32::is_reparse_point(&dir) {
+        return None;
+    }
+    Some(dir)
+}
+
+fn collect_art_ids(ids: &mut HashSet<u32>, dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let supported = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("webp") || ext.eq_ignore_ascii_case("png")
+            });
+        if supported
+            && path.is_file()
+            && let Some(id) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.parse::<u32>().ok())
+        {
+            ids.insert(id);
+        }
+    }
+}
+
+/// IDs of the `.webp`/`.png` files in `<root>/app/assets/<sub>/`, plus the writable
+/// `%APPDATA%\UmaYu\cache\uma_art/` cache for Umamusume avatars.
 fn scan_art(root: Option<&Path>, sub: &str) -> HashSet<u32> {
-    let Some(root) = root else {
-        return HashSet::new();
-    };
-    std::fs::read_dir(root.join("app").join("assets").join(sub))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.path().file_stem()?.to_str()?.parse().ok())
-        .collect()
+    let mut ids = HashSet::new();
+    if let Some(root) = root {
+        collect_art_ids(&mut ids, &root.join("app").join("assets").join(sub));
+    }
+    if sub == "umas"
+        && let Some(cache) = uma_art_cache_dir()
+    {
+        collect_art_ids(&mut ids, &cache);
+    }
+    ids
+}
+
+fn file_uri(path: &Path) -> String {
+    format!("file:///{}", path.to_string_lossy().replace('\\', "/"))
 }
 
 /// Parses `UMALORD_JUKEBOX`: `<music_id>[:S|G][,<action>...]` into the song, the version to
@@ -1579,15 +1699,20 @@ fn parse_jukebox_spec(
     Some((music_id, version, actions))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct UiPrefs {
+    mascot: bool,
+    mode: theme::Mode,
+    ui_scale: f32,
+    compact: bool,
+    look: theme::Look,
+}
+
 impl App {
-    fn new(root: Option<PathBuf>) -> Self {
-        // A new install or a fresh clone has no account files yet: start them from the templates.
-        if let Some(Err(e)) = root.as_deref().map(profile::ensure_account) {
-            eprintln!("{e}");
-        }
-        let (roster, source) = Roster::load(root.as_deref());
+    /// Reads the saved UI preferences and applies the process-wide language, look and chibi
+    /// globals, without touching heavy data. Shared by the synchronous and splash-shell boots.
+    pub(crate) fn read_ui_prefs() -> UiPrefs {
         let env = |key: &str| std::env::var(key).ok();
-        let (sim_data, sim_error) = load_sim(root.as_deref());
         let saved = |key: &str| settings::get(key).and_then(|v| v.as_str().map(String::from));
         let mascot = env("UMALORD_MASCOT")
             .map(|v| v == "1")
@@ -1629,16 +1754,56 @@ impl App {
                 .and_then(|k| lang::Lang::from_key(&k))
                 .unwrap_or_default(),
         );
-        let mut app = Self {
+        let look = theme::Look::from_key(
+            &env("UMALORD_LOOK")
+                .or_else(|| saved("look"))
+                .unwrap_or_default(),
+        );
+        theme::use_look(look);
+        UiPrefs {
+            mascot,
+            mode,
+            ui_scale,
+            compact,
+            look,
+        }
+    }
+
+    /// Builds the app from preloaded heavy state, using only the saved UI preferences. The
+    /// splash-shell boot starts here and the boot worker hands a filled [`lifecycle::StartupPayload`] back.
+    pub(crate) fn assemble(
+        root: Option<PathBuf>,
+        prefs: UiPrefs,
+        boot: lifecycle::StartupPayload,
+    ) -> Self {
+        let env = |key: &str| std::env::var(key).ok();
+        let lifecycle::StartupPayload {
+            roster,
+            source,
+            kb,
+            card_art,
+            uma_art,
+            sim_data,
+            sim_error,
+            ask,
+            planner,
+            gameaudio,
+            umamoe,
+            live,
+            gamelive,
+            home,
+        } = boot;
+        let app = Self {
             sim: Default::default(),
             sim_data,
             sim_error,
-            card_art: scan_art(root.as_deref(), "cards"),
-            uma_art: scan_art(root.as_deref(), "umas"),
-            kb: Knowledge::load(root.as_deref()),
-            ask: ask::AskState::new(root.as_deref()),
+            card_art,
+            uma_art,
+            uma_art_queue: Default::default(),
+            kb,
+            ask,
             agent: Default::default(),
-            planner: tab_planner::PlannerState::new(root.as_deref()),
+            planner,
             notes: tab_results::NotesState::default(),
             notes_back: Tab::Home,
             root,
@@ -1651,35 +1816,35 @@ impl App {
             jump: Cell::new(None),
             available_skills: std::cell::RefCell::new(None),
             help_open: false,
-            mascot,
-            mode,
-            ui_scale,
-            compact,
+            mascot: prefs.mascot,
+            mode: prefs.mode,
+            ui_scale: prefs.ui_scale,
+            compact: prefs.compact,
             pending_toasts: Default::default(),
             focus_search: Cell::new(false),
             umas: Default::default(),
             cards: Default::default(),
+            gallery: Default::default(),
+            umamoe,
             skills: Default::default(),
             results: Default::default(),
             md_cache: Default::default(),
             // System resolves once the window knows Windows' theme (`App::frame`).
-            dark: mode != theme::Mode::Light,
-            look: theme::Look::from_key(
-                &env("UMALORD_LOOK")
-                    .or_else(|| settings::get("look").and_then(|v| v.as_str().map(String::from)))
-                    .unwrap_or_default(),
-            ),
+            dark: prefs.mode != theme::Mode::Light,
+            look: prefs.look,
             onboarding: Default::default(),
+            factory_reset: Default::default(),
             settings: Default::default(),
+            gate: plugin_gate::PluginGate::load(),
             setup: Default::default(),
-            live: Default::default(),
-            home: Default::default(),
+            live,
+            home,
             event_banners: Default::default(),
             time_sync: Default::default(),
             notifications: Default::default(),
-            gameaudio: gameaudio::GameAudioState::new(),
+            gameaudio,
             music: Default::default(),
-            gamelive: gamelive::GameLiveState::new(),
+            gamelive,
             race3d: race3d::Race3dSession::default(),
             race_dock_plugin: gamelive::RaceDockPlugin::new(),
             race_was_on_page: false,
@@ -1799,6 +1964,11 @@ impl App {
             tray_close_to_tray: settings::get("tray_close_to_tray")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true),
+            close_behavior: settings::get("close_action")
+                .and_then(|v| v.as_str().and_then(tray::CloseBehavior::from_key))
+                .unwrap_or_default(),
+            close_prompt_open: false,
+            close_prompt_remember: false,
             autostart_background: settings::get("autostart_background")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
@@ -1807,8 +1977,36 @@ impl App {
             tray_window_hidden: false,
             startup_hide_pending: false,
             single_instance_flag: None,
+            startup: lifecycle::StartupState::inactive(),
+            shutdown: lifecycle::ShutdownState::idle(),
         };
+        app
+    }
+
+    fn new(root: Option<PathBuf>) -> Self {
+        let prefs = Self::read_ui_prefs();
+        let boot = lifecycle::StartupPayload::load_sync(root.as_deref());
+        let mut app = Self::assemble(root, prefs, boot);
+        app.finish_boot(false);
+        app
+    }
+
+    fn new_shell(root: Option<PathBuf>) -> Self {
+        let prefs = Self::read_ui_prefs();
+        let mut app = Self::assemble(
+            root.clone(),
+            prefs,
+            lifecycle::StartupPayload::placeholder(),
+        );
+        app.startup = lifecycle::StartupState::spawn_worker(root);
+        app
+    }
+
+    fn finish_boot(&mut self, preloaded_services: bool) {
+        let app = self;
+        let env = |key: &str| std::env::var(key).ok();
         app.live_tab.lineup.vocal_volume = app.gameaudio.live_vocal_default_volume;
+        if !preloaded_services {
         if env("UMALORD_LIVE_SUBTAB").is_some()
             || matches!(
                 env("UMALORD_TAB").as_deref(),
@@ -1843,9 +2041,11 @@ impl App {
             env("UMALORD_LIVE")
         };
         app.live_start(live_mode.as_deref());
+        }
         let startup_tab = if app.open_pinned_tab_on_start {
             match app.pinned_tab {
                 Some(Tab::Collection) if !app.is_tab_hidden(Tab::Collection) => Tab::Collection,
+                Some(Tab::CardGallery) if !app.is_tab_hidden(Tab::CardGallery) => Tab::CardGallery,
                 Some(Tab::Career) if !app.is_tab_hidden(Tab::Career) => Tab::Career,
                 Some(Tab::Ask) if !app.is_tab_hidden(Tab::Ask) => Tab::Ask,
                 Some(Tab::Music) if app.gameaudio.enabled && !app.is_tab_hidden(Tab::Music) => {
@@ -1862,6 +2062,7 @@ impl App {
         };
         app.tab = match env("UMALORD_TAB").as_deref() {
             Some("umas" | "cards" | "skills" | "collection") => Tab::Collection,
+            Some("gallery" | "card_gallery" | "encyclopedia") => Tab::CardGallery,
             Some("planner" | "sim" | "results" | "career") => Tab::Career,
             Some("notes") => Tab::Notes,
             Some("ask") => Tab::Ask,
@@ -2088,7 +2289,101 @@ impl App {
                 .map(|(i, id)| (id, (i % 4) as u8))
                 .collect();
         }
-        app
+        // UMALORD_ASK_THREAD=<id>: open a saved chat history thread on launch, for screenshots.
+        if let Some(id) = env("UMALORD_ASK_THREAD").filter(|s| !s.trim().is_empty()) {
+            app.tab = Tab::Ask;
+            let _ = app.open_history_thread(id.trim());
+        }
+    }
+
+    /// Moves the heavy loaded state out of a temporary app built on the startup worker.
+    pub(crate) fn into_startup_payload(self) -> lifecycle::StartupPayload {
+        let Self {
+            roster,
+            source,
+            kb,
+            card_art,
+            uma_art,
+            sim_data,
+            sim_error,
+            ask,
+            planner,
+            gameaudio,
+            umamoe,
+            live,
+            gamelive,
+            home,
+            ..
+        } = self;
+        lifecycle::StartupPayload {
+            roster,
+            source,
+            kb,
+            card_art,
+            uma_art,
+            sim_data,
+            sim_error,
+            ask,
+            planner,
+            gameaudio,
+            umamoe,
+            live,
+            gamelive,
+            home,
+        }
+    }
+
+    /// Adopts the background boot worker's loaded state and finishes the boot wiring.
+    fn apply_startup_payload(&mut self, payload: lifecycle::StartupPayload) {
+        let lifecycle::StartupPayload {
+            roster,
+            source,
+            kb,
+            card_art,
+            uma_art,
+            sim_data,
+            sim_error,
+            ask,
+            planner,
+            gameaudio,
+            umamoe,
+            live,
+            gamelive,
+            home,
+        } = payload;
+        self.roster = roster;
+        self.source = source;
+        self.kb = kb;
+        self.card_art = card_art;
+        self.uma_art = uma_art;
+        self.sim_data = sim_data;
+        self.sim_error = sim_error;
+        self.ask = ask;
+        self.planner = planner;
+        self.gameaudio = gameaudio;
+        self.umamoe = umamoe;
+        self.live = live;
+        self.gamelive = gamelive;
+        self.home = home;
+        self.finish_boot(true);
+    }
+
+    fn startup_poll(&mut self, ctx: &egui::Context) {
+        match self.startup.poll() {
+            lifecycle::StartupUpdate::Idle => {}
+            lifecycle::StartupUpdate::Ready(payload) => {
+                self.apply_startup_payload(*payload);
+                ctx.request_repaint();
+            }
+            lifecycle::StartupUpdate::Failed(message) => {
+                eprintln!("{message}");
+                self.toast(
+                    t!("UmaYu startup worker stopped unexpectedly.").to_string(),
+                    ui_util::ToastKind::Error,
+                );
+                ctx.request_repaint();
+            }
+        }
     }
 
     /// The app on this folder's game data, with the test roster (`app/tests/fixtures/`) in place
@@ -2127,7 +2422,7 @@ impl App {
                     .filter(|k| {
                         matches!(
                             k.as_str(),
-                            "collection" | "career" | "ask" | "music" | "live"
+                            "collection" | "card_gallery" | "career" | "ask" | "music" | "live"
                         )
                     })
                     .collect()
@@ -2149,6 +2444,23 @@ impl App {
     }
 
     pub fn art_uri(&self, sub: &str, id: u32) -> Option<String> {
+        let cache = (sub == "umas").then(uma_art_cache_dir).flatten();
+        self.art_uri_with_cache(sub, id, cache.as_deref())
+    }
+
+    fn art_uri_with_cache(&self, sub: &str, id: u32, uma_cache: Option<&Path>) -> Option<String> {
+        if sub == "umas" {
+            if !self.uma_art.contains(&id) {
+                return None;
+            }
+            let bundled = self
+                .root
+                .as_ref()
+                .map(|root| root.join("app").join("assets").join("umas"));
+            let path =
+                crate::uma_profile::resolve_uma_art_file(bundled.as_deref(), uma_cache, id)?;
+            return Some(file_uri(&path));
+        }
         let set = if sub == "cards" {
             &self.card_art
         } else {
@@ -2164,10 +2476,103 @@ impl App {
             .join("assets")
             .join(sub)
             .join(format!("{id}.webp"));
-        Some(format!(
-            "file:///{}",
-            path.to_string_lossy().replace('\\', "/")
-        ))
+        Some(file_uri(&path))
+    }
+
+    /// Queues missing Umamusume outfit avatars for background extraction/download.
+    /// Skipped in tests and screenshot runs, and ignored for unknown ids.
+    pub(crate) fn queue_uma_art(&mut self, ids: impl IntoIterator<Item = u32>) {
+        if cfg!(test) || std::env::var_os("UMALORD_SCREENSHOT").is_some() {
+            return;
+        }
+        let Some(cache_dir) = uma_art_cache_dir() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let local = self.local_uma_art_source();
+        for id in ids {
+            if id == 0
+                || self.uma_art.contains(&id)
+                || self.uma_art_queue.is_active(id)
+            {
+                continue;
+            }
+            let Some(info) = self.kb.umas.get(&id) else {
+                continue;
+            };
+            let chara_id = if info.chara_id != 0 {
+                info.chara_id
+            } else {
+                id / 100
+            };
+            let uma_moe_image = self
+                .umamoe
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.character_for(id, chara_id))
+                .and_then(|character| character.image_url.clone());
+            let task = crate::uma_profile::UmaArtTask {
+                uma_id: id,
+                chara_id,
+                dress_id: info.dress_id,
+                uma_moe_image,
+                cache_dir: cache_dir.clone(),
+                local: local.clone(),
+            };
+            self.uma_art_queue.enqueue(task, now);
+        }
+    }
+
+    /// First configured local game install as an avatar extraction source.
+    fn local_uma_art_source(&self) -> Option<crate::uma_profile::LocalUmaArtSource> {
+        for region in [
+            gameaudio::GameRegion::Global,
+            gameaudio::GameRegion::Jp,
+        ] {
+            let catalog = self.gameaudio.catalog(region);
+            if catalog.game_path.is_empty() {
+                continue;
+            }
+            let game_dir = PathBuf::from(&catalog.game_path);
+            if !game_dir.is_dir() {
+                continue;
+            }
+            return Some(crate::uma_profile::LocalUmaArtSource {
+                master_path: game_dir.join("master").join("master.mdb"),
+                game_dir,
+                manifest: Arc::clone(&catalog.manifest_entries),
+            });
+        }
+        None
+    }
+
+    /// Polls finished avatar workers and starts up to four queued ones.
+    pub(crate) fn pump_uma_art(&mut self, ctx: &egui::Context) {
+        let now = std::time::Instant::now();
+        for (id, ok) in self.uma_art_queue.poll() {
+            if ok {
+                self.uma_art.insert(id);
+            }
+            self.uma_art_queue.finish(id, ok, now);
+        }
+        while self.uma_art_queue.running_count() < crate::uma_profile::UMA_ART_MAX_WORKERS {
+            let Some(task) = self.uma_art_queue.next_task(now) else {
+                break;
+            };
+            let id = task.uma_id;
+            let retry_task = task.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let ok = crate::uma_profile::fetch_uma_art(&task);
+                let _ = tx.send((id, ok));
+                ctx.request_repaint();
+            });
+            self.uma_art_queue.push_running(id, retry_task, rx);
+        }
+        if self.uma_art_queue.running_count() > 0 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
     }
 
     pub fn owned_card(&self, id: u32) -> Option<&SupportCard> {
@@ -2233,13 +2638,9 @@ impl App {
             .small();
         let hover = format!(
             "{} · {} SP\n{}",
-            s.tier(),
+            t!(s.tier()),
             s.sp,
-            if s.summary.is_empty() {
-                &s.desc
-            } else {
-                &s.summary
-            }
+            crate::skill_text::summary_line(s, self.sim_data.as_deref(), &self.kb)
         );
         if ui.add(button).on_hover_text(hover).clicked() {
             self.jump.set(Some(Jump::Skill(id)));
@@ -2280,6 +2681,7 @@ impl App {
         match tab {
             Tab::Home => false,
             Tab::Collection => self.hidden_tabs.contains("collection"),
+            Tab::CardGallery => self.hidden_tabs.contains("card_gallery"),
             Tab::Career => self.hidden_tabs.contains("career"),
             Tab::Ask => self.hidden_tabs.contains("ask"),
             Tab::Music => self.hidden_tabs.contains("music"),
@@ -2290,7 +2692,10 @@ impl App {
 
     /// Hide or show a tab on the top bar and save the choice to settings.json.
     pub(crate) fn set_tab_hidden(&mut self, key: &str, hidden: bool) {
-        if !matches!(key, "collection" | "career" | "ask" | "music" | "live") {
+        if !matches!(
+            key,
+            "collection" | "card_gallery" | "career" | "ask" | "music" | "live"
+        ) {
             return;
         }
         if hidden {
@@ -2355,6 +2760,11 @@ impl App {
                         self.close_setup();
                         return true;
                     }
+                    "gallery" | "card_gallery" | "encyclopedia" => {
+                        self.tab = Tab::CardGallery;
+                        self.close_setup();
+                        return true;
+                    }
                     "career" => {
                         self.tab = Tab::Career;
                         self.close_setup();
@@ -2412,6 +2822,9 @@ impl App {
         let mut tabs = vec![Tab::Home];
         if !self.is_tab_hidden(Tab::Collection) {
             tabs.push(Tab::Collection);
+        }
+        if !self.is_tab_hidden(Tab::CardGallery) {
+            tabs.push(Tab::CardGallery);
         }
         if !self.is_tab_hidden(Tab::Career) {
             tabs.push(Tab::Career);
@@ -2552,6 +2965,26 @@ impl App {
             .send_ui_prefs(lang::current(), self.dark, self.look);
     }
 
+    /// Stops any active Race 3D session and clears Race 3D prompts/jobs when Developer mode is disabled.
+    /// Returns `true` if a Race 3D run, job, or prompt was actually active.
+    pub(crate) fn stop_developer_race3d(&mut self) -> bool {
+        let was_active = self.race3d.is_active()
+            || self.sim.field_job.is_some()
+            || self.sim.run_choice.is_some()
+            || self.race_dock_plugin.is_open
+            || self.race_leave_prompt;
+        self.sim.run_choice = None;
+        if let Some(job) = self.sim.field_job.take() {
+            job.progress
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.race3d.shutdown();
+        self.race_dock_plugin.reset();
+        self.race_leave_prompt = false;
+        was_active
+    }
+
     /// Show a short message at the bottom of the window (from code without a `Context`).
     pub fn toast(&self, text: impl Into<String>, kind: ui_util::ToastKind) {
         self.pending_toasts
@@ -2623,6 +3056,10 @@ impl App {
                     self.go_career(CareerTab::Plan);
                 }
             }
+            Some(ui_util::ToastAction::AgentUndo(idx)) => {
+                let r = self.agent_undo(idx);
+                self.toast_result(r);
+            }
             None => {}
         }
     }
@@ -2633,7 +3070,23 @@ impl App {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, KeyboardShortcut, Modifiers};
         let typing = ctx.egui_wants_keyboard_input();
-        let mut tabs = vec![Tab::Home, Tab::Collection, Tab::Career, Tab::Ask];
+        if self.factory_reset.is_active() {
+            if self.factory_reset.confirm_open
+                && !typing
+                && ctx.input(|i| i.key_pressed(Key::Escape))
+            {
+                self.factory_reset.confirm_open = false;
+                self.factory_reset.typed.clear();
+            }
+            return;
+        }
+        let mut tabs = vec![
+            Tab::Home,
+            Tab::Collection,
+            Tab::CardGallery,
+            Tab::Career,
+            Tab::Ask,
+        ];
         if self.gameaudio.enabled {
             tabs.push(Tab::Music);
         }
@@ -2648,6 +3101,7 @@ impl App {
                 Key::Num4,
                 Key::Num5,
                 Key::Num6,
+                Key::Num7,
             ][i];
             if ctx.input_mut(|inp| {
                 inp.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, key))
@@ -2664,6 +3118,21 @@ impl App {
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F)))
         {
             self.focus_search.set(true);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::N)))
+        {
+            if self.tab == Tab::Ask
+                && !self.settings.open
+                && !self.onboarding.open
+                && !self.onboarding.paste.open
+                && !self.onboarding.confirm_start_over
+                && !self.help_open
+                && !self.show_high_volume_modal
+                && !self.show_music_beta_modal
+                && !self.race_leave_prompt
+            {
+                self.start_new_chat();
+            }
         }
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::S)))
         {
@@ -2722,8 +3191,12 @@ impl App {
     /// The Music playback shortcut layer: only while the Music tab is open, never while a modal
     /// or text field owns the keyboard, and never while Live 3D is claiming the same keys.
     fn music_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.tab != Tab::Music || self.settings.open || self.onboarding.open
-            || self.onboarding.paste.open || self.show_high_volume_modal
+        if self.tab != Tab::Music
+            || self.settings.open
+            || self.onboarding.open
+            || self.onboarding.paste.open
+            || self.factory_reset.is_active()
+            || self.show_high_volume_modal
             || self.show_music_beta_modal
         {
             return;
@@ -2775,6 +3248,7 @@ impl App {
         if self.settings.open
             || self.onboarding.open
             || self.onboarding.paste.open
+            || self.factory_reset.is_active()
             || self.show_high_volume_modal
             || self.show_music_beta_modal
         {
@@ -2831,8 +3305,10 @@ impl App {
             self.music.juke_selected_id = Some(music_id);
             self.music.start_juke_queue(music_id, version);
             self.gameaudio.play_jukebox_song(&song, version);
-            self.gameaudio.set_loop(self.music.juke_loop_mode == tab_music::LoopMode::One);
-            self.debug_juke_next = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+            self.gameaudio
+                .set_loop(self.music.juke_loop_mode == tab_music::LoopMode::One);
+            self.debug_juke_next =
+                std::time::Instant::now() + std::time::Duration::from_millis(1500);
             return true;
         }
 
@@ -2840,7 +3316,11 @@ impl App {
             return true;
         }
 
-        let Some(action) = self.debug_jukebox.as_mut().and_then(|(_, _, a)| a.pop_front()) else {
+        let Some(action) = self
+            .debug_jukebox
+            .as_mut()
+            .and_then(|(_, _, a)| a.pop_front())
+        else {
             self.debug_jukebox = None;
             return false;
         };
@@ -2890,9 +3370,7 @@ impl App {
         }
         match key {
             LiveKey::TogglePlay => {
-                if self.gameaudio.playback_state()
-                    == crate::gameaudio::PlaybackState::Playing
-                {
+                if self.gameaudio.playback_state() == crate::gameaudio::PlaybackState::Playing {
                     self.gameaudio.pause();
                 } else {
                     self.gameaudio.play();
@@ -2935,7 +3413,9 @@ impl App {
 
     /// Esc: close Help, an open dialog, or the selection's detail panel, in that order.
     fn close_topmost(&mut self) {
-        if self.settings.open || self.onboarding.paste.open {
+        if self.close_prompt_open {
+            self.cancel_close_prompt();
+        } else if self.settings.open || self.onboarding.paste.open {
             // Modals close themselves on Esc.
         } else if self.show_high_volume_modal {
             self.show_high_volume_modal = false;
@@ -2943,6 +3423,9 @@ impl App {
         } else if self.show_music_beta_modal {
             self.show_music_beta_modal = false;
             settings::set("music_beta_notice_seen", serde_json::json!(true));
+        } else if self.tab == Tab::Ask && self.ask.beta_ui && !self.ask.beta_notice_seen {
+            self.ask.beta_notice_seen = true;
+            settings::set("ask_beta_notice_seen", serde_json::json!(true));
         } else if self.help_open {
             self.help_open = false;
         } else if self.onboarding.confirm_start_over {
@@ -2958,6 +3441,8 @@ impl App {
             } else {
                 self.onboarding.selected = None;
             }
+        } else if self.tab == Tab::CardGallery && self.gallery.selected.is_some() {
+            self.gallery.selected = None;
         } else if self.tab == Tab::Collection {
             match self.collection_tab {
                 CollectionTab::Umas => self.umas.selected = None,
@@ -2971,7 +3456,7 @@ impl App {
     fn pose(&self) -> u8 {
         match self.tab {
             Tab::Home => 0,
-            Tab::Collection => 1,
+            Tab::Collection | Tab::CardGallery => 1,
             Tab::Career => match self.career_tab {
                 CareerTab::Plan => 2,
                 CareerTab::Race => 3,
@@ -3298,7 +3783,13 @@ impl App {
                             "What each tab is for",
                             "Overview of UmaYu's main features and navigation.",
                             |ui| {
-                                let mut tabs = vec![Tab::Home, Tab::Collection, Tab::Career, Tab::Ask];
+                                let mut tabs = vec![
+                                    Tab::Home,
+                                    Tab::Collection,
+                                    Tab::CardGallery,
+                                    Tab::Career,
+                                    Tab::Ask,
+                                ];
                                 if self.gameaudio.enabled {
                                     tabs.push(Tab::Music);
                                 }
@@ -3884,8 +4375,33 @@ impl eframe::App for App {
         if std::mem::take(&mut self.startup_hide_pending) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
+        self.shutdown_poll(ctx);
+        if self.shutdown.is_running() {
+            self.tray_intercept_close(ctx);
+            ctx.request_repaint_after(lifecycle::SHUTDOWN_REPAINT_INTERVAL);
+            return;
+        }
+        if self.shutdown.is_done() {
+            return;
+        }
+        self.startup_poll(ctx);
+        if self.factory_reset.is_running() {
+            self.factory_reset_poll(ctx);
+            if self.factory_reset.is_running() {
+                ctx.request_repaint_after(factory_reset::FACTORY_RESET_REPAINT_INTERVAL);
+                return;
+            }
+        }
         self.activate_poll(ctx);
         self.tray_logic(ctx);
+        if self.shutdown.is_running() || self.shutdown.is_done() {
+            ctx.request_repaint_after(lifecycle::SHUTDOWN_REPAINT_INTERVAL);
+            return;
+        }
+        if self.startup.is_loading() {
+            ctx.request_repaint_after(lifecycle::STARTUP_REPAINT_INTERVAL);
+            return;
+        }
         self.live_poll(ctx);
         self.live_stale_poll(ctx);
         self.time_sync.poll(ctx);
@@ -3893,6 +4409,16 @@ impl eframe::App for App {
         // The UmaYuLive setup pipeline keeps running (and reporting) here, not in the Settings
         // window, so closing Settings or changing tabs never interrupts a download or a build.
         self.unity_setup_poll(ctx);
+        if let Some((message, ok)) = self.umamoe.poll(ctx) {
+            self.toast(
+                message,
+                if ok {
+                    ui_util::ToastKind::Success
+                } else {
+                    ui_util::ToastKind::Warn
+                },
+            );
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -3900,8 +4426,25 @@ impl eframe::App for App {
     }
 
     /// Closing the window mid-answer stops OpenCode (and the tools server it started) and the
-    /// Claude request, rather than leaving them running.
+    /// Claude request, rather than leaving them running. When the graceful shutdown pipeline
+    /// already ran, this is an instant no-op safety net.
     fn on_exit(&mut self) {
+        if self.shutdown.is_done() {
+            return;
+        }
+        self.flush_settings_paths();
+        self.save_ask_history();
+        self.music.detached_player = false;
+        self.music.detached_viewport_open = false;
+        {
+            let mut shared = self
+                .music
+                .detached_shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            shared.snapshot = None;
+            shared.pending.clear();
+        }
         self.stop_ask_processes();
         // A setup download or Unity batch build still running here would outlive the window.
         self.setup.cancel();
@@ -3915,6 +4458,355 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Commit user-edited Settings path buffers before the window closes or hides.
+    pub(crate) fn flush_settings_paths(&mut self) {
+        self.commit_gameaudio_paths_if_changed();
+    }
+
+    /// Starts the non-blocking shutdown pipeline. Idempotent: repeated calls while a teardown
+    /// is running (or after it finished) do nothing.
+    pub(crate) fn begin_shutdown(&mut self, ctx: &egui::Context) {
+        if self.shutdown.is_running() || self.shutdown.is_done() {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        self.close_prompt_open = false;
+        self.tray_allow_close = false;
+        self.flush_settings_paths();
+        let privacy = self.privacy_options();
+        self.ask.reconcile_status(&privacy);
+        self.ask.sync_chat_log(&privacy);
+
+        let pending_history = self.pending_history_thread();
+        let ai_active = self.ask.ai_shutdown_active();
+        let ai_shutdown = if ai_active {
+            Some(self.ask.begin_ai_shutdown())
+        } else {
+            self.ask.wipe_secrets();
+            None
+        };
+        let setup_active = self
+            .setup
+            .job
+            .as_ref()
+            .is_some_and(crate::gamelive::installer::SetupJob::is_running);
+        let setup_job = if setup_active {
+            self.setup.job.take()
+        } else {
+            None
+        };
+        let companions_active =
+            self.gamelive.unity.shutdown_needed() || self.race3d.shutdown_needed();
+        let mut companion_handles: Vec<crate::gamelive::unity_bridge::UnityChildShutdown> =
+            Vec::new();
+        if let Some(handle) = self.gamelive.unity.take_shutdown_handle() {
+            companion_handles.push(handle);
+        }
+        if let Some(handle) = self.race3d.take_shutdown_handle() {
+            companion_handles.push(handle);
+        }
+        let audio_engine = self.gameaudio.take_engine();
+        let audio_active = audio_engine.is_some();
+
+        // Floating Live/Race/Music viewports are UI state: reset them before the overlay takes over.
+        self.music.detached_player = false;
+        self.music.detached_viewport_open = false;
+        {
+            let mut shared = self
+                .music
+                .detached_shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            shared.snapshot = None;
+            shared.pending.clear();
+        }
+        self.live_popup_plugin.reset();
+        self.live_toolbar_plugin.reset();
+        self.live_dock_plugin.reset();
+        self.devtools_plugin.reset();
+
+        let activity = lifecycle::ServiceActivity {
+            ai: ai_active,
+            setup: setup_active,
+            companions: companions_active,
+            audio: audio_active,
+        };
+        let services = activity.active_ids();
+        let silent = self.tray_window_hidden && !activity.has_heavy_services();
+        if !silent && self.tray_window_hidden {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.tray_window_hidden = false;
+        }
+        self.shutdown = lifecycle::ShutdownState::spawn_worker(
+            services,
+            silent,
+            move |reporter| {
+                let log_flush_budget = reporter
+                    .remaining()
+                    .min(crate::ask_log::FLUSH_TIMEOUT);
+                reporter.step(lifecycle::ShutdownServiceId::FlushSettings, || {
+                    crate::ask_log::flush_blocking(log_flush_budget);
+                    if let Some(thread) = pending_history
+                        && let Err(error) = crate::ask_history::save_thread(thread)
+                    {
+                        eprintln!("UmaYu shutdown: could not save chat history: {error}");
+                    }
+                });
+                if let Some(ai) = ai_shutdown {
+                    reporter.step(lifecycle::ShutdownServiceId::StopAi, || ai.finish());
+                }
+                if let Some(job) = setup_job {
+                    reporter.step(lifecycle::ShutdownServiceId::StopSetup, || job.cancel());
+                }
+                if companions_active {
+                    let budget = reporter.remaining();
+                    reporter.step(lifecycle::ShutdownServiceId::Stop3dCompanions, || {
+                        crate::gamelive::unity_bridge::UnityChildShutdown::finish_all(
+                            companion_handles,
+                            budget,
+                        );
+                    });
+                }
+                if let Some(engine) = audio_engine {
+                    reporter.step(lifecycle::ShutdownServiceId::StopAudio, || {
+                        engine.stop();
+                        drop(engine);
+                    });
+                }
+            },
+        );
+        ctx.request_repaint();
+    }
+
+    fn shutdown_poll(&mut self, ctx: &egui::Context) {
+        match self.shutdown.poll() {
+            lifecycle::ShutdownUpdate::Finished { forced } => {
+                if forced {
+                    eprintln!("UmaYu shutdown: worker timed out or stopped; closing anyway.");
+                }
+                self.complete_shutdown(ctx);
+            }
+            lifecycle::ShutdownUpdate::Idle | lifecycle::ShutdownUpdate::Running => {}
+        }
+    }
+
+    /// Removes the tray icon cleanly, marks shutdown complete and lets the window close. The
+    /// following `on_exit` call is an instant no-op.
+    pub(crate) fn complete_shutdown(&mut self, ctx: &egui::Context) {
+        if self.shutdown.is_done() && self.tray_allow_close {
+            return;
+        }
+        if !self.shutdown.is_done() {
+            self.shutdown.mark_done();
+        }
+        self.tray_allow_close = true;
+        if let Some(tray) = self.tray.as_ref() {
+            tray.set_visible(false);
+        }
+        self.tray = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        ctx.request_repaint();
+    }
+
+    /// Starts the background Full Factory Reset. All blocking service stops and disk deletion run
+    /// on the worker thread; the modal shows progress until `factory_reset_poll` completes it.
+    pub(crate) fn begin_factory_reset(&mut self, ctx: &egui::Context) {
+        if self.factory_reset.is_running() {
+            return;
+        }
+        self.close_prompt_open = false;
+        self.close_prompt_remember = false;
+        self.onboarding.confirm_start_over = false;
+        self.settings.open = false;
+        self.help_open = false;
+        self.race_leave_prompt = false;
+        self.show_high_volume_modal = false;
+        self.pending_high_volume = None;
+
+        let mut companion_handles = Vec::new();
+        if let Some(handle) = self.gamelive.unity.take_shutdown_handle() {
+            companion_handles.push(handle);
+        }
+        if let Some(handle) = self.race3d.take_shutdown_handle() {
+            companion_handles.push(handle);
+        }
+        self.setup.cancel();
+        let setup_job = self.setup.job.take();
+        let ai_shutdown = self.ask.begin_ai_shutdown();
+        self.ask = ask::AskState::placeholder();
+        self.gameaudio.stop();
+        let audio_engine = self.gameaudio.take_engine();
+        self.music.detached_player = false;
+        self.music.detached_viewport_open = false;
+        {
+            let mut shared = self
+                .music
+                .detached_shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            shared.snapshot = None;
+            shared.pending.clear();
+        }
+        self.live_popup_plugin.reset();
+        self.live_toolbar_plugin.reset();
+        self.live_dock_plugin.reset();
+        self.devtools_plugin.reset();
+        self.race_dock_plugin.reset();
+
+        let root = self.root.clone();
+        let appdata_base = std::env::var_os("APPDATA").map(PathBuf::from);
+        let job = factory_reset::FactoryResetJob::spawn(root, appdata_base, move || {
+            crate::ask_log::flush_blocking(crate::ask_log::FLUSH_TIMEOUT);
+            drop(setup_job);
+            ai_shutdown.finish();
+            if let Some(engine) = audio_engine {
+                engine.stop();
+                drop(engine);
+            }
+            if !companion_handles.is_empty() {
+                crate::gamelive::unity_bridge::UnityChildShutdown::finish_all(
+                    companion_handles,
+                    factory_reset::CHILD_SHUTDOWN_GRACE,
+                );
+            }
+        });
+        self.factory_reset.job = Some(job);
+        self.factory_reset.confirm_open = false;
+        self.factory_reset.typed.clear();
+        ctx.request_repaint();
+    }
+
+    fn factory_reset_poll(&mut self, ctx: &egui::Context) {
+        match self.factory_reset.job.as_mut().map(factory_reset::FactoryResetJob::poll) {
+            Some(factory_reset::FactoryResetPoll::Running) => {
+                ctx.request_repaint_after(factory_reset::FACTORY_RESET_REPAINT_INTERVAL);
+            }
+            Some(factory_reset::FactoryResetPoll::Done(report)) => {
+                self.factory_reset.job = None;
+                eprintln!("UmaYu factory reset: {}", report.summary());
+                for error in &report.errors {
+                    eprintln!("UmaYu factory reset: {error}");
+                }
+                let errors = report.errors.len();
+                let succeeded = report.succeeded();
+                self.apply_factory_reset(ctx);
+                if succeeded {
+                    self.toast(
+                        t!("Factory reset complete. UmaYu is back to its first-launch state."),
+                        ui_util::ToastKind::Success,
+                    );
+                } else {
+                    self.toast(
+                        tf!(
+                            "Factory reset finished with {} issue(s). Some files may not have been removed.",
+                            errors
+                        ),
+                        ui_util::ToastKind::Warn,
+                    );
+                }
+                ctx.request_repaint();
+            }
+            None => {}
+        }
+    }
+
+    /// Resets every in-memory user preference and state back to first-launch defaults after the
+    /// worker wiped disk state, then opens the first-launch Welcome setup.
+    fn apply_factory_reset(&mut self, ctx: &egui::Context) {
+        crate::settings::clear_cache();
+
+        self.mode = theme::Mode::System;
+        self.look = theme::Look::Sky;
+        self.ui_scale = 1.0;
+        self.compact = false;
+        self.mascot = true;
+        lang::set(lang::Lang::En);
+        theme::use_look(self.look);
+        theme::use_chibi(theme::Chibi::Home);
+        theme::install(ctx, self.mode);
+        theme::set_compact(ctx, false);
+        ctx.set_zoom_factor(1.0);
+        self.dark = theme::is_dark(ctx);
+
+        self.tray_enabled = true;
+        self.tray_close_to_tray = true;
+        self.close_behavior = tray::CloseBehavior::Ask;
+        self.autostart_background = false;
+        self.close_prompt_open = false;
+        self.close_prompt_remember = false;
+        self.tray_allow_close = false;
+        self.tray_window_hidden = false;
+        self.hidden_tabs.clear();
+        self.pinned_tab = None;
+        self.open_pinned_tab_on_start = false;
+        self.show_high_volume_modal = false;
+        self.pending_high_volume = None;
+        self.show_music_beta_modal = true;
+        self.help_open = false;
+        self.focus_search.set(false);
+        self.available_skills.replace(None);
+        self.pending_toasts.borrow_mut().clear();
+
+        self.tab = Tab::Home;
+        self.collection_tab = CollectionTab::Umas;
+        self.career_tab = CareerTab::Plan;
+        self.view = View::Grid;
+        self.notes_back = Tab::Home;
+        self.jump.set(None);
+        self.race_was_on_page = false;
+        self.race_leave_prompt = false;
+
+        self.settings = Default::default();
+        self.setup = Default::default();
+        self.factory_reset.confirm_open = false;
+        self.factory_reset.typed.clear();
+        self.gate = plugin_gate::PluginGate::load();
+        self.md_cache = Default::default();
+
+        self.umas = Default::default();
+        self.cards = Default::default();
+        self.gallery = Default::default();
+        self.skills = Default::default();
+        self.results = Default::default();
+        self.notes = Default::default();
+        self.sim = Default::default();
+        self.agent = Default::default();
+        self.umamoe = umamoe::UmaMoeState::placeholder();
+        self.home = Default::default();
+        self.event_banners = Default::default();
+        self.time_sync = Default::default();
+        self.notifications = Default::default();
+        self.gameaudio = gameaudio::GameAudioState::placeholder();
+        self.music = Default::default();
+        self.gamelive = gamelive::GameLiveState::default();
+        self.race3d = race3d::Race3dSession::default();
+        self.live_tab = Default::default();
+        self.window_layout = window_layout::WindowLayoutManager::new();
+        self.live_popup_plugin.reset();
+        self.live_toolbar_plugin.reset();
+        self.live_dock_plugin.reset();
+        self.devtools_plugin.reset();
+        self.race_dock_plugin.reset();
+
+        let (roster, source) = Roster::load(self.root.as_deref());
+        self.roster = roster;
+        self.source = source;
+        self.planner = tab_planner::PlannerState::new(self.root.as_deref());
+        self.ask = ask::AskState::new(self.root.as_deref());
+        self.live = live::LiveState::default();
+        self.live_start(None);
+        self.write_digest();
+
+        self.onboarding = Default::default();
+        self.open_setup(onboarding::Step::Welcome);
+        if self.tray.is_none() && self.screenshot_to.is_none() {
+            self.init_tray(ctx);
+        }
+        self.sync_race3d_ui();
+    }
+
+
     /// The single-instance activate flag (`single_instance.rs`): a second copy asked this
     /// one to come back — show the window, focus it, clear the hidden-to-tray state, tell
     /// the user with a toast. The window may idle without ticks when nothing animates, so
@@ -3941,15 +4833,57 @@ impl App {
         // The close button may mean "hide to the tray" (the tray itself also checks this in
         // `App::logic`, which covers the hidden window's close requests).
         self.tray_intercept_close(&ctx);
+        if self.shutdown.is_running() {
+            if !self.shutdown.is_silent() {
+                let rect = ui.available_rect_before_wrap();
+                self.paint_background(ui, rect);
+                if lifecycle::draw_shutdown_overlay(ui, &self.shutdown) {
+                    self.complete_shutdown(&ctx);
+                }
+            }
+            ctx.request_repaint_after(lifecycle::SHUTDOWN_REPAINT_INTERVAL);
+            return;
+        }
+        if self.shutdown.is_done() {
+            let rect = ui.available_rect_before_wrap();
+            self.paint_background(ui, rect);
+            ctx.request_repaint_after(lifecycle::SHUTDOWN_REPAINT_INTERVAL);
+            return;
+        }
+        if self.factory_reset.is_running() {
+            let rect = ui.available_rect_before_wrap();
+            self.paint_background(ui, rect);
+            self.factory_reset_dialog(&ctx);
+            ctx.request_repaint_after(factory_reset::FACTORY_RESET_REPAINT_INTERVAL);
+            return;
+        }
         // System mode follows Windows, so what "dark" means can change while the app runs.
         let dark_now = theme::is_dark(&ctx);
         if dark_now != self.dark {
             self.dark = dark_now;
-            self.sync_race3d_ui();
+            if !self.startup.is_loading() {
+                self.sync_race3d_ui();
+            }
+        }
+        if self.startup.is_loading() {
+            if !self.tray_window_hidden && !self.startup_hide_pending {
+                let rect = ui.available_rect_before_wrap();
+                self.paint_background(ui, rect);
+                lifecycle::draw_startup_screen(ui, &self.startup);
+                if self.close_prompt_open {
+                    self.close_prompt_modal(&ctx);
+                }
+            }
+            ctx.request_repaint_after(lifecycle::STARTUP_REPAINT_INTERVAL);
+            return;
         }
         ui_util::set_pose(self.pose());
         self.shortcuts(&ctx);
         self.event_banners.poll(&ctx);
+        self.pump_uma_art(&ctx);
+        if self.gameaudio.enabled {
+            self.music.textures.poll(&ctx);
+        }
         let p = theme::palette(self.dark);
         egui::Panel::top("top_bar")
             .frame(
@@ -3965,8 +4899,20 @@ impl App {
                     .inner_margin(Margin::symmetric(14, 5)),
             )
             .show(ui, |ui| self.status_bar(ui));
-        // The pages' panels are see-through (theme.rs), so this shows behind all of them.
+        // The pages' panels are see-through (theme.rs), so this shows behind all of them,
+        // including the transparent corners of the floating global music player below.
         self.paint_background(ui, ui.available_rect_before_wrap());
+        if self.global_music_bar_visible() {
+            egui::Panel::bottom("global_music_player")
+                .show_separator_line(false)
+                .frame(egui::Frame::new().inner_margin(Margin {
+                    left: 14,
+                    right: 18,
+                    top: 2,
+                    bottom: 8,
+                }))
+                .show(ui, |ui| self.music_global_player(ui));
+        }
         self.take_dropped_profile(&ctx);
         if !self.gameaudio.enabled && self.tab == Tab::Music {
             self.tab = Tab::Home;
@@ -3994,6 +4940,7 @@ impl App {
                         .show(ui, |ui| self.overview(ui));
                 }
                 Tab::Collection => self.collection_tab(ui),
+                Tab::CardGallery => self.card_gallery_tab(ui),
                 Tab::Career => self.career_page(ui),
                 Tab::Notes => self.notes_tab(ui),
                 Tab::Ask => self.ask_tab(ui),
@@ -4007,8 +4954,11 @@ impl App {
         self.poll_folder_picker(&ctx);
         self.settings_window(&ctx);
         self.start_over_dialog(&ctx);
+        self.factory_reset_dialog(&ctx);
         self.high_volume_warning_modal(&ctx);
         self.music_beta_notice_modal(&ctx);
+        crate::ask_beta_ui::beta_notice_modal(self, &ctx);
+        self.close_prompt_modal(&ctx);
         self.apply_jump();
         // Background simulations finish even while another tab is open.
         if (self.tab, self.career_tab) != (Tab::Career, CareerTab::Race) {
@@ -4016,11 +4966,18 @@ impl App {
         }
         self.planner_poll(&ctx);
         self.pick_poll(&ctx);
+        self.suggest_poll(&ctx);
         self.ask_poll(&ctx);
         self.gameaudio.poll();
         self.poll_live_preview();
         if let Some(msg) = self.music.check_jukebox_advance(&mut self.gameaudio) {
             self.toast(msg, ui_util::ToastKind::Info);
+        }
+        self.sync_detached_music_player(&ctx);
+        if self.gameaudio.playback_state() == crate::gameaudio::PlaybackState::Playing
+            && !self.tray_window_hidden
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         if self.gamelive.poll() {
             let cat = self.gameaudio.active_catalog().clone();
@@ -4070,10 +5027,18 @@ impl App {
             devtools_open: self.devtools_plugin.is_open,
         };
         self.window_layout.sync(scene);
-        let live_popup_rect = self.window_layout.placement(window_layout::WindowRole::LivePopup);
-        let live_toolbar_rect = self.window_layout.placement(window_layout::WindowRole::LiveToolbar);
-        let live_devtools_rect = self.window_layout.placement(window_layout::WindowRole::LiveDevTools);
-        let race_popup_rect = self.window_layout.placement(window_layout::WindowRole::RacePopup);
+        let live_popup_rect = self
+            .window_layout
+            .placement(window_layout::WindowRole::LivePopup);
+        let live_toolbar_rect = self
+            .window_layout
+            .placement(window_layout::WindowRole::LiveToolbar);
+        let live_devtools_rect = self
+            .window_layout
+            .placement(window_layout::WindowRole::LiveDevTools);
+        let race_popup_rect = self
+            .window_layout
+            .placement(window_layout::WindowRole::RacePopup);
         // Custom subtitles: discover the loaded song's files once, then push the source and the
         // style the moment they change. Keeping this here (not inside a surface) means the Dock,
         // the Pop-up and the Toolbar can never disagree about what Unity should draw.
@@ -4132,11 +5097,7 @@ impl App {
         // F9 pressed inside the Unity window arrives as an `evt:shortcut`; the app owns the
         // parameters and the FFmpeg probe, so it is the one that starts or stops the capture.
         if self.gamelive.unity.take_record_toggle_request() {
-            let music_id = self
-                .gamelive
-                .unity
-                .last_loaded
-                .map_or(0, |l| l.music_id);
+            let music_id = self.gamelive.unity.last_loaded.map_or(0, |l| l.music_id);
             crate::gamelive::recording_ui::toggle_recording(
                 &mut self.gamelive.unity,
                 &mut self.live_tab.recording,
@@ -4165,8 +5126,16 @@ impl App {
             self.live_stage_raise.cancel();
             self.race_stage_raise.cancel();
         } else {
-            step_stage_raise(&mut self.live_stage_raise, self.gamelive.unity.child_pid(), now);
-            step_stage_raise(&mut self.race_stage_raise, self.race3d.bridge.child_pid(), now);
+            step_stage_raise(
+                &mut self.live_stage_raise,
+                self.gamelive.unity.child_pid(),
+                now,
+            );
+            step_stage_raise(
+                &mut self.race_stage_raise,
+                self.race3d.bridge.child_pid(),
+                now,
+            );
         }
         if self.gamelive.unity.is_active()
             || self.live_popup_plugin.is_open
@@ -4282,6 +5251,7 @@ impl App {
             || self.onboarding.open
             || self.settings.open
             || self.show_high_volume_modal
+            || self.close_prompt_open
         {
             return;
         }

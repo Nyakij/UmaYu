@@ -218,6 +218,11 @@ pub struct UmaEvent {
 #[derive(Deserialize, Clone, Debug)]
 pub struct UmaInfo {
     pub id: u32,
+    #[serde(default)]
+    pub chara_id: u32,
+    /// Optional game dress id for this outfit's icon; defaults to `id` when absent.
+    #[serde(default)]
+    pub dress_id: Option<u32>,
     pub name: String,
     pub outfit: String,
     pub release: String,
@@ -226,6 +231,14 @@ pub struct UmaInfo {
     /// Growth rate bonus in percent, same order.
     pub growth: [i32; 5],
     pub aptitude: Aptitude,
+    #[serde(default)]
+    pub height_cm: Option<u16>,
+    #[serde(default)]
+    pub weight: Option<String>,
+    #[serde(default)]
+    pub birthday: Option<String>,
+    #[serde(default)]
+    pub bio: Option<String>,
     pub unique_skill: Option<u32>,
     pub skills: Vec<PotentialSkill>,
     pub event_skills: Vec<u32>,
@@ -703,7 +716,7 @@ impl SkillSource {
 // ---------------------------------------------------------------------------
 // Store
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Knowledge {
     pub umas: HashMap<u32, UmaInfo>,
     pub cards: HashMap<u32, CardInfo>,
@@ -910,6 +923,87 @@ impl Knowledge {
         })
     }
 
+    /// The canonical name of a scenario from `scenarios.json`, resolving aliases; other names are
+    /// returned unchanged.
+    pub fn canonical_scenario_name(&self, name: &str) -> String {
+        self.scenarios
+            .as_ref()
+            .and_then(|s| s.get(name))
+            .map_or_else(|| name.to_string(), |sc| sc.name.clone())
+    }
+
+    /// Every selectable Global scenario: the `global` entries of `scenarios.json` in chronological
+    /// order, then any extra scenario named by a CM that already ran or is the next upcoming one.
+    pub fn available_scenarios(&self, today: &str) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .scenarios
+            .as_ref()
+            .map(|s| {
+                s.scenarios
+                    .iter()
+                    .filter(|sc| sc.global)
+                    .map(|sc| sc.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let next_cm = self.upcoming_cms(today).first().map(|e| e.id);
+        for ev in self.cm_schedule.iter().filter(|ev| ev.series == "CM") {
+            if ev.scenario.is_empty() {
+                continue;
+            }
+            let active = next_cm == Some(ev.number)
+                || self
+                    .umalator_presets
+                    .iter()
+                    .find(|p| p.is_cm() && p.id == ev.number)
+                    .is_some_and(|p| p.date.as_str() <= today);
+            if !active {
+                continue;
+            }
+            let name = self.canonical_scenario_name(&ev.scenario);
+            if !out.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    /// The latest active Global training scenario from game data: the active/next CM's scenario,
+    /// else the last Global scenario in `scenarios.json`, else `"URA Finale"` when data is absent.
+    pub fn latest_active_scenario(&self, today: &str) -> String {
+        if let Some(name) = self.current_scenario(today) {
+            return self.canonical_scenario_name(&name);
+        }
+        if let Some(last) = self
+            .scenarios
+            .as_ref()
+            .and_then(|s| s.scenarios.iter().rev().find(|sc| sc.global))
+        {
+            return last.name.clone();
+        }
+        "URA Finale".into()
+    }
+
+    /// Scenario rules for `name`: the exact `scenarios.json` entry (or alias) with `false`, or a
+    /// model copied from the latest Global scenario under `name` with `true` when data introduces a
+    /// newer scenario ahead of `scenarios.json`. `None` only when `scenarios.json` is missing.
+    pub fn resolve_scenario_spec(&self, name: &str) -> Option<(crate::career::Scenario, bool)> {
+        let scenarios = self.scenarios.as_ref()?;
+        if let Some(exact) = scenarios.get(name) {
+            return Some((exact.clone(), false));
+        }
+        let base = scenarios
+            .scenarios
+            .iter()
+            .rev()
+            .find(|sc| sc.global)
+            .or_else(|| scenarios.scenarios.last())?;
+        let mut modeled = base.clone();
+        modeled.name = name.to_string();
+        modeled.aliases.clear();
+        Some((modeled, true))
+    }
+
     pub fn is_loaded(&self) -> bool {
         !self.skills.is_empty()
     }
@@ -1057,5 +1151,48 @@ mod tests {
         let zephyr = &k.cards[&30126];
         assert_eq!(zephyr.effect(effect::FRIENDSHIP, 35), Some(16));
         assert!(k.sources[&spe.unique_skill.unwrap()].contains(&SkillSource::Unique(100101)));
+    }
+
+    #[test]
+    fn scenarios_are_data_driven_with_latest_default_and_alias_fallback() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let k = Knowledge::load(Some(root));
+        let exact = k
+            .resolve_scenario_spec("Grandmasters")
+            .expect("Grandmasters scenario entry");
+        assert!(!exact.1, "Grandmasters should be modeled exactly");
+        assert_eq!(exact.0.name, "Grandmasters");
+        assert_eq!(exact.0.stat_caps.len(), 5);
+        assert!(exact.0.global);
+        assert_eq!(k.latest_active_scenario("2026-12-19"), "Grandmasters");
+        assert_eq!(k.canonical_scenario_name("Grand Masters"), "Grandmasters");
+        assert_eq!(k.canonical_scenario_name("Grand Live"), "Grand Concert");
+        let alias = k.resolve_scenario_spec("Grand Live").expect("alias entry");
+        assert!(!alias.1);
+        assert_eq!(alias.0.name, "Grand Concert");
+        let available = k.available_scenarios("2026-12-19");
+        for expected in [
+            "URA Finale",
+            "Unity Cup",
+            "Trackblazer",
+            "Grand Concert",
+            "Grandmasters",
+        ] {
+            assert!(
+                available.iter().any(|n| n == expected),
+                "missing {expected}: {available:?}"
+            );
+        }
+        for pair in available.windows(2) {
+            assert!(
+                !pair[0].eq_ignore_ascii_case(&pair[1]),
+                "duplicate scenarios: {available:?}"
+            );
+        }
+        let future = k
+            .resolve_scenario_spec("Project Arc")
+            .expect("graceful fallback for an unmodeled scenario");
+        assert!(future.1, "unmodeled scenario should be approximated");
+        assert_eq!(future.0.name, "Project Arc");
     }
 }

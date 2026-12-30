@@ -793,7 +793,10 @@ pub enum UnityNotice {
     Lost(String),
     Exited,
     ConnectFailed(String),
-    Error { code: String, msg: String },
+    Error {
+        code: String,
+        msg: String,
+    },
     ScreenshotSaved(String),
     /// A recording finished; carries the final file, its size and its duration.
     RecordingSaved {
@@ -802,7 +805,10 @@ pub enum UnityNotice {
         duration_secs: f64,
     },
     /// A recording failed; carries the machine-readable code and the reason.
-    RecordingError { code: String, msg: String },
+    RecordingError {
+        code: String,
+        msg: String,
+    },
 }
 
 impl UnityNotice {
@@ -1195,6 +1201,7 @@ impl UnityBridge {
         self.kill_child();
         crate::gamelive::sync_unity_shared_config_from_settings();
         let mut command = crate::ask_opencode::command(exe);
+        crate::ai_security::strip_sensitive_env(&mut command);
         command.stdout(Stdio::null()).stderr(Stdio::null());
         command
             .arg("--port")
@@ -1259,13 +1266,17 @@ impl UnityBridge {
             command.arg("--smaa-enabled").arg("1");
         }
         if (self.smaa_weight - DEFAULT_SMAA_WEIGHT).abs() > f32::EPSILON {
-            command.arg("--smaa-weight").arg(self.smaa_weight.to_string());
+            command
+                .arg("--smaa-weight")
+                .arg(self.smaa_weight.to_string());
         }
         if fxaa_on {
             command.arg("--fxaa-enabled").arg("1");
         }
         if (self.fxaa_weight - DEFAULT_FXAA_WEIGHT).abs() > f32::EPSILON {
-            command.arg("--fxaa-weight").arg(self.fxaa_weight.to_string());
+            command
+                .arg("--fxaa-weight")
+                .arg(self.fxaa_weight.to_string());
         }
         if planar_on {
             command.arg("--planar-reflection-enabled").arg("1");
@@ -1279,13 +1290,17 @@ impl UnityBridge {
             command.arg("--ssgi-enabled").arg("1");
         }
         if (self.ssgi_weight - DEFAULT_SSGI_WEIGHT).abs() > f32::EPSILON {
-            command.arg("--ssgi-weight").arg(self.ssgi_weight.to_string());
+            command
+                .arg("--ssgi-weight")
+                .arg(self.ssgi_weight.to_string());
         }
         if ssao_on {
             command.arg("--ssao-enabled").arg("1");
         }
         if (self.ssao_weight - DEFAULT_SSAO_WEIGHT).abs() > f32::EPSILON {
-            command.arg("--ssao-weight").arg(self.ssao_weight.to_string());
+            command
+                .arg("--ssao-weight")
+                .arg(self.ssao_weight.to_string());
         }
         // The Post-Film overlay stays off by default: the flag is only passed when the DevTools
         // toggle is both reachable (plug-in enabled) and on.
@@ -1851,13 +1866,14 @@ impl UnityBridge {
     pub fn active_render_size(&self) -> Option<(u32, u32)> {
         self.render_size
             .or_else(|| {
-                self.last_state.and_then(|s| match (s.render_w, s.render_h) {
-                    (Some(w), Some(h)) if w >= 320 && h >= 180 => Some((w, h)),
-                    _ => match (s.window_w, s.window_h) {
+                self.last_state
+                    .and_then(|s| match (s.render_w, s.render_h) {
                         (Some(w), Some(h)) if w >= 320 && h >= 180 => Some((w, h)),
-                        _ => None,
-                    },
-                })
+                        _ => match (s.window_w, s.window_h) {
+                            (Some(w), Some(h)) if w >= 320 && h >= 180 => Some((w, h)),
+                            _ => None,
+                        },
+                    })
             })
             .or_else(|| self.resolution.dimensions())
     }
@@ -1867,7 +1883,11 @@ impl UnityBridge {
         self.set_resolution_with_persist(preset, true)
     }
 
-    fn set_resolution_with_persist(&mut self, preset: UnityResolutionPreset, persist: bool) -> bool {
+    fn set_resolution_with_persist(
+        &mut self,
+        preset: UnityResolutionPreset,
+        persist: bool,
+    ) -> bool {
         self.resolution = preset;
         let (w, h) = preset.dimensions().unwrap_or(DEFAULT_WINDOW_SIZE);
         self.last_saved_window_size = Some((w, h));
@@ -2516,10 +2536,18 @@ impl UnityBridge {
         }
     }
 
-    /// Gracefully ends the session: asks Unity to quit, waits on a background thread, else kills.
-    pub fn shutdown(&mut self) {
-        if matches!(self.status, UnityBridgeStatus::Idle) && self.child.is_none() {
-            return;
+    /// Whether the bridge still owns a session or child process that shutdown must close.
+    pub fn shutdown_needed(&self) -> bool {
+        !matches!(self.status, UnityBridgeStatus::Idle)
+            || self.child.is_some()
+            || self.tx_writer.is_some()
+    }
+
+    /// Sends `quit` (best effort), detaches the child process for the shutdown worker and ends
+    /// the session without blocking the caller.
+    pub fn take_shutdown_handle(&mut self) -> Option<UnityChildShutdown> {
+        if !self.shutdown_needed() {
+            return None;
         }
         // Best-effort `quit`; if the socket is already gone this is a no-op.
         if let Some(tx) = &self.tx_writer {
@@ -2527,11 +2555,19 @@ impl UnityBridge {
             self.next_id += 1;
             let _ = tx.send(json!({"id": id, "cmd": "quit"}).to_string());
         }
-        if let Some(mut child) = self.child.take() {
-            // Wait out the grace period off the UI thread; kill if the window refuses to close.
-            thread::spawn(move || wait_or_kill(&mut child, QUIT_GRACE));
-        }
+        let handle = self.child.take().map(|child| UnityChildShutdown {
+            child,
+            grace: QUIT_GRACE,
+        });
         self.end_session();
+        handle
+    }
+
+    /// Gracefully ends the session: asks Unity to quit, waits on a background thread, else kills.
+    pub fn shutdown(&mut self) {
+        if let Some(handle) = self.take_shutdown_handle() {
+            thread::spawn(move || UnityChildShutdown::finish_all(vec![handle], QUIT_GRACE));
+        }
     }
 
     /// Starts dialling `port`, retrying until `window` elapses; runs the event pump on success.
@@ -2966,7 +3002,9 @@ impl UnityBridge {
                 self.recording.dropped_frames = 0;
                 self.recording.last_error = None;
                 self.recording.output_path = Some(pb);
-                eprintln!("UmaYuLive recording started: {path} ({width}x{height} @ {fps} fps, {encoder})");
+                eprintln!(
+                    "UmaYuLive recording started: {path} ({width}x{height} @ {fps} fps, {encoder})"
+                );
             }
             UnityEvt::RecordingSaved {
                 path,
@@ -3087,6 +3125,43 @@ impl UnityBridge {
         self.loading_since = None;
         self.reconnecting = false;
         self.auto_reconnect_attempts = 0;
+    }
+}
+
+/// A Unity child process detached from its bridge so the shutdown worker can wait for it and
+/// kill it off the UI thread.
+pub struct UnityChildShutdown {
+    child: Child,
+    grace: Duration,
+}
+
+impl UnityChildShutdown {
+    /// Waits for every detached child together within one shared `budget`, killing any survivor
+    /// at the deadline instead of letting each one spend the whole budget in turn.
+    pub fn finish_all(mut handles: Vec<Self>, budget: Duration) {
+        let budget = handles
+            .iter()
+            .map(|handle| handle.grace)
+            .min()
+            .unwrap_or(budget)
+            .min(budget);
+        let deadline = Instant::now() + budget;
+        loop {
+            handles.retain_mut(|handle| {
+                !matches!(handle.child.try_wait(), Ok(Some(_)) | Err(_))
+            });
+            if handles.is_empty() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                for handle in &mut handles {
+                    let _ = handle.child.kill();
+                    let _ = handle.child.wait();
+                }
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -3269,9 +3344,15 @@ fn parse_evt(line: &str) -> Option<ParsedEvt> {
                 render_h: v.get("render_h").and_then(Value::as_u64).map(|n| n as u32),
                 msaa: v.get("msaa").and_then(Value::as_u64).map(|n| n as u32),
                 smaa_enabled: v.get("smaa_enabled").and_then(Value::as_bool),
-                smaa_weight: v.get("smaa_weight").and_then(Value::as_f64).map(|w| w as f32),
+                smaa_weight: v
+                    .get("smaa_weight")
+                    .and_then(Value::as_f64)
+                    .map(|w| w as f32),
                 fxaa_enabled: v.get("fxaa_enabled").and_then(Value::as_bool),
-                fxaa_weight: v.get("fxaa_weight").and_then(Value::as_f64).map(|w| w as f32),
+                fxaa_weight: v
+                    .get("fxaa_weight")
+                    .and_then(Value::as_f64)
+                    .map(|w| w as f32),
                 planar_reflection_enabled: v
                     .get("planar_reflection_enabled")
                     .and_then(Value::as_bool),
@@ -3280,9 +3361,15 @@ fn parse_evt(line: &str) -> Option<ParsedEvt> {
                     .and_then(Value::as_f64)
                     .map(|w| w as f32),
                 ssgi_enabled: v.get("ssgi_enabled").and_then(Value::as_bool),
-                ssgi_weight: v.get("ssgi_weight").and_then(Value::as_f64).map(|w| w as f32),
+                ssgi_weight: v
+                    .get("ssgi_weight")
+                    .and_then(Value::as_f64)
+                    .map(|w| w as f32),
                 ssao_enabled: v.get("ssao_enabled").and_then(Value::as_bool),
-                ssao_weight: v.get("ssao_weight").and_then(Value::as_f64).map(|w| w as f32),
+                ssao_weight: v
+                    .get("ssao_weight")
+                    .and_then(Value::as_f64)
+                    .map(|w| w as f32),
                 xray_enabled: v.get("xray_enabled").and_then(Value::as_bool),
                 skeleton_enabled: v.get("skeleton_enabled").and_then(Value::as_bool),
                 postfilm_color_enabled: v.get("postfilm_color_enabled").and_then(Value::as_bool),
@@ -3750,49 +3837,52 @@ mod tests {
         assert!(bridge.window_mode_switch_until.is_some());
 
         // Simulate a stale in-flight evt:state arriving right after set_window_mode.
-        bridge.handle_evt(UnityEvt::State(UnityState {
-            playing: true,
-            pos_secs: 1.0,
-            camera: None,
-            face: None,
-            stage: None,
-            cyalume: None,
-            monitor: None,
-            laser: None,
-            fps: None,
-            lyrics_enabled: None,
-            muted: None,
-            fov_dist: None,
-            color_filter: None,
-            brightness: None,
-            saturation: None,
-            bloom_rate: None,
-            color_depth: None,
-            window_mode: Some(UnityWindowMode::Windowed),
-            msaa: None,
-            smaa_enabled: None,
-            smaa_weight: None,
-            fxaa_enabled: None,
-            fxaa_weight: None,
-            planar_reflection_enabled: None,
-            planar_reflection_weight: None,
-            ssgi_enabled: None,
-            ssgi_weight: None,
-            ssao_enabled: None,
-            ssao_weight: None,
-            xray_enabled: None,
-            skeleton_enabled: None,
-            postfilm_color_enabled: None,
-            window_w: Some(1920),
-            window_h: Some(1009),
-            render_w: None,
-            render_h: None,
-            recording: None,
-            recording_finalizing: None,
-            recording_secs: None,
-            recording_frames: None,
-            recording_dropped: None,
-        }), None);
+        bridge.handle_evt(
+            UnityEvt::State(UnityState {
+                playing: true,
+                pos_secs: 1.0,
+                camera: None,
+                face: None,
+                stage: None,
+                cyalume: None,
+                monitor: None,
+                laser: None,
+                fps: None,
+                lyrics_enabled: None,
+                muted: None,
+                fov_dist: None,
+                color_filter: None,
+                brightness: None,
+                saturation: None,
+                bloom_rate: None,
+                color_depth: None,
+                window_mode: Some(UnityWindowMode::Windowed),
+                msaa: None,
+                smaa_enabled: None,
+                smaa_weight: None,
+                fxaa_enabled: None,
+                fxaa_weight: None,
+                planar_reflection_enabled: None,
+                planar_reflection_weight: None,
+                ssgi_enabled: None,
+                ssgi_weight: None,
+                ssao_enabled: None,
+                ssao_weight: None,
+                xray_enabled: None,
+                skeleton_enabled: None,
+                postfilm_color_enabled: None,
+                window_w: Some(1920),
+                window_h: Some(1009),
+                render_w: None,
+                render_h: None,
+                recording: None,
+                recording_finalizing: None,
+                recording_secs: None,
+                recording_frames: None,
+                recording_dropped: None,
+            }),
+            None,
+        );
 
         assert_eq!(bridge.window_mode, UnityWindowMode::Borderless);
         assert_eq!(bridge.last_saved_window_size, Some((1280, 720)));
@@ -3901,49 +3991,52 @@ mod tests {
         assert_eq!(mute_cmd.get("muted").and_then(Value::as_bool), Some(true));
 
         // Unity's echo is authoritative if it disagrees.
-        bridge.handle_evt(UnityEvt::State(UnityState {
-            playing: true,
-            pos_secs: 0.0,
-            camera: None,
-            face: None,
-            stage: None,
-            cyalume: None,
-            monitor: None,
-            laser: None,
-            fps: None,
-            lyrics_enabled: None,
-            muted: Some(false),
-            fov_dist: None,
-            color_filter: None,
-            brightness: None,
-            saturation: None,
-            bloom_rate: None,
-            color_depth: None,
-            window_mode: None,
-            msaa: None,
-            smaa_enabled: None,
-            smaa_weight: None,
-            fxaa_enabled: None,
-            fxaa_weight: None,
-            planar_reflection_enabled: None,
-            planar_reflection_weight: None,
-            ssgi_enabled: None,
-            ssgi_weight: None,
-            ssao_enabled: None,
-            ssao_weight: None,
-            xray_enabled: None,
-            skeleton_enabled: None,
-            postfilm_color_enabled: None,
-            window_w: None,
-            window_h: None,
-            render_w: None,
-            render_h: None,
-            recording: None,
-            recording_finalizing: None,
-            recording_secs: None,
-            recording_frames: None,
-            recording_dropped: None,
-        }), None);
+        bridge.handle_evt(
+            UnityEvt::State(UnityState {
+                playing: true,
+                pos_secs: 0.0,
+                camera: None,
+                face: None,
+                stage: None,
+                cyalume: None,
+                monitor: None,
+                laser: None,
+                fps: None,
+                lyrics_enabled: None,
+                muted: Some(false),
+                fov_dist: None,
+                color_filter: None,
+                brightness: None,
+                saturation: None,
+                bloom_rate: None,
+                color_depth: None,
+                window_mode: None,
+                msaa: None,
+                smaa_enabled: None,
+                smaa_weight: None,
+                fxaa_enabled: None,
+                fxaa_weight: None,
+                planar_reflection_enabled: None,
+                planar_reflection_weight: None,
+                ssgi_enabled: None,
+                ssgi_weight: None,
+                ssao_enabled: None,
+                ssao_weight: None,
+                xray_enabled: None,
+                skeleton_enabled: None,
+                postfilm_color_enabled: None,
+                window_w: None,
+                window_h: None,
+                render_w: None,
+                render_h: None,
+                recording: None,
+                recording_finalizing: None,
+                recording_secs: None,
+                recording_frames: None,
+                recording_dropped: None,
+            }),
+            None,
+        );
         assert!(!bridge.muted());
     }
     #[test]
@@ -3953,12 +4046,7 @@ mod tests {
             SubtitleCue::new(1_000, 2_500, "First line"),
             SubtitleCue::new(3_000, 4_000, "Second line"),
         ];
-        assert!(bridge.send_custom_lyrics(
-            1181,
-            SubtitleSource::Custom,
-            Some("vi (.srt)"),
-            &cues
-        ));
+        assert!(bridge.send_custom_lyrics(1181, SubtitleSource::Custom, Some("vi (.srt)"), &cues));
 
         let sent: Vec<Value> = rx_writer
             .try_iter()

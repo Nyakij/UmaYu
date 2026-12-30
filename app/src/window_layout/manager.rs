@@ -17,11 +17,12 @@ use eframe::egui::{Pos2, Vec2};
 use crate::gamelive::LiveControlMode;
 use crate::gamelive::unity_bridge::UnityWindowMode;
 use crate::win32;
-use crate::window_layout::{LayoutStrategy, PreferredStageMonitor, WindowLayoutConfig};
 use crate::window_layout::solver::{
-    LayoutPlan, LayoutRequest, MIN_STAGE_CLIENT, StageWindowSpec, WindowPlacement, WindowRole, solve,
+    LayoutPlan, LayoutRequest, MIN_STAGE_CLIENT, StageWindowSpec, WindowPlacement, WindowRole,
+    solve,
 };
 use crate::window_layout::topology::{DisplayTopology, PixelRect};
+use crate::window_layout::{LayoutStrategy, PreferredStageMonitor, WindowLayoutConfig};
 
 /// How often the display topology is re-read while a 3D stage is on screen, so a monitor that
 /// is plugged in, unplugged or re-scaled is noticed without polling on every frame.
@@ -186,9 +187,7 @@ impl WindowLayoutManager {
             race: None,
             devtools_open: false,
         };
-        let rect = solve(&request)
-            .placement(WindowRole::MainApp)?
-            .logical_rect;
+        let rect = solve(&request).placement(WindowRole::MainApp)?.logical_rect;
         Some((
             Vec2::new(rect.width, rect.height),
             Pos2::new(rect.x, rect.y),

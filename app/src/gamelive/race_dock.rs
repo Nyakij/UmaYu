@@ -165,10 +165,12 @@ impl RaceSnapshot {
                 .as_ref()
                 .map_or(0.0, |r| r.duration_est_secs * 1000.0)
         };
-        let staging_detail = status
-            .staging_detail
-            .clone()
-            .or_else(|| session.ready.as_ref().and_then(|r| r.staging_detail.clone()));
+        let staging_detail = status.staging_detail.clone().or_else(|| {
+            session
+                .ready
+                .as_ref()
+                .and_then(|r| r.staging_detail.clone())
+        });
         let intro_detail = status
             .intro_detail
             .clone()
@@ -203,8 +205,7 @@ impl RaceSnapshot {
             intro_prepared: intro_detail
                 .as_ref()
                 .is_some_and(|d| d.active && d.prepared),
-            intro_level: intro_detail
-                .map_or_else(String::new, |d| d.level),
+            intro_level: intro_detail.map_or_else(String::new, |d| d.level),
             progress_stage: session.progress.stage.clone(),
             progress_pct: session.progress.pct,
             progress_detail: session.progress.detail.clone(),
@@ -1198,11 +1199,7 @@ fn paint_status_row(ui: &mut egui::Ui, snap: &RaceSnapshot, new_mode: &mut Optio
                 if snap.result_visible {
                     badge(ui, t!("Result board"), p.good);
                 }
-                ui.label(
-                    RichText::new(snap.stage_detail())
-                        .size(11.0)
-                        .color(p.weak),
-                );
+                ui.label(RichText::new(snap.stage_detail()).size(11.0).color(p.weak));
             }
         }
 
@@ -1545,7 +1542,10 @@ mod tests {
         session.status.as_mut().unwrap().celebrating = false;
         assert_eq!(RaceSnapshot::capture(&session).stage(), RaceStage::Racing);
         session.status.as_mut().unwrap().celebrating = true;
-        assert_eq!(RaceSnapshot::capture(&session).stage(), RaceStage::Celebration);
+        assert_eq!(
+            RaceSnapshot::capture(&session).stage(),
+            RaceStage::Celebration
+        );
         session.phase = Race3dPhase::Finished;
         session.status.as_mut().unwrap().celebrating = false;
         session.status.as_mut().unwrap().finished = true;
@@ -1559,7 +1559,10 @@ mod tests {
         let saved = crate::settings::get("gamelive_race_intro");
         assert!(crate::race3d::set_intro("off"));
         assert_eq!(crate::race3d::configured_intro_key(), "off");
-        assert!(!crate::race3d::set_intro("bogus"), "an unknown level is refused");
+        assert!(
+            !crate::race3d::set_intro("bogus"),
+            "an unknown level is refused"
+        );
         assert_eq!(crate::race3d::configured_intro_key(), "off");
         assert!(crate::race3d::set_intro("camera"));
         assert_eq!(crate::race3d::configured_intro(), "camera");

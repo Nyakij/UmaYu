@@ -6,12 +6,51 @@ use std::fmt::Write;
 use std::path::PathBuf;
 
 use crate::App;
-use crate::knowledge::effect_at;
+use crate::data::Roster;
+use crate::knowledge::{Knowledge, effect_at};
 
 pub const DIGEST_FILE: &str = "knowledge/digest/owned.md";
 
+/// A lightweight view of the digest inputs, so the startup worker can write the digest
+/// without building an `App`.
+pub(crate) struct DigestView<'a> {
+    pub kb: &'a Knowledge,
+    pub roster: &'a Roster,
+    pub root: Option<&'a std::path::Path>,
+}
+
 impl App {
+    #[cfg(test)]
     pub(crate) fn roster_digest(&self) -> String {
+        DigestView {
+            kb: &self.kb,
+            roster: &self.roster,
+            root: self.root.as_deref(),
+        }
+        .roster_digest()
+    }
+
+    pub(crate) fn write_digest(&self) -> Option<PathBuf> {
+        DigestView {
+            kb: &self.kb,
+            roster: &self.roster,
+            root: self.root.as_deref(),
+        }
+        .write_digest()
+    }
+}
+
+/// Writes the digest for the given roster and loaded knowledge.
+pub(crate) fn write_digest_for(
+    root: Option<&std::path::Path>,
+    roster: &Roster,
+    kb: &Knowledge,
+) -> Option<PathBuf> {
+    DigestView { kb, roster, root }.write_digest()
+}
+
+impl DigestView<'_> {
+    fn roster_digest(&self) -> String {
         let mut md = String::new();
         let kb = &self.kb;
         let _ = writeln!(md, "# Owned roster digest\n");
@@ -349,11 +388,11 @@ impl App {
     }
 
     /// Rewrite the digest file if its content changed. Returns its path.
-    pub(crate) fn write_digest(&self) -> Option<PathBuf> {
+    fn write_digest(&self) -> Option<PathBuf> {
         if !self.kb.is_loaded() || self.roster.cards.is_empty() {
             return None;
         }
-        let path = self.root.as_ref()?.join(DIGEST_FILE);
+        let path = self.root?.join(DIGEST_FILE);
         let text = self.roster_digest();
         if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
             std::fs::create_dir_all(path.parent()?).ok()?;

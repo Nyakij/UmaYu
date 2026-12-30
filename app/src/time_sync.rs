@@ -37,10 +37,7 @@ const DATE_HEADER_URL: &str = "https://umamusume.com/";
 /// Public-IP timezone services, tried in order. Each must answer with both the zone and its UTC
 /// offset: an offset alone loses the zone name, and a zone name alone cannot be converted without
 /// a timezone database.
-const TZ_LOOKUPS: [&str; 2] = [
-    "https://ipwho.is/",
-    "https://worldtimeapi.org/api/ip",
-];
+const TZ_LOOKUPS: [&str; 2] = ["https://ipwho.is/", "https://worldtimeapi.org/api/ip"];
 
 /// How often the clock is re-synchronised while the app runs.
 const RESYNC_EVERY_SECS: i64 = 6 * 3600;
@@ -231,7 +228,10 @@ fn note_sync(utc_ms: i64, source: TimeSource) {
     ANCHOR_UTC_MS.store(utc_ms, Ordering::Relaxed);
     ANCHOR_MONO_MS.store(mono_millis(), Ordering::Relaxed);
     CLOCK_SOURCE.store(source.key(), Ordering::Relaxed);
-    DRIFT_SECS.store((utc_ms - system_now() * 1000).div_euclid(1000), Ordering::Relaxed);
+    DRIFT_SECS.store(
+        (utc_ms - system_now() * 1000).div_euclid(1000),
+        Ordering::Relaxed,
+    );
     SYNCED_AT.store(utc_ms.div_euclid(1000), Ordering::Relaxed);
 }
 
@@ -332,10 +332,12 @@ fn parse_http_date(value: &str) -> Option<i64> {
     let hour: u32 = clock.next()?.parse().ok()?;
     let minute: u32 = clock.next()?.parse().ok()?;
     let second: u32 = clock.next()?.parse().ok()?;
-    Some(crate::live::days_from_civil(year, month, day) * 86_400
-        + i64::from(hour) * 3600
-        + i64::from(minute) * 60
-        + i64::from(second))
+    Some(
+        crate::live::days_from_civil(year, month, day) * 86_400
+            + i64::from(hour) * 3600
+            + i64::from(minute) * 60
+            + i64::from(second),
+    )
 }
 
 /// One HTTPS request through `curl.exe`, hidden (the app ships no HTTP client of its own).
@@ -496,7 +498,11 @@ fn parse_tz_body(body: &str) -> Option<TzReport> {
             .get("offset")
             .and_then(|o| o.as_i64())
             .map(|secs| (secs / 60) as i32)
-            .or_else(|| tz.get("utc").and_then(|u| u.as_str()).and_then(parse_offset))?;
+            .or_else(|| {
+                tz.get("utc")
+                    .and_then(|u| u.as_str())
+                    .and_then(parse_offset)
+            })?;
         return Some(TzReport {
             iana: iana.to_string(),
             offset_mins,
@@ -616,9 +622,7 @@ impl TimeSyncState {
         let now = accurate_now();
         let synced = synced_at();
         let drift = (system_now() - now).abs();
-        let due = synced == 0
-            || now - synced >= RESYNC_EVERY_SECS
-            || drift > RESYNC_DRIFT_SECS;
+        let due = synced == 0 || now - synced >= RESYNC_EVERY_SECS || drift > RESYNC_DRIFT_SECS;
         due && (self.last_attempt_at == 0 || now - self.last_attempt_at >= RETRY_AFTER_SECS)
     }
 
@@ -671,7 +675,11 @@ impl TimeSyncState {
         } else {
             format!("{drift:+} s")
         };
-        format!("{} · {drift_text} · {}", source.label(), tf!("synced {}", ago))
+        format!(
+            "{} · {drift_text} · {}",
+            source.label(),
+            tf!("synced {}", ago)
+        )
     }
 
     /// Whether a sync or a lookup is in flight (the badge shows a spinner).
@@ -685,8 +693,7 @@ fn apply_tz_report(report: &TzReport) {
     if report.iana.is_empty() {
         return;
     }
-    let offset_changed = cached_offset_mins() != report.offset_mins
-        || cached_iana() != report.iana;
+    let offset_changed = cached_offset_mins() != report.offset_mins || cached_iana() != report.iana;
     if offset_changed {
         crate::settings::set("tz_cached_iana", serde_json::json!(report.iana));
         crate::settings::set(
@@ -705,7 +712,10 @@ mod tests {
     #[test]
     fn http_date_parses_the_rfc_example() {
         // The RFC 7231 example date.
-        assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784_111_777));
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777)
+        );
     }
 
     #[test]

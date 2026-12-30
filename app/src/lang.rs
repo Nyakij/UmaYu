@@ -29,7 +29,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// A display language.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum Lang {
     #[default]
     En,
@@ -85,10 +85,20 @@ fn vi() -> &'static HashMap<&'static str, &'static str> {
 
 /// `text` in the current language; the English itself when there's no translation.
 pub fn tr(text: &str) -> &str {
-    match current() {
+    tr_in(current(), text)
+}
+
+/// `text` in an explicit display language without reading global state.
+pub fn tr_in<'a>(lang: Lang, text: &'a str) -> &'a str {
+    match lang {
         Lang::En => text,
         Lang::Vi => vi().get(text).copied().unwrap_or(text),
     }
+}
+
+/// Fill a template localized in an explicit display language.
+pub fn fill_in(lang: Lang, template: &str, args: &[&dyn Display]) -> String {
+    fill(tr_in(lang, template), args)
 }
 
 /// The Vietnamese text for `text`, when the table has an entry (independent of the current
@@ -169,8 +179,8 @@ const VI: &[(&str, &str)] = &[
     ),
     ("AI assistant", "Trợ lý AI"),
     (
-        "Who answers on the Ask tab: free models through OpenCode, local models through Ollama, or Claude with your key.",
-        "Ai trả lời ở tab Hỏi đáp: model miễn phí qua OpenCode, model cục bộ qua Ollama, hoặc Claude bằng key của bạn.",
+        "Who answers on the Ask tab: free models through OpenCode, local models through Ollama, Claude or Google Gemini with your key.",
+        "Ai trả lời ở tab Hỏi đáp: model miễn phí qua OpenCode, model cục bộ qua Ollama, hoặc Claude / Google Gemini bằng key của bạn.",
     ),
     ("About", "Giới thiệu"),
     (
@@ -609,60 +619,153 @@ const VI: &[(&str, &str)] = &[
         "Claude với API key Anthropic của riêng bạn; chi phí tính vào key đó.",
     ),
     (
+        "✨ Google Gemini API · your key",
+        "✨ Google Gemini API · key của bạn",
+    ),
+    (
+        "Google Gemini with your own API key; use is billed to that key.",
+        "Google Gemini với API key của riêng bạn; chi phí tính vào key đó.",
+    ),
+    (
         "A question is being answered; switch when it's done.",
         "Đang trả lời một câu hỏi; hãy đổi khi xong.",
     ),
-
     // Settings → AI assistant: Ollama (local models).
     ("🦙 Ollama · local models", "🦙 Ollama · model cục bộ"),
-    ("A model on your own PC through Ollama: nothing is sent online. Needs Ollama installed.", "Model chạy trên máy bạn qua Ollama: không gửi gì lên mạng. Cần cài Ollama."),
+    (
+        "A model on your own PC through Ollama: nothing is sent online. Needs Ollama installed.",
+        "Model chạy trên máy bạn qua Ollama: không gửi gì lên mạng. Cần cài Ollama.",
+    ),
     ("🦙 Ollama · local model", "🦙 Ollama · model cục bộ"),
     ("No Ollama model selected yet", "Chưa chọn model Ollama"),
-    ("Pick a local model in Settings → AI assistant, then Test & Refresh models.", "Chọn model cục bộ ở Cài đặt → Trợ lý AI, rồi bấm Kiểm tra & làm mới model."),
-    ("No Ollama model selected yet: open Settings → AI assistant, then Test & Refresh models.", "Chưa chọn model Ollama: mở Cài đặt → Trợ lý AI, rồi bấm Kiểm tra & làm mới model."),
-    ("A model on your own PC (via Ollama)", "Model chạy trên máy bạn (qua Ollama)"),
-    ("🔒 Local: the model runs on this PC and nothing is sent online.", "🔒 Cục bộ: model chạy trên máy này và không gửi gì lên mạng."),
+    (
+        "Pick a local model in Settings → AI assistant, then Test & Refresh models.",
+        "Chọn model cục bộ ở Cài đặt → Trợ lý AI, rồi bấm Kiểm tra & làm mới model.",
+    ),
+    (
+        "No Ollama model selected yet: open Settings → AI assistant, then Test & Refresh models.",
+        "Chưa chọn model Ollama: mở Cài đặt → Trợ lý AI, rồi bấm Kiểm tra & làm mới model.",
+    ),
+    (
+        "A model on your own PC (via Ollama)",
+        "Model chạy trên máy bạn (qua Ollama)",
+    ),
+    (
+        "🔒 Local: the model runs on this PC and nothing is sent online.",
+        "🔒 Cục bộ: model chạy trên máy này và không gửi gì lên mạng.",
+    ),
     ("Server", "Máy chủ"),
-    ("Ollama runs the model on this PC. UmaYu still uses OpenCode as its bridge, so your questions and the game data never go online.", "Ollama chạy model trên máy này. UmaYu vẫn dùng OpenCode làm cầu nối, nên câu hỏi và dữ liệu game không bao giờ lên mạng."),
+    (
+        "Ollama runs the model on this PC. UmaYu still uses OpenCode as its bridge, so your questions and the game data never go online.",
+        "Ollama chạy model trên máy này. UmaYu vẫn dùng OpenCode làm cầu nối, nên câu hỏi và dữ liệu game không bao giờ lên mạng.",
+    ),
     ("🔌 Test & Refresh models", "🔌 Kiểm tra & làm mới model"),
-    ("Lists the models installed on this server.", "Liệt kê các model đã cài trên máy chủ này."),
+    (
+        "Lists the models installed on this server.",
+        "Liệt kê các model đã cài trên máy chủ này.",
+    ),
     ("↺ Reset", "↺ Đặt lại"),
-    ("Back to http://localhost:11434", "Quay lại http://localhost:11434"),
+    (
+        "Back to http://localhost:11434",
+        "Quay lại http://localhost:11434",
+    ),
     ("Contacting Ollama…", "Đang liên hệ Ollama…"),
-    ("Is Ollama installed and its server running? The guide below has the steps.", "Ollama đã cài và máy chủ đang chạy chưa? Hướng dẫn bên dưới có các bước."),
-    ("No models installed yet: pull one in a terminal (ollama pull qwen3:8b), then Test again.", "Chưa có model nào: tải một model trong terminal (ollama pull qwen3:8b), rồi kiểm tra lại."),
-    ("Test the server to list the models installed on it.", "Bấm kiểm tra máy chủ để liệt kê các model đã cài."),
-    ("Checking what this model can do…", "Đang xem model này làm được gì…"),
-    ("🔧 Tool calling: it can run UmaYu's tools", "🔧 Gọi được tool: model chạy được tool của UmaYu"),
-    ("⚠ No tool calling: it can answer, but not with UmaYu's tools", "⚠ Không gọi được tool: model vẫn trả lời, nhưng không dùng được tool của UmaYu"),
-    ("A model without tool calling can't look up your roster or run the simulator.", "Model không gọi được tool thì không tra được roster hay chạy mô phỏng."),
+    (
+        "Is Ollama installed and its server running? The guide below has the steps.",
+        "Ollama đã cài và máy chủ đang chạy chưa? Hướng dẫn bên dưới có các bước.",
+    ),
+    (
+        "No models installed yet: pull one in a terminal (ollama pull qwen3:8b), then Test again.",
+        "Chưa có model nào: tải một model trong terminal (ollama pull qwen3:8b), rồi kiểm tra lại.",
+    ),
+    (
+        "Test the server to list the models installed on it.",
+        "Bấm kiểm tra máy chủ để liệt kê các model đã cài.",
+    ),
+    (
+        "Checking what this model can do…",
+        "Đang xem model này làm được gì…",
+    ),
+    (
+        "🔧 Tool calling: it can run UmaYu's tools",
+        "🔧 Gọi được tool: model chạy được tool của UmaYu",
+    ),
+    (
+        "⚠ No tool calling: it can answer, but not with UmaYu's tools",
+        "⚠ Không gọi được tool: model vẫn trả lời, nhưng không dùng được tool của UmaYu",
+    ),
+    (
+        "A model without tool calling can't look up your roster or run the simulator.",
+        "Model không gọi được tool thì không tra được roster hay chạy mô phỏng.",
+    ),
     ("Context window", "Cửa sổ ngữ cảnh"),
-    ("Auto: whatever the model was built with. A bigger window needs more memory.", "Auto: theo đúng cửa sổ model được huấn luyện. Cửa sổ lớn hơn cần nhiều bộ nhớ hơn."),
-    ("A bigger window holds more of your plans and data, and needs more memory.", "Cửa sổ lớn hơn chứa được nhiều kế hoạch và dữ liệu hơn, và cần nhiều bộ nhớ hơn."),
-    ("📖 Guide: Connect Ollama to UmaYu", "📖 Hướng dẫn: Kết nối Ollama với UmaYu"),
-
+    (
+        "Auto: whatever the model was built with. A bigger window needs more memory.",
+        "Auto: theo đúng cửa sổ model được huấn luyện. Cửa sổ lớn hơn cần nhiều bộ nhớ hơn.",
+    ),
+    (
+        "A bigger window holds more of your plans and data, and needs more memory.",
+        "Cửa sổ lớn hơn chứa được nhiều kế hoạch và dữ liệu hơn, và cần nhiều bộ nhớ hơn.",
+    ),
+    (
+        "📖 Guide: Connect Ollama to UmaYu",
+        "📖 Hướng dẫn: Kết nối Ollama với UmaYu",
+    ),
     // Settings → AI assistant: the in-app Ollama guide.
-    ("Ollama is a free, open-source app that runs AI models on your own PC. Once its server is running, UmaYu can use those models offline.", "Ollama là app mã nguồn mở, miễn phí, chạy AI model ngay trên máy bạn. Khi máy chủ của nó chạy, UmaYu dùng được các model đó offline."),
+    (
+        "Ollama is a free, open-source app that runs AI models on your own PC. Once its server is running, UmaYu can use those models offline.",
+        "Ollama là app mã nguồn mở, miễn phí, chạy AI model ngay trên máy bạn. Khi máy chủ của nó chạy, UmaYu dùng được các model đó offline.",
+    ),
     ("1. Install Ollama", "1. Cài Ollama"),
-    ("Download the Windows installer from", "Tải bộ cài Windows từ"),
+    (
+        "Download the Windows installer from",
+        "Tải bộ cài Windows từ",
+    ),
     ("2. Pull a model", "2. Tải một model"),
-    ("The Windows app starts the server itself; ollama serve starts it by hand. To give the models a bigger window, set this before starting it:", "App Windows tự khởi động máy chủ; ollama serve để tự bật. Muốn model có cửa sổ lớn hơn, đặt lệnh này trước khi khởi động:"),
+    (
+        "The Windows app starts the server itself; ollama serve starts it by hand. To give the models a bigger window, set this before starting it:",
+        "App Windows tự khởi động máy chủ; ollama serve để tự bật. Muốn model có cửa sổ lớn hơn, đặt lệnh này trước khi khởi động:",
+    ),
     ("3. Point UmaYu at it", "3. Trỏ UmaYu vào đó"),
-    ("Keep the server URL above, click Test & Refresh models, pick a model, then ask on the Ask tab.", "Giữ nguyên địa chỉ máy chủ ở trên, bấm Kiểm tra & làm mới model, chọn một model, rồi hỏi ở tab Hỏi đáp."),
-    ("Models by graphics-card memory", "Model theo VRAM của card đồ họa"),
-    ("The model must support tool calling. Smaller models are weaker than Claude and get fine numbers wrong.", "Model phải gọi được tool. Model nhỏ yếu hơn Claude và hay sai ở các con số chi tiết."),
+    (
+        "Keep the server URL above, click Test & Refresh models, pick a model, then ask on the Ask tab.",
+        "Giữ nguyên địa chỉ máy chủ ở trên, bấm Kiểm tra & làm mới model, chọn một model, rồi hỏi ở tab Hỏi đáp.",
+    ),
+    (
+        "Models by graphics-card memory",
+        "Model theo VRAM của card đồ họa",
+    ),
+    (
+        "The model must support tool calling. Smaller models are weaker than Claude and get fine numbers wrong.",
+        "Model phải gọi được tool. Model nhỏ yếu hơn Claude và hay sai ở các con số chi tiết.",
+    ),
     ("If something goes wrong", "Nếu có trục trặc"),
-    ("Cannot reach Ollama: start it (ollama serve) and check the URL above.", "Không kết nối được Ollama: bật nó (ollama serve) và kiểm tra địa chỉ ở trên."),
-    ("No models listed: pull one with ollama pull, then Test again.", "Không thấy model nào: tải bằng ollama pull, rồi kiểm tra lại."),
-    ("Answers without your data: pick a larger model that supports tool calling.", "Trả lời mà không dùng dữ liệu của bạn: chọn model lớn hơn có gọi được tool."),
-    ("Very slow: use a smaller model or a smaller context window.", "Rất chậm: dùng model nhỏ hơn hoặc cửa sổ ngữ cảnh nhỏ hơn."),
+    (
+        "Cannot reach Ollama: start it (ollama serve) and check the URL above.",
+        "Không kết nối được Ollama: bật nó (ollama serve) và kiểm tra địa chỉ ở trên.",
+    ),
+    (
+        "No models listed: pull one with ollama pull, then Test again.",
+        "Không thấy model nào: tải bằng ollama pull, rồi kiểm tra lại.",
+    ),
+    (
+        "Answers without your data: pick a larger model that supports tool calling.",
+        "Trả lời mà không dùng dữ liệu của bạn: chọn model lớn hơn có gọi được tool.",
+    ),
+    (
+        "Very slow: use a smaller model or a smaller context window.",
+        "Rất chậm: dùng model nhỏ hơn hoặc cửa sổ ngữ cảnh nhỏ hơn.",
+    ),
     (
         "A database error after an OpenCode upgrade: click Reset OpenCode session DB above. UmaYu keeps its own session database, so the OpenCode you use elsewhere is unaffected.",
         "Lỗi database sau khi nâng cấp OpenCode: bấm Đặt lại OpenCode session DB ở trên. UmaYu giữ database session riêng, nên OpenCode bạn dùng ở nơi khác không bị ảnh hưởng.",
     ),
     // Settings → AI assistant: maintaining UmaYu's own OpenCode session database.
     ("Maintenance", "Bảo trì"),
-    ("🧹 Reset OpenCode session DB", "🧹 Đặt lại OpenCode session DB"),
+    (
+        "🧹 Reset OpenCode session DB",
+        "🧹 Đặt lại OpenCode session DB",
+    ),
     (
         "UmaYu keeps its own OpenCode session database, separate from any OpenCode you use elsewhere. Resetting it clears this chat's history on OpenCode's side and fixes a database error after an OpenCode upgrade.",
         "UmaYu giữ database session OpenCode riêng, tách khỏi mọi OpenCode bạn dùng ở nơi khác. Đặt lại sẽ xoá lịch sử cuộc trò chuyện này phía OpenCode và khắc phục lỗi database sau khi nâng cấp OpenCode.",
@@ -692,7 +795,10 @@ const VI: &[(&str, &str)] = &[
         "UmaYu's OpenCode session database was reset. The question ran again on a fresh database.",
         "Database session OpenCode của UmaYu đã được đặt lại. Câu hỏi đã chạy lại trên database mới.",
     ),
-    ("couldn't move {} aside: {}", "không chuyển được {} sang chỗ khác: {}"),
+    (
+        "couldn't move {} aside: {}",
+        "không chuyển được {} sang chỗ khác: {}",
+    ),
     ("couldn't delete {}: {}", "không xoá được {}: {}"),
     // Settings → About.
     (
@@ -1526,6 +1632,19 @@ const VI: &[(&str, &str)] = &[
         "Hai tháng quanh hôm nay, theo từng ngày: mỗi sự kiện chạy từ đúng giờ bắt đầu tới đúng giờ kết thúc, một đường nhấn đánh dấu thời điểm hiện tại, và mỗi thẻ mở ra ngày, điều kiện cùng thông báo của nó.",
     ),
     ("All ({})", "Tất cả ({})"),
+    ("Show both", "Hiển thị cả 2"),
+    (
+        "Show both ongoing and ended events (plus upcoming)",
+        "Hiển thị cả sự kiện đang diễn ra và đã kết thúc (kèm sắp diễn ra)",
+    ),
+    (
+        "Show only events currently running",
+        "Chỉ hiển thị các sự kiện đang diễn ra",
+    ),
+    (
+        "Show only events that have ended",
+        "Chỉ hiển thị các sự kiện đã kết thúc",
+    ),
     ("{} / {} events", "{0} / {1} sự kiện"),
     ("Search events…", "Tìm sự kiện…"),
     ("Clear the search", "Xoá tìm kiếm"),
@@ -1573,9 +1692,15 @@ const VI: &[(&str, &str)] = &[
     ("Upcoming", "Sắp diễn ra"),
     ("Ends", "Kết thúc"),
     ("Part {}", "Phần {}"),
-    ("⏳ Loading previous 2 months…", "⏳ Đang tải 2 tháng trước…"),
+    (
+        "⏳ Loading previous 2 months…",
+        "⏳ Đang tải 2 tháng trước…",
+    ),
     ("⏳ Loading next 2 months…", "⏳ Đang tải 2 tháng sau…"),
-    ("⏳ Loading the next two months…", "⏳ Đang tải hai tháng tiếp theo…"),
+    (
+        "⏳ Loading the next two months…",
+        "⏳ Đang tải hai tháng tiếp theo…",
+    ),
     ("← Previous 2 months", "← 2 tháng trước"),
     ("Next 2 months →", "2 tháng sau →"),
     (
@@ -1600,8 +1725,29 @@ const VI: &[(&str, &str)] = &[
     ),
     ("Click to read the announcement.", "Bấm để đọc thông báo."),
     ("Story and events", "Cốt truyện và sự kiện"),
+    ("Story event", "Sự kiện cốt truyện"),
     ("Scouts (banners)", "Tuyển mộ (banner)"),
+    ("Character scout", "Tuyển mộ nhân vật"),
+    ("Support scout", "Tuyển mộ Support Card"),
     ("Campaigns", "Chiến dịch"),
+    ("Mission campaign", "Chiến dịch nhiệm vụ"),
+    ("Predicted", "Dự đoán"),
+    ("Rerun", "Chạy lại"),
+    ("Guaranteed", "Đảm bảo"),
+    ("View", "Xem"),
+    ("📖 View", "📖 Xem"),
+    (
+        "Start a new plan with this Umamusume",
+        "Tạo kế hoạch mới với Umamusume này",
+    ),
+    (
+        "Open in Collection or Encyclopedia",
+        "Mở trong Bộ sưu tập hoặc Bách khoa",
+    ),
+    (
+        "Events grouped by start date: browse past and upcoming columns horizontally, use the accent Today divider to orient yourself, and expand Info for full schedules and conditions.",
+        "Sự kiện được nhóm theo ngày bắt đầu: cuộn ngang qua các cột đã qua và sắp tới, dùng đường kẻ Hôm nay để định vị và mở Thông tin để xem đầy đủ lịch trình cùng điều kiện.",
+    ),
     (
         "\nEstimated by Umalator: not announced yet",
         "\nƯớc tính bởi Umalator: chưa có thông báo chính thức",
@@ -2217,7 +2363,7 @@ const VI: &[(&str, &str)] = &[
         "🔍 Tìm uma, tên card hoặc skill hint",
     ),
     ("All types", "Mọi loại"),
-    ("Owned only", "Chỉ card đã có"),
+    ("Owned only", "Chỉ đã sở hữu"),
     (
         "Only cards you have, to raise their LB or level",
         "Chỉ card bạn đã có, để nâng LB hoặc level",
@@ -2664,6 +2810,17 @@ const VI: &[(&str, &str)] = &[
         "không có race nào trong races.json chạy trên {}, nên tự chọn đường đua nếu bạn muốn; Open Umalator vẫn dùng đường đua của preset",
     ),
     ("Scenario", "Scenario"),
+    ("✨ Auto (Latest: {})", "✨ Tự động (mới nhất: {})"),
+    (
+        "Picked automatically: the latest active training scenario from game data.",
+        "Tự chọn: scenario huấn luyện mới nhất đang hoạt động theo dữ liệu game.",
+    ),
+    (
+        "Modeled from the latest scenario until this one has its own data.",
+        "Mô phỏng theo scenario mới nhất cho tới khi scenario này có dữ liệu riêng.",
+    ),
+    ("Auto (latest): {}", "Tự động (mới nhất): {}"),
+    ("Scenario: {}", "Scenario: {}"),
     ("\nLinked: {}. {}", "\nLiên kết: {}. {}"),
     (
         "\nPicked automatically: the scenario of the next Champions Meeting (uma.guide).",
@@ -4023,20 +4180,43 @@ const VI: &[(&str, &str)] = &[
     ),
     ("Downloading… {} / {} MB", "Đang tải… {} / {} MB"),
     // The Ask tab: OpenCode's download source and integrity card.
-    ("📦 Download source & integrity", "📦 Nguồn tải & tính toàn vẹn"),
-    ("OpenCode CLI {} — the open-source runner behind opencode.ai, from github.com/{}. UmaYu uses it for the free OpenCode models and for local Ollama models.", "OpenCode CLI {} — trình chạy mã nguồn mở đứng sau opencode.ai, từ github.com/{}. UmaYu dùng nó cho model miễn phí của OpenCode và cho model Ollama cục bộ."),
+    (
+        "📦 Download source & integrity",
+        "📦 Nguồn tải & tính toàn vẹn",
+    ),
+    (
+        "OpenCode CLI {} — the open-source runner behind opencode.ai, from github.com/{}. UmaYu uses it for the free OpenCode models and for local Ollama models.",
+        "OpenCode CLI {} — trình chạy mã nguồn mở đứng sau opencode.ai, từ github.com/{}. UmaYu dùng nó cho model miễn phí của OpenCode và cho model Ollama cục bộ.",
+    ),
     ("Release page:", "Trang phát hành:"),
     ("Installs to:", "Cài vào:"),
     ("Copy the full hash", "Sao chép toàn bộ hash"),
-    ("The download is checked against this hash and size before opencode.exe is written: a mismatch installs nothing.", "Bản tải được đối chiếu hash và kích thước này trước khi ghi opencode.exe: lệch là không cài gì cả."),
+    (
+        "The download is checked against this hash and size before opencode.exe is written: a mismatch installs nothing.",
+        "Bản tải được đối chiếu hash và kích thước này trước khi ghi opencode.exe: lệch là không cài gì cả.",
+    ),
     ("🔄 Check again", "🔄 Kiểm tra lại"),
-    ("For an opencode.exe you downloaded from GitHub yourself, into tools\\opencode or onto PATH.", "Dành cho opencode.exe bạn tự tải từ GitHub, đặt vào tools\\\\opencode hoặc trên PATH."),
-    ("Still no opencode.exe in tools\\opencode or on PATH.", "Vẫn không thấy opencode.exe trong tools\\\\opencode hay trên PATH."),
-
+    (
+        "For an opencode.exe you downloaded from GitHub yourself, into tools\\opencode or onto PATH.",
+        "Dành cho opencode.exe bạn tự tải từ GitHub, đặt vào tools\\\\opencode hoặc trên PATH.",
+    ),
+    (
+        "Still no opencode.exe in tools\\opencode or on PATH.",
+        "Vẫn không thấy opencode.exe trong tools\\\\opencode hay trên PATH.",
+    ),
     // The Ask tab: Ollama probes that fail.
-    ("couldn't run curl.exe, so Ollama can't be reached: {}", "Không chạy được curl.exe, nên không tới được Ollama: {}"),
-    ("Ollama isn't running on this server URL", "Ollama không chạy ở địa chỉ máy chủ này"),
-    ("Ollama sent something that isn't JSON: {}", "Ollama trả về thứ không phải JSON: {}"),
+    (
+        "couldn't run curl.exe, so Ollama can't be reached: {}",
+        "Không chạy được curl.exe, nên không tới được Ollama: {}",
+    ),
+    (
+        "Ollama isn't running on this server URL",
+        "Ollama không chạy ở địa chỉ máy chủ này",
+    ),
+    (
+        "Ollama sent something that isn't JSON: {}",
+        "Ollama trả về thứ không phải JSON: {}",
+    ),
     ("⬇ Download OpenCode ({} MB)", "⬇ Tải OpenCode ({} MB)"),
     (
         "OpenCode is installed. Ask away.",
@@ -4235,8 +4415,8 @@ const VI: &[(&str, &str)] = &[
         "Kết nối TLS trực tiếp (bỏ qua proxy của Windows)",
     ),
     (
-        "Connects straight to api.anthropic.com instead of through the system proxy. Turn it on when you do not trust what sits between this PC and the internet.",
-        "Kết nối thẳng tới api.anthropic.com thay vì qua proxy hệ thống. Bật khi bạn không tin thứ gì đó nằm giữa máy này và Internet.",
+        "Connects straight to api.anthropic.com or generativelanguage.googleapis.com instead of through the system proxy. Turn it on when you do not trust what sits between this PC and the internet.",
+        "Kết nối thẳng tới api.anthropic.com hoặc generativelanguage.googleapis.com thay vì qua proxy hệ thống. Bật khi bạn không tin thứ gì đó nằm giữa máy này và Internet.",
     ),
     ("Cipher suite: {}", "Bộ mã hoá: {}"),
     ("Connection: {}", "Kết nối: {}"),
@@ -4256,12 +4436,51 @@ const VI: &[(&str, &str)] = &[
         "UmaYu can run the Anthropic ant CLI to borrow its logged-in access token. Off by default: nothing else runs behind your back.",
         "UmaYu có thể chạy Anthropic ant CLI để mượn access token đã đăng nhập. Mặc định tắt: không có gì chạy sau lưng bạn.",
     ),
-    ("No API key to verify. Save one first.", "Chưa có key để kiểm tra. Hãy lưu key trước."),
-    ("Checking the key and the connection…", "Đang kiểm tra key và kết nối…"),
-    ("✔ Verified · {} · {} models available", "✔ Hợp lệ · {} · {} model khả dụng"),
+    (
+        "No API key to verify. Save one first.",
+        "Chưa có key để kiểm tra. Hãy lưu key trước.",
+    ),
+    (
+        "Checking the key and the connection…",
+        "Đang kiểm tra key và kết nối…",
+    ),
+    (
+        "✔ Verified · {} · {} models available",
+        "✔ Hợp lệ · {} · {} model khả dụng",
+    ),
     ("✔ Verified · {}", "✔ Hợp lệ · {}"),
     ("✖ {} ({})", "✖ {} ({})"),
     ("the key was refused", "key bị từ chối"),
+    // Settings → AI assistant: the Google Gemini API key backend.
+    (
+        "Gemini models run on Google's servers with your own API key; use is billed to that key.",
+        "Model Gemini chạy trên máy chủ Google với API key của riêng bạn; chi phí tính vào key đó.",
+    ),
+    (
+        "No Google API key. Enter one in ⚙ Settings → AI assistant.",
+        "Chưa có Google API key. Nhập key trong ⚙ Cài đặt → Trợ lý AI.",
+    ),
+    (
+        "Asks Gemini which models this key may use: it checks the key and the TLS connection without spending chat tokens.",
+        "Hỏi Gemini xem key này được dùng những model nào: kiểm tra cả key và kết nối TLS mà không tốn token trò chuyện.",
+    ),
+    (
+        "Get a key at aistudio.google.com. It is encrypted with Windows DPAPI for this user and kept in Windows Credential Manager; UmaYu never writes it to a file. Gemini requests send the key only in the x-goog-api-key header, never in the URL.",
+        "Lấy key tại aistudio.google.com. Key được mã hoá bằng Windows DPAPI cho riêng người dùng này và lưu trong Windows Credential Manager; UmaYu không bao giờ ghi key ra file. Request Gemini chỉ gửi key trong header x-goog-api-key, không bao giờ trong URL.",
+    ),
+    (
+        "Not a usable Gemini model id: {}",
+        "Model ID Gemini không dùng được: {}",
+    ),
+    (
+        "The model produced a malformed tool call.",
+        "Model tạo ra lời gọi tool bị lỗi định dạng.",
+    ),
+    (
+        "Blocked by the model's safety filter ({}).",
+        "Bị bộ lọc an toàn của model chặn ({}).",
+    ),
+    ("Blocked: {}", "Bị chặn: {}"),
     (
         "Stopped at the {} token session cap. Raise the cap in Settings → AI assistant, or start a new conversation.",
         "Đã dừng ở giới hạn {} token mỗi phiên. Nâng giới hạn trong Cài đặt → Trợ lý AI, hoặc mở cuộc trò chuyện mới.",
@@ -4270,7 +4489,10 @@ const VI: &[(&str, &str)] = &[
         "The API answered with a redirect, which UmaYu never follows.",
         "API trả về chuyển hướng, và UmaYu không bao giờ đi theo chuyển hướng.",
     ),
-    ("couldn't read the API's stream: {}", "không đọc được luồng dữ liệu của API: {}"),
+    (
+        "couldn't read the API's stream: {}",
+        "không đọc được luồng dữ liệu của API: {}",
+    ),
     (
         "No API key. Set ANTHROPIC_API_KEY, enter one in ⚙ Settings → AI assistant, or log in with the ant CLI.",
         "Chưa có API key. Đặt ANTHROPIC_API_KEY, nhập key trong ⚙ Cài đặt → Trợ lý AI, hoặc đăng nhập bằng ant CLI (phải bật trong Cài đặt).",
@@ -5587,6 +5809,10 @@ const VI: &[(&str, &str)] = &[
         "Tải lại manifest và cơ sở dữ liệu master của Global từ đĩa",
     ),
     (
+        "Couldn't save settings.json: check that the file isn't locked or read-only.",
+        "Không lưu được settings.json: hãy kiểm tra tệp không bị khóa hoặc chỉ đọc.",
+    ),
+    (
         "No Global directory configured.",
         "Chưa cấu hình thư mục game Global.",
     ),
@@ -5709,7 +5935,7 @@ const VI: &[(&str, &str)] = &[
     ("{0} - {1} (Slot {2}) · {3}", "{0} - {1} (Vị trí {2}) · {3}"),
     ("Active voices: {}", "Giọng đang hát: {}"),
     ("Exported: {}", "Đã xuất: {}"),
-    ("Track", "Bản nhạc"),
+    ("Music track", "Bản nhạc"),
     // Phase 3 — Music Beta notice & labeling
     ("Beta", "Beta"),
     ("(Beta)", "(Beta)"),
@@ -6494,13 +6720,34 @@ const VI: &[(&str, &str)] = &[
         "Show the UmaYu icon in the system tray: quick playback controls, and music keeps playing when the window is hidden.",
         "Hiện biểu tượng UmaYu trong khay hệ thống: điều khiển phát nhạc nhanh và nhạc vẫn phát khi cửa sổ bị ẩn.",
     ),
+    ("When closing the window", "Khi đóng cửa sổ"),
+    ("Ask every time", "Hỏi mỗi lần"),
+    ("Hide to system tray", "Giấu xuống thanh taskbar"),
+    ("Exit app completely", "Tắt hẳn ứng dụng"),
     (
-        "Close window → minimize to tray",
-        "Đóng cửa sổ → thu nhỏ về khay",
+        "The tray icon is off, so closing the window cannot hide UmaYu until it is turned on above.",
+        "Biểu tượng khay đang tắt nên cửa sổ không thể ẩn xuống khay cho tới khi bật lại ở trên.",
+    ),
+    // Close confirmation modal (Plan1 Phase 4).
+    ("⏻ Close UmaYu?", "⏻ Đóng UmaYu?"),
+    (
+        "What should the close button do? Exit UmaYu completely, or hide it to the system tray (taskbar notification area) so music and daily schedule notifications keep running.",
+        "Nút đóng cửa sổ nên làm gì? Tắt hẳn UmaYu, hoặc giấu xuống khay hệ thống (vùng thông báo trên thanh taskbar) để nhạc và thông báo lịch hằng ngày vẫn chạy.",
+    ),
+    ("Just this once", "Chỉ lần này"),
+    (
+        "Always (remember my choice)",
+        "Luôn luôn (ghi nhớ lựa chọn)",
     ),
     (
-        "Closing the window hides the app to the tray and keeps music playing; quit from the tray menu.",
-        "Đóng cửa sổ sẽ ẩn app xuống khay hệ thống, nhạc vẫn phát; thoát hẳn qua menu khay.",
+        "You can change this anytime in Settings → Appearance → System tray & Startup.",
+        "Bạn có thể đổi lựa chọn này bất cứ lúc nào trong Cài đặt → Giao diện → Khay hệ thống & khởi động cùng Windows.",
+    ),
+    ("🔽 Hide to system tray", "🔽 Giấu xuống thanh taskbar"),
+    ("✖ Exit app", "✖ Tắt hẳn ứng dụng"),
+    (
+        "UmaYu couldn't create the system tray icon, so the window stays open.",
+        "UmaYu không tạo được biểu tượng khay hệ thống nên cửa sổ vẫn mở.",
     ),
     (
         "UmaYu still runs in the system tray; use its icon to bring the window back or to quit.",
@@ -6508,7 +6755,10 @@ const VI: &[(&str, &str)] = &[
     ),
     // Windows startup (Plan1 Phase 4): the Appearance toggle, its status lines, and the
     // cross-link from the daily notification block.
-    ("System tray & Startup", "Khay hệ thống & khởi động cùng Windows"),
+    (
+        "System tray & Startup",
+        "Khay hệ thống & khởi động cùng Windows",
+    ),
     ("Windows startup", "Khởi động cùng Windows"),
     (
         "Open UmaYu hidden in the system tray when you sign in to Windows: the schedule keeps refreshing and the daily notification arrives without a window opening.",
@@ -6535,10 +6785,7 @@ const VI: &[(&str, &str)] = &[
         "Không cập nhật được mục khởi động của Windows: {}",
     ),
     ("Registered command: {}", "Lệnh đã đăng ký: {}"),
-    (
-        "No startup entry registered.",
-        "Chưa có mục khởi động nào.",
-    ),
+    ("No startup entry registered.", "Chưa có mục khởi động nào."),
     (
         "Disabled in Windows Startup Apps",
         "Đã bị tắt trong Windows Startup Apps",
@@ -6884,7 +7131,10 @@ const VI: &[(&str, &str)] = &[
     ),
     // Live DevTools Post-Film toggle (Plan1 Phase 2).
     ("🎞 POST-FILM", "🎞 HẬU KỲ PHIM"),
-    ("🎞 Post-Film Color / Vignette", "🎞 Màu phim / Vignette hậu kỳ"),
+    (
+        "🎞 Post-Film Color / Vignette",
+        "🎞 Màu phim / Vignette hậu kỳ",
+    ),
     ("On", "Bật"),
     (
         "Toggle the authored post-film colour/vignette overlay (CUTT postFilm*Keys) on the running live",
@@ -7012,8 +7262,14 @@ const VI: &[(&str, &str)] = &[
     ("Stop the 3D race", "Dừng trận 3D"),
     ("Launching UmaYuLive…", "Đang khởi chạy UmaYuLive…"),
     ("Loading course & models…", "Đang nạp đường đua & model…"),
-    ("Waiting for the UmaYuLive window…", "Đang chờ cửa sổ UmaYuLive…"),
-    ("The 3D race could not start", "Không thể bắt đầu trận đua 3D"),
+    (
+        "Waiting for the UmaYuLive window…",
+        "Đang chờ cửa sổ UmaYuLive…",
+    ),
+    (
+        "The 3D race could not start",
+        "Không thể bắt đầu trận đua 3D",
+    ),
     ("✖ Dismiss", "✖ Bỏ qua"),
     ("✖ Stop", "✖ Dừng"),
     (
@@ -7044,7 +7300,10 @@ const VI: &[(&str, &str)] = &[
         "The pre-race moment shown before the gate: the entry board, or the paddock when this install has one.",
         "Màn chào sân hiện trước cổng xuất phát: bảng xuất phát, hoặc paddock nếu bản cài này có.",
     ),
-    ("Race 3D course intro", "Màn giới thiệu đường chạy của Race 3D"),
+    (
+        "Race 3D course intro",
+        "Màn giới thiệu đường chạy của Race 3D",
+    ),
     (
         "The opening flyover shown before the gate: the game's own title camera, or nothing at all.",
         "Cảnh bay mở đầu trước cổng xuất phát: máy quay tiêu đề của game, hoặc không có gì.",
@@ -7074,17 +7333,32 @@ const VI: &[(&str, &str)] = &[
     ("Closed", "Đã đóng"),
     ("Failed", "Lỗi"),
     ("Start the race", "Bắt đầu trận đua"),
-    ("Skip intro and start race", "Bỏ qua giới thiệu và bắt đầu đua"),
+    (
+        "Skip intro and start race",
+        "Bỏ qua giới thiệu và bắt đầu đua",
+    ),
     ("Replay the race from the gate", "Đua lại từ vạch xuất phát"),
     ("Result board", "Bảng kết quả"),
     ("Result board open", "Đang mở bảng kết quả"),
     ("Result board hidden", "Bảng kết quả đang ẩn"),
     ("Hide the result board", "Ẩn bảng kết quả"),
     ("Show the result board", "Hiện bảng kết quả"),
-    ("Unity refused the pause command", "Unity từ chối lệnh tạm dừng"),
-    ("Unity refused the resume command", "Unity từ chối lệnh tiếp tục"),
-    ("Unity refused the replay command", "Unity từ chối lệnh phát lại"),
-    ("Unity refused the result board command", "Unity từ chối lệnh ẩn/hiện bảng kết quả"),
+    (
+        "Unity refused the pause command",
+        "Unity từ chối lệnh tạm dừng",
+    ),
+    (
+        "Unity refused the resume command",
+        "Unity từ chối lệnh tiếp tục",
+    ),
+    (
+        "Unity refused the replay command",
+        "Unity từ chối lệnh phát lại",
+    ),
+    (
+        "Unity refused the result board command",
+        "Unity từ chối lệnh ẩn/hiện bảng kết quả",
+    ),
     ("Winner on the track", "Người thắng trên đường chạy"),
     ("Winner celebration", "Người thắng đang ăn mừng"),
     ("Race in progress", "Trận đua đang diễn ra"),
@@ -7289,15 +7563,27 @@ const VI: &[(&str, &str)] = &[
     ("Play / Pause Live", "Phát / Tạm dừng Live"),
     ("Jump to minute 1:00 – 9:00", "Nhảy tới phút 1:00 – 9:00"),
     ("Jump to the start (0:00)", "Nhảy về đầu bài (0:00)"),
-    ("Seek -5 s / +5 s (Shift: -1 s / +1 s)", "Tua -5 s / +5 s (Shift: -1 s / +1 s)"),
-    ("Mute / unmute the live audio", "Tắt / bật tiếng âm thanh Live"),
+    (
+        "Seek -5 s / +5 s (Shift: -1 s / +1 s)",
+        "Tua -5 s / +5 s (Shift: -1 s / +1 s)",
+    ),
+    (
+        "Mute / unmute the live audio",
+        "Tắt / bật tiếng âm thanh Live",
+    ),
     ("Toggle the lyrics overlay", "Bật / tắt lớp phủ lời bài hát"),
-    ("Cycle the 3D camera presets", "Xoay vòng các preset camera 3D"),
+    (
+        "Cycle the 3D camera presets",
+        "Xoay vòng các preset camera 3D",
+    ),
     (
         "Toggle borderless fullscreen / windowed",
         "Chuyển giữa toàn màn hình không viền và chế độ cửa sổ",
     ),
-    ("Capture a Live 3D screenshot (PNG)", "Chụp ảnh màn hình Live 3D (PNG)"),
+    (
+        "Capture a Live 3D screenshot (PNG)",
+        "Chụp ảnh màn hình Live 3D (PNG)",
+    ),
     (
         "Move, roll, up/down, fast move and look around",
         "Di chuyển, xoay nghiêng, lên/xuống, di chuyển nhanh và nhìn quanh",
@@ -7427,7 +7713,10 @@ const VI: &[(&str, &str)] = &[
         "Số khung bộ mã hoá phải bỏ vì chạy chậm hơn đồng hồ ghi hình",
     ),
     ("⏹ Stop", "⏹ Dừng"),
-    ("Stop recording and save the file", "Dừng ghi hình và lưu file"),
+    (
+        "Stop recording and save the file",
+        "Dừng ghi hình và lưu file",
+    ),
     (
         "Stop recording and save the video file",
         "Dừng ghi hình và lưu file video",
@@ -7466,7 +7755,10 @@ const VI: &[(&str, &str)] = &[
         "Videos are saved to the video folder set in Settings.",
         "Video được lưu vào thư mục video đặt trong Cài đặt.",
     ),
-    ("Load a song before recording.", "Hãy tải một bài hát trước khi ghi hình."),
+    (
+        "Load a song before recording.",
+        "Hãy tải một bài hát trước khi ghi hình.",
+    ),
     (
         "The 3D window is not ready to record.",
         "Cửa sổ 3D chưa sẵn sàng để ghi hình.",
@@ -7482,7 +7774,10 @@ const VI: &[(&str, &str)] = &[
         "Thư mục lưu video Live 3D đã quay (MP4 / MKV).",
     ),
     ("📂 Browse...", "📂 Duyệt..."),
-    ("Select a custom video folder", "Chọn thư mục video tùy chỉnh"),
+    (
+        "Select a custom video folder",
+        "Chọn thư mục video tùy chỉnh",
+    ),
     (
         "Select a custom screenshot folder",
         "Chọn thư mục ảnh chụp tùy chỉnh",
@@ -7530,12 +7825,20 @@ const VI: &[(&str, &str)] = &[
         "📝 Subtitles exported: {} (existing translation kept)",
         "📝 Đã xuất phụ đề: {} (giữ nguyên bản dịch đã có)",
     ),
-    ("⚠️ Subtitle export failed: {}", "⚠️ Xuất phụ đề thất bại: {}"),
+    (
+        "⚠️ Subtitle export failed: {}",
+        "⚠️ Xuất phụ đề thất bại: {}",
+    ),
     // Live 3D custom subtitles: the shared source switch, track picker, export row and font editor.
     ("Game", "Gốc"),
-    ("Export this song's lyrics as an .srt subtitle file",
-     "Xuất lời bài này thành tệp phụ đề .srt"),
-    ("Open the exported subtitles folder", "Mở thư mục phụ đề đã xuất"),
+    (
+        "Export this song's lyrics as an .srt subtitle file",
+        "Xuất lời bài này thành tệp phụ đề .srt",
+    ),
+    (
+        "Open the exported subtitles folder",
+        "Mở thư mục phụ đề đã xuất",
+    ),
     (
         "Export and translate a subtitle file first.",
         "Hãy xuất và dịch một tệp phụ đề trước.",
@@ -7557,15 +7860,24 @@ const VI: &[(&str, &str)] = &[
         "Open the subtitles folder in Windows Explorer",
         "Mở thư mục phụ đề trong Windows Explorer",
     ),
-    ("Font used by the custom subtitles", "Phông chữ dùng cho phụ đề tùy chỉnh"),
+    (
+        "Font used by the custom subtitles",
+        "Phông chữ dùng cho phụ đề tùy chỉnh",
+    ),
     (
         "Switch to Custom subtitles to change their font",
         "Chuyển sang phụ đề tùy chỉnh để đổi phông chữ",
     ),
     ("Smaller subtitles", "Thu nhỏ phụ đề"),
     ("Larger subtitles", "Phóng to phụ đề"),
-    ("Custom subtitle size (10 – 36)", "Cỡ phụ đề tùy chỉnh (10 – 36)"),
-    ("Reset the custom subtitle font", "Đặt lại phông chữ phụ đề tùy chỉnh"),
+    (
+        "Custom subtitle size (10 – 36)",
+        "Cỡ phụ đề tùy chỉnh (10 – 36)",
+    ),
+    (
+        "Reset the custom subtitle font",
+        "Đặt lại phông chữ phụ đề tùy chỉnh",
+    ),
     ("Size:", "Cỡ:"),
     ("Color:", "Màu:"),
     ("↺ Reset style", "↺ Đặt lại kiểu"),
@@ -7593,12 +7905,18 @@ const VI: &[(&str, &str)] = &[
         "Show the custom subtitle file on the 3D stage",
         "Hiện tệp phụ đề tùy chỉnh trên sân khấu 3D",
     ),
-    ("An export is already running.", "Đang có một lần xuất chạy rồi."),
+    (
+        "An export is already running.",
+        "Đang có một lần xuất chạy rồi.",
+    ),
     (
         "Set the game folder in Settings → Game Audio first.",
         "Hãy đặt thư mục game trong Cài đặt → Game Audio trước.",
     ),
-    ("That subtitle file has no cues.", "Tệp phụ đề đó không có dòng nào."),
+    (
+        "That subtitle file has no cues.",
+        "Tệp phụ đề đó không có dòng nào.",
+    ),
     ("📝 SUBTITLES", "📝 PHỤ ĐỀ"),
     ("📝 SUBTITLES & FONT", "📝 PHỤ ĐỀ & PHÔNG CHỮ"),
     ("📝 Export Sub", "📝 Xuất phụ đề"),
@@ -7609,7 +7927,10 @@ const VI: &[(&str, &str)] = &[
         "Folder for exported and translated subtitle files (SRT / LRC / CSV).",
         "Thư mục chứa tệp phụ đề đã xuất và đã dịch (SRT / LRC / CSV).",
     ),
-    ("Select a custom subtitles folder", "Chọn thư mục phụ đề tùy chỉnh"),
+    (
+        "Select a custom subtitles folder",
+        "Chọn thư mục phụ đề tùy chỉnh",
+    ),
     (
         "Reset subtitles directory to default (exports/subtitles)",
         "Đặt lại thư mục phụ đề về mặc định (exports/subtitles)",
@@ -7703,13 +8024,27 @@ const VI: &[(&str, &str)] = &[
     ("Play / Pause", "Phát / Tạm dừng"),
     ("Loop: Off / All / One", "Lặp: Tắt / Tất cả / Một bài"),
     ("Mute / unmute music", "Tắt / bật tiếng nhạc"),
+    (
+        "Click to zoom artwork · Hold & drag clockwise/counter-clockwise to scrub vinyl",
+        "Nhấn để phóng to ảnh bìa · Giữ & xoay theo/ngược chiều kim đồng hồ để tua đĩa than",
+    ),
+    ("Vinyl scrubbing", "Tua đĩa than"),
     ("Close player", "Đóng trình phát"),
+    ("Open Jukebox", "Mở Hộp nhạc"),
+    ("Collapse player", "Thu gọn trình phát"),
+    ("Expand player", "Mở rộng trình phát"),
+    ("Detach player", "Tách trình phát ra cửa sổ nổi"),
+    ("Re-dock player", "Gắn lại trình phát"),
+    ("UmaYu Music", "Trình phát nhạc UmaYu"),
     ("Music playback", "Phát nhạc"),
     ("Play / Pause music", "Phát / tạm dừng nhạc"),
     ("Seek -5 s / +5 s", "Tua -5 giây / +5 giây"),
     ("Previous / next track", "Bài trước / bài kế tiếp"),
     ("Toggle shuffle", "Bật / tắt phát ngẫu nhiên"),
-    ("Cycle loop mode (Off / All / One)", "Đổi chế độ lặp (Tắt / Tất cả / Một bài)"),
+    (
+        "Cycle loop mode (Off / All / One)",
+        "Đổi chế độ lặp (Tắt / Tất cả / Một bài)",
+    ),
     (
         "Music keys work only while the Music tab is open, and never while typing in a search box.",
         "Phím nhạc chỉ hoạt động khi đang mở tab Music, và không bao giờ khi đang gõ trong ô tìm kiếm.",
@@ -7761,8 +8096,8 @@ const VI: &[(&str, &str)] = &[
     ),
     ("Today's notification", "Thông báo hôm nay"),
     (
-        "Exactly what the next notification will say.",
-        "Đúng nội dung thông báo sắp tới.",
+        "Exactly what the next notification will say: the day's top items, one line each.",
+        "Đúng nội dung thông báo sắp tới: những mục chính của ngày hôm nay, mỗi mục một dòng.",
     ),
     ("Nothing to show yet.", "Chưa có gì để hiển thị."),
     ("Sending…", "Đang gửi…"),
@@ -7772,17 +8107,16 @@ const VI: &[(&str, &str)] = &[
         "Đăng lịch hôm nay vào trung tâm thông báo Windows ngay",
     ),
     // The notification itself.
-    ("☀ Today's schedule · {}", "☀ Lịch hôm nay · {}"),
-    ("Live now · until {} · {}", "Đang diễn ra · tới {} · {}"),
+    ("☀ {} · Today's schedule", "☀ {} · Lịch hôm nay"),
     ("Starts {} · {}", "Bắt đầu {} · {}"),
     ("Ends {} · {}", "Kết thúc {} · {}"),
-    ("{} {} · {}", "{} {} · {}"),
-    ("… and {} more today", "… và {} mục nữa hôm nay"),
+    ("🏁 {} · {} ({})", "🏁 {} · {} ({})"),
+    ("+{} more in Coming up", "+{} mục nữa trong Sắp diễn ra"),
     (
         "Nothing starts or ends today; check Coming up for what is next.",
         "Hôm nay không có gì bắt đầu hay kết thúc; xem Sắp diễn ra để biết mốc tiếp theo.",
     ),
-    ("Server: UTC · Local: {}", "Máy chủ: UTC · Máy bạn: {}"),
+    ("Local {} · Server UTC", "Máy bạn {} · Máy chủ UTC"),
     (
         "Delivered to the Windows notification centre.",
         "Đã gửi tới trung tâm thông báo Windows.",
@@ -7870,7 +8204,10 @@ const VI: &[(&str, &str)] = &[
     ("secret redaction OFF", "che secret TẮT"),
     ("DPAPI Credential Vault", "Credential Vault (DPAPI)"),
     ("key in RAM only", "key chỉ trong RAM"),
-    ("Loopback-only local isolation", "cô lập cục bộ, chỉ loopback"),
+    (
+        "Loopback-only local isolation",
+        "cô lập cục bộ, chỉ loopback",
+    ),
     ("Remote Ollama server · {}", "Ollama server từ xa · {}"),
     (
         "Read-only sandbox · env keys scrubbed · signed MCP bridge · {}",
@@ -7923,70 +8260,34 @@ const VI: &[(&str, &str)] = &[
         "UmaYuLive is the Unity window that plays Live 3D and Race 3D. It is not bundled with UmaYu: the add-on kit downloads the pinned UmaViewer source on this PC, applies its patches and builds the executable there.",
         "UmaYuLive là cửa sổ Unity phát Live 3D và Race 3D. Nó không đi kèm UmaYu: bộ add-on tải mã nguồn UmaViewer đã khóa phiên bản về máy này, áp các bản vá và build ra tệp chạy tại chỗ.",
     ),
-    (
-        "Unity Editor",
-        "Unity Editor",
-    ),
-    (
-        "IL2CPP module",
-        "Module IL2CPP",
-    ),
-    (
-        "VS C++ Build Tools",
-        "C++ Build Tools của VS",
-    ),
-    (
-        "↻ Recheck",
-        "↻ Kiểm tra lại",
-    ),
-    (
-        "Probe the build tools again",
-        "Dò lại bộ công cụ build",
-    ),
-    (
-        "Unity Editor path",
-        "Đường dẫn Unity Editor",
-    ),
+    ("Unity Editor", "Unity Editor"),
+    ("IL2CPP module", "Module IL2CPP"),
+    ("VS C++ Build Tools", "C++ Build Tools của VS"),
+    ("↻ Recheck", "↻ Kiểm tra lại"),
+    ("Probe the build tools again", "Dò lại bộ công cụ build"),
+    ("Unity Editor path", "Đường dẫn Unity Editor"),
     (
         "Auto-detected from Unity Hub; set it only when detection misses your editor.",
         "Tự dò qua Unity Hub; chỉ đặt khi không tìm thấy bản Unity của bạn.",
     ),
-    (
-        "Select Unity.exe",
-        "Chọn tệp Unity.exe",
-    ),
+    ("Select Unity.exe", "Chọn tệp Unity.exe"),
     (
         "Clear the override and detect the editor again",
         "Xóa đường dẫn ghi đè và dò lại editor",
     ),
-    (
-        "Looking for the build tools…",
-        "Đang tìm bộ công cụ build…",
-    ),
+    ("Looking for the build tools…", "Đang tìm bộ công cụ build…"),
     (
         "⚠ No compatible Unity Editor found",
         "⚠ Không tìm thấy Unity Editor tương thích",
     ),
-    (
-        "Setup workspace",
-        "Thư mục làm việc",
-    ),
+    ("Setup workspace", "Thư mục làm việc"),
     (
         "Where the add-on, the pinned UmaViewer source, the patched project and the build output are stored.",
         "Nơi lưu bộ add-on, mã nguồn UmaViewer đã khóa, dự án đã vá và thư mục build.",
     ),
-    (
-        "Select the workspace folder",
-        "Chọn thư mục làm việc",
-    ),
-    (
-        "{} · {} free",
-        "{} · còn trống {}",
-    ),
-    (
-        "Not measured",
-        "Chưa đo được",
-    ),
+    ("Select the workspace folder", "Chọn thư mục làm việc"),
+    ("{} · {} free", "{} · còn trống {}"),
+    ("Not measured", "Chưa đo được"),
     (
         "UmaYuLive.exe looks complete.",
         "UmaYuLive.exe có vẻ đã đầy đủ.",
@@ -7995,10 +8296,7 @@ const VI: &[(&str, &str)] = &[
         "UmaYuLive.exe is missing {} — build again.",
         "UmaYuLive.exe thiếu {} — hãy build lại.",
     ),
-    (
-        "1. Install the build tools",
-        "1. Cài bộ công cụ build",
-    ),
+    ("1. Install the build tools", "1. Cài bộ công cụ build"),
     (
         "Install Unity 2022.3.62f3 (or 2022.3.62f1) through Unity Hub with the Windows Build Support (IL2CPP) module, and Visual Studio 2022 with Desktop development with C++.",
         "Cài Unity 2022.3.62f3 (hoặc 2022.3.62f1) qua Unity Hub kèm module Windows Build Support (IL2CPP), và Visual Studio 2022 với Desktop development with C++.",
@@ -8027,26 +8325,17 @@ const VI: &[(&str, &str)] = &[
         "Point the Unity Live executable above at the built file with 📁 Browse…, then press 🔌 Test connection.",
         "Trỏ ô Unity Live executable ở trên vào tệp vừa build bằng 📁 Browse…, rồi bấm 🔌 Test connection.",
     ),
-    (
-        "Why commit 07f82e9f",
-        "Vì sao phải dùng commit 07f82e9f",
-    ),
+    ("Why commit 07f82e9f", "Vì sao phải dùng commit 07f82e9f"),
     (
         "The 64 patches are written against UmaViewer commit 07f82e9f (2026-07-18). Newer UmaViewer revisions changed the files those patches edit, so the setup stops on a SHA-256 mismatch instead of leaving a half-patched project.",
         "64 bản vá được viết cho UmaViewer commit 07f82e9f (2026-07-18). Các bản UmaViewer mới hơn đã đổi đúng những tệp mà bản vá sửa, nên bộ cài dừng ở lỗi lệch SHA-256 thay vì để lại một dự án vá dở.",
     ),
-    (
-        "Antivirus note",
-        "Lưu ý về phần mềm diệt virus",
-    ),
+    ("Antivirus note", "Lưu ý về phần mềm diệt virus"),
     (
         "Some antivirus products flag Assets/Plugins/CySpringPlugin.dll from UmaViewer 07f82e9f. It is upstream's legacy physics DLL, not UmaYu code: if the setup says the file is missing, add an exclusion for the build folder and run it again.",
         "Một số phần mềm diệt virus gắn cờ tệp Assets/Plugins/CySpringPlugin.dll của UmaViewer 07f82e9f. Đó là DLL vật lý cũ của upstream, không phải mã của UmaYu: nếu bộ cài báo thiếu tệp này, hãy thêm loại trừ cho thư mục build rồi chạy lại.",
     ),
-    (
-        "Default build location: {}",
-        "Vị trí build mặc định: {}",
-    ),
+    ("Default build location: {}", "Vị trí build mặc định: {}"),
     (
         "⚙ Open Setup & Auto-Build in Settings",
         "⚙ Mở phần thiết lập & auto-build trong Cài đặt",
@@ -8065,10 +8354,7 @@ const VI: &[(&str, &str)] = &[
         "Downloads the add-on kit and the pinned UmaViewer source, verifies every patch, installs the add-on and builds UmaYuLive.exe in the workspace. If a step fails, the manual route below still works.",
         "Tải bộ add-on và mã nguồn UmaViewer đã khóa, kiểm tra từng bản vá, cài các tệp add-on rồi build UmaYuLive.exe trong thư mục làm việc. Nếu một bước thất bại, cách làm thủ công bên dưới vẫn dùng được.",
     ),
-    (
-        "⬇ Auto-download, Patch & Build",
-        "⬇ Tự tải, vá & build",
-    ),
+    ("⬇ Auto-download, Patch & Build", "⬇ Tự tải, vá & build"),
     (
         "Download, patch and compile UmaYuLive.exe with Unity in batch mode",
         "Tải, vá và biên dịch UmaYuLive.exe bằng Unity ở chế độ batch",
@@ -8123,7 +8409,10 @@ const VI: &[(&str, &str)] = &[
         "Unity project ready in {} — build it in Unity, or select an existing UmaYuLive.exe below.",
         "Dự án Unity đã sẵn sàng trong {} — hãy build trong Unity, hoặc chọn một UmaYuLive.exe có sẵn bên dưới.",
     ),
-    ("Automatic setup failed: {}", "Thiết lập tự động thất bại: {}"),
+    (
+        "Automatic setup failed: {}",
+        "Thiết lập tự động thất bại: {}",
+    ),
     ("⚠ Setup failed: {}", "⚠ Thiết lập thất bại: {}"),
     (
         "The manual route below is unaffected: build with the kit, or point Unity Live executable at an existing UmaYuLive.exe.",
@@ -8181,12 +8470,18 @@ const VI: &[(&str, &str)] = &[
         "the downloaded archive could not be read: {}",
         "Không đọc được tệp nén đã tải: {}",
     ),
-    ("the add-on kit is not usable: {}", "Bộ add-on không dùng được: {}"),
+    (
+        "the add-on kit is not usable: {}",
+        "Bộ add-on không dùng được: {}",
+    ),
     (
         "the kit names another upstream than the pinned UmaViewer: {}",
         "Bộ kit trỏ tới upstream khác UmaViewer đã khóa: {}",
     ),
-    ("refused an unsafe path: {}", "Từ chối đường dẫn không an toàn: {}"),
+    (
+        "refused an unsafe path: {}",
+        "Từ chối đường dẫn không an toàn: {}",
+    ),
     (
         "{} disappeared right after extraction: an antivirus quarantined it. Add an exclusion for the workspace folder and run again — the file comes from UmaViewer 07f82e9f, not from UmaYu.",
         "{} biến mất ngay sau khi giải nén: phần mềm diệt virus đã cách ly tệp này. Hãy thêm loại trừ cho thư mục làm việc rồi chạy lại — tệp này thuộc UmaViewer 07f82e9f, không phải của UmaYu.",
@@ -8212,7 +8507,10 @@ const VI: &[(&str, &str)] = &[
         "Build Unity thất bại (mã thoát {})",
     ),
     ("the Unity build was terminated", "Build Unity bị dừng"),
-    ("{} was written without {} — build again", "{} được tạo ra nhưng thiếu {} — hãy build lại"),
+    (
+        "{} was written without {} — build again",
+        "{} được tạo ra nhưng thiếu {} — hãy build lại",
+    ),
     (
         "{} matches neither the pinned UmaViewer source nor the patched result — delete the workspace project folder and run again",
         "{} không khớp cả mã nguồn UmaViewer đã khóa lẫn kết quả đã vá — hãy xóa thư mục project trong workspace rồi chạy lại",
@@ -8231,9 +8529,3061 @@ const VI: &[(&str, &str)] = &[
         "The UmaYu icon in the Windows system tray: quick playback controls, and closing the window can hide the app instead of quitting.",
         "Biểu tượng UmaYu trong khay hệ thống Windows: điều khiển phát nhanh, và đóng cửa sổ có thể ẩn app thay vì thoát.",
     ),
-    ("Live DevTools (developer)", "Live DevTools (nhà phát triển)"),
+    (
+        "Live DevTools (developer)",
+        "Live DevTools (nhà phát triển)",
+    ),
     (
         "Developer tool popup for inspecting and overriding the Live 3D stage at runtime; hidden by default.",
         "Cửa sổ công cụ nhà phát triển để xem và ghi đè sân khấu Live 3D khi đang chạy; mặc định ẩn.",
+    ),
+    // Settings → About: the unofficial UmaYuChi plug-in gate (`plugin_gate.rs`).
+    (
+        "TEST (unofficial plug-in)",
+        "TEST (plug-in không chính thức)",
+    ),
+    (
+        "Access to the unofficial UmaYuChi companion. Turn TEST on, then press the arrow-key pass while this window holds the keyboard.",
+        "Quyền truy cập companion UmaYuChi không chính thức. Bật TEST, rồi bấm chuỗi phím mũi tên khi cửa sổ này đang giữ bàn phím.",
+    ),
+    ("TEST", "TEST"),
+    (
+        "Off keeps the plug-in locked and forgets the pass; On waits for the arrow-key pass in this window.",
+        "Off giữ plug-in bị khoá và quên chuỗi phím; On chờ chuỗi phím mũi tên ngay trong cửa sổ này.",
+    ),
+    ("UmaYuChi stays locked", "UmaYuChi tiếp tục bị khoá"),
+    ("Wait for the arrow-key pass", "Chờ chuỗi phím mũi tên"),
+    (
+        "TEST is off: UmaYuChi is locked again and the pass is forgotten.",
+        "TEST đã tắt: UmaYuChi bị khoá lại và chuỗi phím bị xoá.",
+    ),
+    ("TEST enabled", "Đã bật TEST"),
+    ("Locked", "Đang khoá"),
+    ("Arrow-key pass: {} of 8", "Chuỗi phím mũi tên: {} trên 8"),
+    ("Open UmaYuChi", "Mở UmaYuChi"),
+    ("UmaYuChi is starting.", "UmaYuChi đang khởi động."),
+    (
+        "UmaYuChi.exe was not found beside UmaYu. Place UmaYuChi.exe and umayuchi_core.dll in UmaYu's folder, or choose UmaYuChi.exe in Settings → About.",
+        "Không tìm thấy UmaYuChi.exe cạnh UmaYu. Hãy đặt UmaYuChi.exe và umayuchi_core.dll vào cùng thư mục với UmaYu, hoặc chọn UmaYuChi.exe trong Cài đặt → Giới thiệu.",
+    ),
+    (
+        "The saved UmaYuChi.exe path is not a local .exe path: {}",
+        "Đường dẫn UmaYuChi.exe đã lưu không phải đường dẫn .exe cục bộ: {}",
+    ),
+    (
+        "The saved UmaYuChi.exe path goes through a shortcut or junction: {}",
+        "Đường dẫn UmaYuChi.exe đã lưu đi qua shortcut hoặc junction: {}",
+    ),
+    (
+        "The saved UmaYuChi.exe file was not found: {}",
+        "Không tìm thấy file UmaYuChi.exe đã lưu: {}",
+    ),
+    ("UmaYuChi.exe location", "Vị trí UmaYuChi.exe"),
+    (
+        "Where UmaYuChi.exe is looked for. Leave empty to use the copy beside UmaYu.",
+        "Nơi tìm UmaYuChi.exe. Để trống để dùng bản sao cạnh UmaYu.",
+    ),
+    ("Beside UmaYu", "Cạnh UmaYu"),
+    ("Not found", "Không tìm thấy"),
+    ("Choose…", "Chọn…"),
+    ("Select UmaYuChi.exe", "Chọn UmaYuChi.exe"),
+    ("Use beside UmaYu", "Dùng bản cạnh UmaYu"),
+    (
+        "Clear the saved path and use the copy beside UmaYu",
+        "Xoá đường dẫn đã lưu và dùng bản sao cạnh UmaYu",
+    ),
+    ("Saved path is valid.", "Đường dẫn đã lưu hợp lệ."),
+    (
+        "Using the copy beside UmaYu.",
+        "Đang dùng bản sao cạnh UmaYu.",
+    ),
+    (
+        "Using the UMAYUCHI_EXE development override.",
+        "Đang dùng biến môi trường phát triển UMAYUCHI_EXE.",
+    ),
+    (
+        "No UmaYuChi.exe found beside UmaYu.",
+        "Không thấy UmaYuChi.exe cạnh UmaYu.",
+    ),
+    (
+        "UmaYuChi could not start: {}",
+        "Không khởi động được UmaYuChi: {}",
+    ),
+    (
+        "The pass matched, but the unlock token could not be written to settings.json.",
+        "Chuỗi phím đã đúng, nhưng không ghi được token mở khoá vào settings.json.",
+    ),
+    (
+        "The TEST switch could not be written to settings.json, so nothing changed.",
+        "Không ghi được công tắc TEST vào settings.json nên không có gì thay đổi.",
+    ),
+    (
+        "TEST is off in this window, but the unlock token could not be removed from settings.json.",
+        "TEST đã tắt trong cửa sổ này, nhưng không xoá được token mở khoá khỏi settings.json.",
+    ),
+    (
+        "Turn TEST on and enter the arrow-key pass before opening UmaYuChi.",
+        "Hãy bật TEST và nhập chuỗi phím mũi tên trước khi mở UmaYuChi.",
+    ),
+    // Ask: watchdog banners, recovery actions and grounding checks.
+    (
+        "Race simulations and approval cards pause this timer.",
+        "Mô phỏng đua và thẻ phê duyệt sẽ tạm dừng đồng hồ đếm này.",
+    ),
+    (
+        "⌛ Still waiting after {}s — no response yet.",
+        "⌛ Vẫn đang chờ sau {} giây — chưa có phản hồi.",
+    ),
+    (
+        "⏱ No response for {}s: the request was cancelled and retried once automatically.",
+        "⏱ Không có phản hồi trong {} giây: yêu cầu đã bị huỷ và tự động thử lại một lần.",
+    ),
+    (
+        "⏱ No response for {}s: the request was cancelled. Partial output is kept.",
+        "⏱ Không có phản hồi trong {} giây: yêu cầu đã bị huỷ. Phần output dở dang được giữ lại.",
+    ),
+    ("sentences", "các câu"),
+    ("lines", "các dòng"),
+    ("a repeating pattern", "một chu kỳ lặp lại"),
+    (
+        "🔁 The answer started repeating {}; it was stopped and trimmed.",
+        "🔁 Câu trả lời đã bắt đầu lặp lại {} nên đã bị dừng và cắt bỏ phần lặp.",
+    ),
+    (
+        "🔁 Blocked an identical repeated '{}' tool call ({} times). The assistant was told to use the result it already has.",
+        "🔁 Đã chặn lệnh gọi tool '{}' lặp lại y hệt ({} lần). Trợ lý đã được nhắc dùng kết quả nó đã có.",
+    ),
+    (
+        "🔁 Blocked a repeatedly failing '{}' tool call ({} failures in a row). The assistant was told to use the error and try another approach.",
+        "🔁 Đã chặn lệnh gọi tool '{}' lặp lại lỗi ({} lần liên tiếp). Trợ lý đã được nhắc đọc lỗi và thử cách khác.",
+    ),
+    (
+        "🛑 Stopped after repeated identical '{}' tool calls ({} times).",
+        "🛑 Đã dừng sau khi lệnh gọi tool '{}' lặp lại y hệt ({} lần).",
+    ),
+    (
+        "🛑 Stopped after repeated failing '{}' tool calls ({} failures in a row).",
+        "🛑 Đã dừng sau khi lệnh gọi tool '{}' lặp lại lỗi ({} lần liên tiếp).",
+    ),
+    (
+        "• It claims a simulation result, but no simulation tool ran in this question.",
+        "• Câu trả lời nhận là có kết quả mô phỏng, nhưng không có tool mô phỏng nào chạy trong câu hỏi này.",
+    ),
+    (
+        "• It cites IDs that are not in the game data: {}",
+        "• Câu trả lời nhắc tới các ID không có trong dữ liệu game: {}",
+    ),
+    (
+        "• It was cut off by the length limit.",
+        "• Câu trả lời bị cắt vì chạm giới hạn độ dài.",
+    ),
+    (
+        "• It ended without an answer after using tools.",
+        "• Câu trả lời kết thúc mà không có nội dung sau khi dùng tool.",
+    ),
+    (
+        "🔎 Check this answer with tools:",
+        "🔎 Hãy kiểm tra câu trả lời này bằng tool:",
+    ),
+    ("⚠ Request failed:", "⚠ Yêu cầu thất bại:"),
+    ("Error", "Lỗi"),
+    ("↻ Retry", "↻ Thử lại"),
+    ("▶ Continue cleanly", "▶ Tiếp tục sạch"),
+    ("🔍 Verify with tools", "🔍 Kiểm chứng bằng tool"),
+    (
+        "Continue from where you stopped. Do not repeat anything you already wrote.",
+        "Tiếp tục từ chỗ bạn đã dừng. Đừng lặp lại bất cứ điều gì bạn đã viết.",
+    ),
+    (
+        "Verify your previous answer with the tools: check every numeric ID against the game data, and run the relevant simulation before keeping any simulation claim. Correct anything that is not grounded.",
+        "Hãy kiểm chứng câu trả lời trước bằng tool: đối chiếu mọi ID số với dữ liệu game, và chạy mô phỏng liên quan trước khi giữ lại khẳng định mô phỏng nào. Sửa mọi nội dung không có căn cứ.",
+    ),
+    (
+        "Blocked an identical repeated '{}' tool call ({} times).",
+        "Đã chặn lệnh gọi tool '{}' lặp lại y hệt ({} lần).",
+    ),
+    (
+        "Stopped after repeated identical '{}' tool calls ({} times).",
+        "Đã dừng sau khi lệnh gọi tool '{}' lặp lại y hệt ({} lần).",
+    ),
+    (
+        "Blocked a repeatedly failing '{}' tool call ({} failures in a row).",
+        "Đã chặn lệnh gọi tool '{}' lặp lại lỗi ({} lần liên tiếp).",
+    ),
+    (
+        "Stopped after repeated '{}' tool failures ({} in a row).",
+        "Đã dừng sau khi tool '{}' lỗi lặp lại ({} lần liên tiếp).",
+    ),
+    (
+        "Stopped by the watchdog because the turn was repeating tool calls.",
+        "Đã dừng bởi watchdog vì lượt trả lời đang lặp lại lệnh gọi tool.",
+    ),
+    ("Attach files", "Đính kèm tệp"),
+    ("Supported files", "Tệp được hỗ trợ"),
+    (
+        "You can attach at most {} files.",
+        "Bạn chỉ có thể đính kèm tối đa {} tệp.",
+    ),
+    (
+        "{} is a link or reparse point; attach the real file instead.",
+        "{} là liên kết hoặc điểm reparse; hãy đính kèm tệp thật thay thế.",
+    ),
+    ("{} could not be read: {}", "Không thể đọc {}: {}"),
+    ("{} is not a file.", "{} không phải là tệp."),
+    (
+        "{}: this file type is not supported.",
+        "{}: loại tệp này không được hỗ trợ.",
+    ),
+    (
+        "{}: this model does not accept {} files.",
+        "{}: model này không nhận tệp {}.",
+    ),
+    ("{} is empty.", "{} trống."),
+    (
+        "{} is too large ({}); the {} limit is {}.",
+        "{} quá lớn ({}); giới hạn cho {} là {}.",
+    ),
+    (
+        "Attachments would exceed the {} total limit.",
+        "Tệp đính kèm sẽ vượt quá giới hạn tổng {}.",
+    ),
+    (
+        "{} could not be read as an image.",
+        "Không thể đọc {} như ảnh.",
+    ),
+    (
+        "{} is not a valid PDF file.",
+        "{} không phải tệp PDF hợp lệ.",
+    ),
+    (
+        "{} is not valid UTF-8 text.",
+        "{} không phải văn bản UTF-8 hợp lệ.",
+    ),
+    (
+        "{} can't be sent to this model.",
+        "Không thể gửi {} tới model này.",
+    ),
+    (
+        "Images, video and documents (PDF, text)",
+        "Hình ảnh, video và tài liệu (PDF, văn bản)",
+    ),
+    (
+        "Images and documents (PDF, text)",
+        "Hình ảnh và tài liệu (PDF, văn bản)",
+    ),
+    ("Images and text documents", "Hình ảnh và tài liệu văn bản"),
+    ("Text only", "Chỉ văn bản"),
+    ("Image", "Hình ảnh"),
+    ("Video", "Video"),
+    ("Document", "Tài liệu"),
+    (
+        "Removed {} attachment(s) the selected model cannot accept.",
+        "Đã gỡ {} tệp đính kèm mà model đang chọn không nhận.",
+    ),
+    ("Remove attachment", "Gỡ tệp đính kèm"),
+    (
+        "Attach images, videos or documents",
+        "Đính kèm hình ảnh, video hoặc tài liệu",
+    ),
+    ("{}: {} — accepts {}", "{}: {} — nhận {}"),
+    ("{}: {} — text only", "{}: {} — chỉ văn bản"),
+    (
+        "Start a new chat (on the Ask tab)",
+        "Bắt đầu cuộc trò chuyện mới (trên tab Ask)",
+    ),
+    ("✨ + New chat", "✨ + Cuộc trò chuyện mới"),
+    (
+        "Start a new chat (Ctrl+N)",
+        "Bắt đầu cuộc trò chuyện mới (Ctrl+N)",
+    ),
+    ("New chat", "Cuộc trò chuyện mới"),
+    ("Message history", "Lịch sử tin nhắn"),
+    (
+        "No saved chats yet. Answers are saved here automatically.",
+        "Chưa có trò chuyện nào được lưu. Câu trả lời sẽ tự động được lưu tại đây.",
+    ),
+    ("Filter chats", "Lọc trò chuyện"),
+    (
+        "No chats match the filter.",
+        "Không có trò chuyện nào khớp bộ lọc.",
+    ),
+    ("just now", "vừa xong"),
+    ("{}m ago", "{} phút trước"),
+    ("{}h ago", "{} giờ trước"),
+    ("{}d ago", "{} ngày trước"),
+    ("Delete this chat", "Xóa trò chuyện này"),
+    (
+        "Could not save chat history: {}",
+        "Không thể lưu lịch sử trò chuyện: {}",
+    ),
+    ("Could not load that chat.", "Không thể tải trò chuyện đó."),
+    (
+        "Loaded from chat history. This local backend starts a fresh session.",
+        "Đã tải từ lịch sử trò chuyện. Backend cục bộ này bắt đầu một phiên mới.",
+    ),
+    ("💬 Chat history", "💬 Lịch sử trò chuyện"),
+    (
+        "Saved chats are kept on this PC in %APPDATA%\\UmaYu\\chat_history with owner-only permissions; no API keys or raw media are stored.",
+        "Trò chuyện đã lưu được giữ trên máy này trong %APPDATA%\\UmaYu\\chat_history với quyền chỉ chủ máy; không lưu API key hay media gốc.",
+    ),
+    ("Maximum saved chats", "Số trò chuyện đã lưu tối đa"),
+    (
+        "Oldest chats are removed automatically when the limit is reached.",
+        "Trò chuyện cũ nhất sẽ tự động bị xóa khi đạt giới hạn.",
+    ),
+    (
+        "🗑 Clear all chat history",
+        "🗑 Xóa toàn bộ lịch sử trò chuyện",
+    ),
+    (
+        "Delete every saved chat? This cannot be undone.",
+        "Xóa mọi trò chuyện đã lưu? Không thể hoàn tác.",
+    ),
+    ("⚠ Clear all", "⚠ Xóa tất cả"),
+    // Phase 8 - Beta AI Chat UI
+    ("🧪 Beta AI Chat Interface", "🧪 Giao diện Beta AI Chat"),
+    ("🧪 Beta AI Chat UI", "🧪 Giao diện Beta AI Chat"),
+    (
+        "A modern Prompt Bond-inspired chat layout with an ambient backdrop, collapsible history rail, structured tool work rows and a floating glass composer. It is the default Ask layout; uncheck below to use the Classic layout. Switching is instant and keeps your conversation.",
+        "Bố cục trò chuyện lấy cảm hứng Prompt Bond hiện đại với nền ambient, thanh lịch sử thu gọn, dòng công việc công cụ có cấu trúc và hộp soạn thảo kính nổi. Đây là bố cục mặc định của tab Hỏi đáp; bỏ chọn bên dưới để dùng bố cục Classic. Chuyển ngay lập tức và giữ nguyên cuộc trò chuyện.",
+    ),
+    (
+        "Beta AI Chat UI is the default. Switch back to Classic UI in Settings → AI assistant.",
+        "Beta AI Chat UI là mặc định. Chuyển lại Classic UI trong Cài đặt → Trợ lý AI.",
+    ),
+    (
+        "The Beta AI Chat interface is now the default Ask layout, with an ambient backdrop, collapsible history sidebar, structured tool rows and a floating composer. It is still in Beta and may change.",
+        "Giao diện Beta AI Chat giờ là bố cục mặc định của tab Hỏi đáp, với nền ambient, thanh bên lịch sử thu gọn, dòng công cụ có cấu trúc và hộp soạn thảo nổi. Giao diện vẫn đang ở Beta và có thể thay đổi.",
+    ),
+    (
+        "To return to the Classic UI anytime:",
+        "Để quay lại Classic UI bất cứ lúc nào:",
+    ),
+    (
+        "Settings → AI assistant → Beta AI Chat Interface, then uncheck “Use the Beta AI Chat UI on the Ask tab”. Switching is instant and keeps your conversation.",
+        "Cài đặt → Trợ lý AI → Giao diện Beta AI Chat, sau đó bỏ chọn “Dùng giao diện Beta AI Chat trên tab Hỏi đáp”. Chuyển ngay lập tức và giữ nguyên cuộc trò chuyện.",
+    ),
+    ("Got it, keep Beta UI", "Đã hiểu, giữ Beta UI"),
+    ("Switch to Classic UI", "Chuyển sang Classic UI"),
+    ("⚙ Open AI settings", "⚙ Mở cài đặt AI"),
+    (
+        "Switched to the Classic Ask UI. Re-enable Beta UI in Settings → AI assistant.",
+        "Đã chuyển sang Classic Ask UI. Bật lại Beta UI trong Cài đặt → Trợ lý AI.",
+    ),
+    (
+        "Use the Beta AI Chat UI on the Ask tab",
+        "Dùng giao diện Beta AI Chat trên tab Hỏi đáp",
+    ),
+    (
+        "Animate the ambient backdrop (pause to save CPU/GPU)",
+        "Chuyển động nền ambient (tạm dừng để tiết kiệm CPU/GPU)",
+    ),
+    (
+        "Change model or backend in Settings → AI assistant",
+        "Đổi model hoặc backend trong Cài đặt → Trợ lý AI",
+    ),
+    ("Pause motion", "Tạm dừng chuyển động"),
+    ("Play motion", "Tiếp tục chuyển động"),
+    (
+        "Pause or resume the gentle ambient backdrop motion",
+        "Tạm dừng hoặc tiếp tục chuyển động nền ambient nhẹ nhàng",
+    ),
+    (
+        "Toggle chat history sidebar",
+        "Bật/tắt thanh bên lịch sử trò chuyện",
+    ),
+    ("{} in · {} out", "{} vào · {} ra"),
+    (
+        "What would you like to plan today?",
+        "Hôm nay bạn muốn lên kế hoạch gì?",
+    ),
+    (
+        "Earlier exchanges ({}) · Show less",
+        "Trao đổi trước đó ({}) · Thu gọn",
+    ),
+    (
+        "Earlier exchanges ({}) · Show all",
+        "Trao đổi trước đó ({}) · Hiện tất cả",
+    ),
+    ("Copy answer", "Sao chép câu trả lời"),
+    ("Result", "Kết quả"),
+    ("Approval", "Phê duyệt"),
+    ("Watchdog", "Giám sát"),
+    // Card gallery.
+    ("Card gallery", "Ảnh thẻ"),
+    (
+        "Browse all the latest support card artwork in the game with instant name search.",
+        "Xem toàn bộ ảnh support card mới nhất trong game, tìm theo tên tức thì.",
+    ),
+    (
+        "Browse every support card in the game, newest first, with instant search.",
+        "Duyệt toàn bộ ảnh support card trong game, mới nhất trước, kèm tìm kiếm tức thì.",
+    ),
+    (
+        "🔍 Search card, uma, ID or skill hint (Ctrl+F)",
+        "🔍 Tìm thẻ, uma, ID hoặc gợi ý skill (Ctrl+F)",
+    ),
+    ("✖ Clear", "✖ Xóa"),
+    ("✖ Close", "✖ Đóng"),
+    ("Source", "Nguồn"),
+    ("Global DB", "Global DB"),
+    ("Local Global", "Local Global"),
+    ("Local JP", "Local JP"),
+    ("Oldest first", "Cũ nhất trước"),
+    ("Name (A–Z)", "Tên (A–Z)"),
+    ("Rarity (high to low)", "Độ hiếm (cao đến thấp)"),
+    ("ID (high to low)", "ID (cao đến thấp)"),
+    (
+        "Only cards you have on your account",
+        "Chỉ những thẻ bạn sở hữu trong tài khoản",
+    ),
+    ("Include upcoming", "Gồm thẻ sắp ra"),
+    (
+        "Show cards uma.guide lists ahead of their Global release",
+        "Hiện các thẻ uma.guide liệt kê trước ngày ra bản Global",
+    ),
+    (
+        "Loading local game catalog…",
+        "Đang nạp danh mục game cục bộ…",
+    ),
+    ("Try again", "Thử lại"),
+    (
+        "Local catalog worker stopped.",
+        "Tiến trình nạp danh mục game cục bộ đã dừng.",
+    ),
+    (
+        "No local game folder configured in Settings → Game audio.",
+        "Chưa thiết lập thư mục game cục bộ trong Cài đặt → Âm thanh game.",
+    ),
+    ("Showing {} of {} cards", "Hiển thị {} / {} thẻ"),
+    ("Downloaded {} / {}", "Đã tải {} / {}"),
+    ("Downloading {}…", "Đang tải {}…"),
+    ("🔄 Fetch missing art", "🔄 Tải ảnh còn thiếu"),
+    (
+        "Download every missing card picture from uma.guide",
+        "Tải toàn bộ ảnh thẻ còn thiếu từ uma.guide",
+    ),
+    (
+        "Every card picture is already downloaded.",
+        "Mọi ảnh thẻ đã được tải về.",
+    ),
+    (
+        "Downloading missing card pictures in the background…",
+        "Đang tải các ảnh thẻ còn thiếu ở chế độ nền…",
+    ),
+    (
+        "Local game catalog: {} cards",
+        "Danh mục game cục bộ: {} thẻ",
+    ),
+    ("LB{}", "LB{}"),
+    ("Owned · LB{}", "Đã có · LB{}"),
+    (
+        "{} {} [{}]\n{} · released {}\n{}\nClick for the full preview",
+        "{} {} [{}]\n{} · phát hành {}\n{}\nBấm để xem bản xem trước đầy đủ",
+    ),
+    ("Card preview", "Xem trước thẻ"),
+    ("Owned · LB{} · Lv {}", "Đã có · LB{} · Lv {}"),
+    ("Card ID {}", "ID thẻ {}"),
+    ("📋 Copy card name", "📋 Sao chép tên thẻ"),
+    ("➕ Add / Edit in Roster", "➕ Thêm / Sửa trong roster"),
+    (
+        "Open the Add cards dialog with this card preselected",
+        "Mở hộp thoại Thêm thẻ với thẻ này được chọn sẵn",
+    ),
+    (
+        "This card isn't in the Global knowledge base yet",
+        "Thẻ này chưa có trong dữ liệu Global",
+    ),
+    ("🃏 View in Support Cards", "🃏 Xem trong Support cards"),
+    ("Previous card (←)", "Thẻ trước (←)"),
+    ("Next card (→)", "Thẻ sau (→)"),
+    ("Copied card name.", "Đã sao chép tên thẻ."),
+    (
+        "Switch tabs: Home, Collection, Card gallery, Career, Ask, Music, Live",
+        "Chuyển tab: Trang chủ, Bộ sưu tập, Ảnh thẻ, Career, Hỏi đáp, Music, Live",
+    ),
+    (
+        "Switch tabs: Home, Collection, Card gallery, Career, Ask, Music",
+        "Chuyển tab: Trang chủ, Bộ sưu tập, Ảnh thẻ, Career, Hỏi đáp, Music",
+    ),
+    (
+        "Switch tabs: Home, Collection, Card gallery, Career, Ask, Live",
+        "Chuyển tab: Trang chủ, Bộ sưu tập, Ảnh thẻ, Career, Hỏi đáp, Live",
+    ),
+    (
+        "Switch tabs: Home, Collection, Card gallery, Career, Ask",
+        "Chuyển tab: Trang chủ, Bộ sưu tập, Ảnh thẻ, Career, Hỏi đáp",
+    ),
+    ("🖼 Card gallery", "🖼 Ảnh thẻ"),
+    (
+        "Show or hide the Card gallery tab",
+        "Hiện hoặc ẩn tab Ảnh thẻ",
+    ),
+    ("the Card gallery", "Ảnh thẻ"),
+    ("Open Card gallery", "Mở Ảnh thẻ"),
+    // Google Gemini API model catalog (Phase 4).
+    ("Active", "Đang hoạt động"),
+    ("Preview", "Xem trước"),
+    ("Deprecated", "Đã lỗi thời"),
+    ("Retired", "Đã ngừng"),
+    ("Specialized", "Chuyên dụng"),
+    ("Deprecated → {}", "Lỗi thời → {}"),
+    ("Specialized · {}", "Chuyên dụng · {}"),
+    ("Live from your key", "Từ key của bạn"),
+    ("Live API", "Live API"),
+    ("Decisions API", "Decisions API"),
+    ("Audio", "Âm thanh"),
+    ("TTS", "TTS"),
+    ("Embeddings", "Embeddings"),
+    ("Computer use", "Điều khiển máy tính"),
+    ("Other API", "API khác"),
+    ("Gemini 4 & Helium", "Gemini 4 & Helium"),
+    ("Gemini 4", "Gemini 4"),
+    ("Gemini 3", "Gemini 3"),
+    ("Gemini 2.5", "Gemini 2.5"),
+    ("Gemini 2.0 (legacy)", "Gemini 2.0 (cũ)"),
+    ("Gemini 1.x (legacy)", "Gemini 1.x (cũ)"),
+    (
+        "⚠ This model is deprecated (since {}).",
+        "⚠ Model này đã lỗi thời (từ {}).",
+    ),
+    (
+        "Google automatically routes requests to {}.",
+        "Google tự động chuyển request sang {}.",
+    ),
+    (
+        "Google recommends switching to {}.",
+        "Google khuyên chuyển sang {}.",
+    ),
+    ("Switch to {}", "Chuyển sang {}"),
+    (
+        "⛔ This model was shut down in {} and no longer works on the Google API (HTTP 404).",
+        "⛔ Model này đã ngừng hoạt động từ {} và không còn dùng được trên Google API (HTTP 404).",
+    ),
+    (
+        "{} was shut down in {} and no longer works on the Google API (HTTP 404). Switch to {} in Settings → AI assistant.",
+        "{} đã ngừng hoạt động từ {} và không còn dùng được trên Google API (HTTP 404). Chuyển sang {} trong Cài đặt → Trợ lý AI.",
+    ),
+    (
+        "All Google Gemini API models",
+        "Tất cả model Google Gemini API",
+    ),
+    (
+        "Synced with your API key ({} models)",
+        "Đã đồng bộ với key của bạn ({} model)",
+    ),
+    (
+        "Showing Dec 20, 2026 reference list — verify your key to sync live availability",
+        "Đang hiện danh mục tham chiếu 20/12/2026 — kiểm tra key để đồng bộ tình trạng thực tế",
+    ),
+    ("🔍 Search model name or ID", "🔍 Tìm tên model hoặc ID"),
+    (
+        "No models match the search or filter.",
+        "Không có model nào khớp tìm kiếm hoặc bộ lọc.",
+    ),
+    (
+        "Context: {} in · {} out tokens",
+        "Ngữ cảnh: {} vào · {} ra token",
+    ),
+    ("Context: {} input tokens", "Ngữ cảnh: {} token vào"),
+    (
+        "Deprecated since {} · auto-routes to {}",
+        "Lỗi thời từ {} · tự động chuyển sang {}",
+    ),
+    (
+        "Deprecated since {} · replacement: {}",
+        "Lỗi thời từ {} · thay thế: {}",
+    ),
+    ("Shut down {} · use {}", "Ngừng hoạt động {} · dùng {}"),
+    ("Non-chat API: {}", "API không phải chat: {}"),
+    // Phase 3: Limit Break ("hột" / 0LB–MLB) & Umamusume Stars/Potential preview
+    (
+        "Click a diamond to set limit break (0LB–MLB)",
+        "Nhấn vào viên kim cương để chọn Limit Break (0LB–MLB)",
+    ),
+    ("Unowned", "Chưa sở hữu"),
+    (
+        "Click the diamonds on this card to preview What-If LB.",
+        "Nhấn các viên kim cương trên thẻ này để xem thử What-If LB.",
+    ),
+    (
+        "Borrowed from a friend · {} · Lv {}",
+        "Mượn từ bạn bè · {} · Lv {}",
+    ),
+    ("Owned · {} · Lv {}", "Đã sở hữu · {} · Lv {}"),
+    ("Not owned · {} · Lv {}", "Chưa sở hữu · {} · Lv {}"),
+    (
+        "Unique effect (Lv {}+): {}",
+        "Hiệu ứng riêng (từ Lv {}): {}",
+    ),
+    (
+        "Unique effect locked until Lv {}",
+        "Hiệu ứng riêng khóa đến Lv {}",
+    ),
+    ("Preview LB", "Xem thử LB"),
+    (
+        "Return to your owned LB and level",
+        "Quay về LB và cấp độ bạn đang sở hữu",
+    ),
+    ("Preview {} · Lv {}", "Xem thử {} · Lv {}"),
+    ("{} · Lv {} (MLB Lv {})", "{} · Lv {} (MLB Lv {})"),
+    ("{} · Lv {}", "{} · Lv {}"),
+    (
+        "Limit Break & Support effects",
+        "Limit Break & Hiệu ứng Support",
+    ),
+    ("Lv", "Lv"),
+    ("↺ Reset to owned", "↺ Về mức sở hữu"),
+    ("— (Lv {})", "— (Lv {})"),
+    (
+        "Unique effect active at previewed LB (Lv {}+).",
+        "Hiệu ứng riêng đã mở ở mức LB đang xem thử (từ Lv {}).",
+    ),
+    (
+        "Unique effect is locked at previewed LB (unlocks at Lv {}).",
+        "Hiệu ứng riêng đang khóa ở mức LB xem thử (mở ở Lv {}).",
+    ),
+    (
+        "Preview skills unlocked at this Potential level",
+        "Xem thử các skill mở khóa ở mức Potential này",
+    ),
+    ("Owned · P{}", "Đã sở hữu · P{}"),
+    ("🤝 Friend · {} · Lv {}", "🤝 Bạn bè · {} · Lv {}"),
+    ("(MLB Lv {})", "(MLB Lv {})"),
+    ("Friend LB", "LB thẻ mượn"),
+    ("Unowned LB", "LB chưa sở hữu"),
+    ("↺ Reset LB", "↺ Đặt lại LB"),
+    (
+        "Restore all slots to their original LB and re-evaluate",
+        "Khôi phục LB gốc của mọi ô và đánh giá lại",
+    ),
+    (
+        "umas.json stores default-star base stats; higher star upgrades are not extrapolated.",
+        "umas.json lưu chỉ số gốc ở mức sao mặc định; không tự suy đoán chỉ số khi nâng sao.",
+    ),
+    ("Non-chat API", "API không phải chat"),
+    ("Live on your key", "Có trên key của bạn"),
+    ("Not returned by your key", "Không có trên key của bạn"),
+    ("Selected", "Đang chọn"),
+    ("Use", "Dùng"),
+    ("Unavailable", "Không khả dụng"),
+    ("{} / {}", "{} / {}"),
+    // Phase 3: Card preview skill hint columns, localized skill tooltips and suitable umamusume.
+    ("From skill hint", "Từ skill hint"),
+    ("From card event", "Từ sự kiện card"),
+    ("✔ Benefits", "✔ Có lợi"),
+    ("⚡ Rival debuffs", "⚡ Debuff đối thủ"),
+    ("⚠ Drawbacks / Trade-offs", "⚠ Bất lợi / Đánh đổi"),
+    ("• No self-drawbacks", "• Không có bất lợi cho bản thân"),
+    ("When it triggers", "Khi kích hoạt"),
+    (
+        "Click to open this skill in Collection → Skills",
+        "Bấm để mở skill này trong Bộ sưu tập → Skill",
+    ),
+    ("Duration: {} s per 1000 m", "Thời lượng: {} s mỗi 1000 m"),
+    ("Cooldown: {} s", "Hồi chiêu: {} s"),
+    (
+        "Wit check: activation depends partly on Wit",
+        "Kiểm tra Wit: việc kích hoạt phụ thuộc một phần vào Wit",
+    ),
+    (
+        "Raises Target Speed by {} m/s",
+        "Tăng Target Speed thêm {} m/s",
+    ),
+    (
+        "Lowers own Target Speed by {} m/s",
+        "Giảm Target Speed của bản thân {} m/s",
+    ),
+    (
+        "Slows rivals' Target Speed by {} m/s",
+        "Làm chậm Target Speed của đối thủ {} m/s",
+    ),
+    (
+        "Raises rivals' Target Speed by {} m/s",
+        "Tăng Target Speed cho đối thủ {} m/s",
+    ),
+    (
+        "Raises Acceleration by {} m/s²",
+        "Tăng Acceleration thêm {} m/s²",
+    ),
+    (
+        "Lowers own Acceleration by {} m/s²",
+        "Giảm Acceleration của bản thân {} m/s²",
+    ),
+    (
+        "Lowers rivals' Acceleration by {} m/s²",
+        "Giảm Acceleration của đối thủ {} m/s²",
+    ),
+    (
+        "Raises rivals' Acceleration by {} m/s²",
+        "Tăng Acceleration cho đối thủ {} m/s²",
+    ),
+    ("Restores {}% HP", "Hồi {}% HP"),
+    ("Drains own HP by {}%", "Tiêu hao {}% HP của bản thân"),
+    ("Drains rivals' HP by {}%", "Tiêu hao {}% HP của đối thủ"),
+    ("Restores rivals' HP by {}%", "Hồi {}% HP cho đối thủ"),
+    ("Raises {} by {}", "Tăng {} thêm {}"),
+    ("Lowers own {} by {}", "Giảm {} của bản thân {}"),
+    ("Lowers rivals' {} by {}", "Giảm {} của đối thủ {}"),
+    ("Raises rivals' {} by {}", "Tăng {} cho đối thủ {}"),
+    (
+        "Raises Current Speed by {} m/s",
+        "Tăng Current Speed thêm {} m/s",
+    ),
+    (
+        "Lowers own Current Speed by {} m/s",
+        "Giảm Current Speed của bản thân {} m/s",
+    ),
+    (
+        "Lowers rivals' Current Speed by {} m/s",
+        "Giảm Current Speed của đối thủ {} m/s",
+    ),
+    (
+        "Raises rivals' Current Speed by {} m/s",
+        "Tăng Current Speed cho đối thủ {} m/s",
+    ),
+    (
+        "Raises Current Speed Surge by {} m/s",
+        "Tăng Current Speed Surge thêm {} m/s",
+    ),
+    (
+        "Lowers own Current Speed Surge by {} m/s",
+        "Giảm Current Speed Surge của bản thân {} m/s",
+    ),
+    (
+        "Lowers rivals' Current Speed Surge by {} m/s",
+        "Giảm Current Speed Surge của đối thủ {} m/s",
+    ),
+    (
+        "Raises rivals' Current Speed Surge by {} m/s",
+        "Tăng Current Speed Surge cho đối thủ {} m/s",
+    ),
+    ("Faster lane changes (+{}%)", "Đổi làn nhanh hơn (+{}%)"),
+    (
+        "Slows own lane changes ({}%)",
+        "Giảm tốc độ đổi làn của bản thân ({}%)",
+    ),
+    (
+        "Slows rivals' lane changes ({}%)",
+        "Giảm tốc độ đổi làn của đối thủ ({}%)",
+    ),
+    (
+        "Speeds up rivals' lane changes (+{}%)",
+        "Tăng tốc độ đổi làn cho đối thủ (+{}%)",
+    ),
+    (
+        "Narrows rivals' vision (-{})",
+        "Thu hẹp tầm nhìn đối thủ (-{})",
+    ),
+    (
+        "Widens rivals' field of view (+{})",
+        "Mở rộng tầm nhìn cho đối thủ (+{})",
+    ),
+    ("Wider field of view (+{})", "Mở rộng tầm nhìn (+{})"),
+    (
+        "Narrows own field of view (-{})",
+        "Thu hẹp tầm nhìn bản thân (-{})",
+    ),
+    (
+        "Slows rivals' start reaction (+{}%)",
+        "Làm chậm phản xạ xuất phát của đối thủ (+{}%)",
+    ),
+    (
+        "Speeds up rivals' start reaction ({}%)",
+        "Tăng tốc phản xạ xuất phát cho đối thủ ({}%)",
+    ),
+    (
+        "Faster start reaction ({}%)",
+        "Phản xạ xuất phát nhanh hơn ({}%)",
+    ),
+    (
+        "Slower start reaction (+{}%)",
+        "Phản xạ xuất phát chậm hơn (+{}%)",
+    ),
+    (
+        "Delays rivals' start by +{} s",
+        "Làm đối thủ xuất phát trễ +{} s",
+    ),
+    (
+        "Reduces rivals' start delay ({} s)",
+        "Giảm độ trễ xuất phát của đối thủ ({} s)",
+    ),
+    (
+        "Fixes start delay (+{} s)",
+        "Cố định độ trễ xuất phát (+{} s)",
+    ),
+    (
+        "Shortens start delay ({} s)",
+        "Giảm độ trễ xuất phát ({} s)",
+    ),
+    (
+        "Makes rivals more likely to rush (+{}%)",
+        "Khiến đối thủ dễ bị Rushed hơn (+{}%)",
+    ),
+    (
+        "Lowers rivals' Rushed chance by {}%",
+        "Giảm tỉ lệ Rushed của đối thủ {}%",
+    ),
+    ("Lowers Rushed chance by {}%", "Giảm tỉ lệ Rushed {}%"),
+    ("Raises Rushed chance by {}%", "Tăng tỉ lệ Rushed {}%"),
+    (
+        "Extends rivals' Rushed time by {} s",
+        "Kéo dài thời gian Rushed của đối thủ thêm {} s",
+    ),
+    (
+        "Shortens rivals' Rushed time by {} s",
+        "Rút ngắn thời gian Rushed của đối thủ {} s",
+    ),
+    (
+        "Extends own Rushed time by {} s",
+        "Kéo dài thời gian Rushed của bản thân thêm {} s",
+    ),
+    (
+        "Shortens own Rushed time by {} s",
+        "Rút ngắn thời gian Rushed của bản thân {} s",
+    ),
+    ("Racing Carnival bonus +{}", "Thưởng Racing Carnival +{}"),
+    ("Activates {} rare skill(s)", "Kích hoạt {} skill hiếm"),
+    (
+        "Easier to avoid being surrounded (+{})",
+        "Dễ tránh bị vây hơn (+{})",
+    ),
+    ("All stats +{}", "Tất cả chỉ số +{}"),
+    (
+        "Runaway: a very aggressive strategy that drains HP much faster",
+        "Runaway: chiến thuật rất hung hãn, tiêu hao HP nhanh hơn nhiều",
+    ),
+    ("Always", "Luôn luôn"),
+    ("Right-handed course (CW)", "Đường đua thuận tay phải (CW)"),
+    ("Left-handed course (CCW)", "Đường đua thuận tay trái (CCW)"),
+    ("Sakura season", "Mùa Sakura"),
+    ("{} or later", "{} trở về sau"),
+    ("{} or earlier", "{} trở về trước"),
+    ("After {}", "Sau {}"),
+    ("Before {}", "Trước {}"),
+    ("{} (random)", "{} (ngẫu nhiên)"),
+    ("{} latter half (random)", "{} nửa sau (ngẫu nhiên)"),
+    ("{} first half (random)", "{} nửa đầu (ngẫu nhiên)"),
+    ("Last Spurt (phase)", "Last Spurt (giai đoạn)"),
+    ("Not in a corner", "Không ở góc cua"),
+    ("In a corner", "Ở góc cua"),
+    ("Corner {}", "Góc cua {}"),
+    ("In corner (random)", "Ở góc cua (ngẫu nhiên)"),
+    ("Any corner", "Mọi góc cua"),
+    ("On a straight (random)", "Trên đường thẳng (ngẫu nhiên)"),
+    (
+        "Not the final corner/straight",
+        "Không phải góc cua/đường thẳng cuối",
+    ),
+    ("Final corner/straight", "Góc cua/đường thẳng cuối"),
+    ("Final corner (random)", "Góc cua cuối (ngẫu nhiên)"),
+    ("Final corner latter half", "Nửa sau góc cua cuối"),
+    ("On back straight", "Ở đường thẳng phía sau"),
+    ("Arrived at final straight", "Tới đường thẳng cuối"),
+    ("Final straight (random)", "Đường thẳng cuối (ngẫu nhiên)"),
+    ("Last spurt (mode)", "Last spurt (chế độ)"),
+    ("Position {}", "Thứ hạng {}"),
+    ("Position ≥{}", "Thứ hạng ≥{}"),
+    ("Position >{}", "Thứ hạng >{}"),
+    ("Position ≤{}", "Thứ hạng ≤{}"),
+    ("Position <{}", "Thứ hạng <{}"),
+    ("In leading {}%", "Trong nhóm đầu {}%"),
+    ("In leading <{}%", "Trong nhóm đầu <{}%"),
+    ("In trailing {}%", "Trong nhóm cuối {}%"),
+    ("In trailing <{}%", "Trong nhóm cuối <{}%"),
+    ("Not overtaking", "Không vượt qua đối thủ"),
+    ("Overtook a rival", "Vượt qua đối thủ"),
+    ("At {}% of the race", "Ở {}% cự ly"),
+    ("After {}% of the race", "Sau {}% cự ly"),
+    ("Before {}% of the race", "Trước {}% cự ly"),
+    (
+        "After {}% of the race (random)",
+        "Sau {}% cự ly (ngẫu nhiên)",
+    ),
+    ("Remaining distance {} m", "Còn {} m"),
+    ("Remaining distance ≥{} m", "Còn ≥{} m"),
+    ("Remaining distance >{} m", "Còn >{} m"),
+    ("Remaining distance ≤{} m", "Còn ≤{} m"),
+    ("Remaining distance <{} m", "Còn <{} m"),
+    ("{} s passed", "Đã qua {} giây"),
+    ("HP {}%", "HP {}%"),
+    ("HP ≥{}%", "HP ≥{}%"),
+    ("HP ≤{}%", "HP ≤{}%"),
+    ("Not surrounded", "Không bị vây quanh"),
+    ("Surrounded", "Bị vây quanh"),
+    ("Not a bad start", "Không xuất phát kém"),
+    ("Bad start", "Xuất phát kém"),
+    ("Non-core distance", "Cự ly không chuẩn"),
+    ("Core distance", "Cự ly chuẩn"),
+    ("and", "và"),
+    ("or", "hoặc"),
+    ("Alternative activation: {}", "Kích hoạt thay thế: {}"),
+    ("Suitable Umamusume", "Umamusume phù hợp"),
+    ("Only umas you own", "Chỉ uma bạn sở hữu"),
+    (
+        "No suitable trainees found.",
+        "Không tìm thấy trainee phù hợp.",
+    ),
+    ("Owned", "Đã sở hữu"),
+    (
+        "Community meta: opinion, not game data",
+        "Meta cộng đồng: ý kiến, không phải dữ liệu game",
+    ),
+    (
+        "Click to open this uma in Collection → Umas",
+        "Bấm để mở uma này trong Bộ sưu tập → Uma",
+    ),
+    (
+        "Community meta: {} {} {} · {} ({})",
+        "Meta cộng đồng: {} {} {} · {} ({})",
+    ),
+    (
+        "Skill hints: {} fit her aptitudes",
+        "Skill hint: {} phù hợp với aptitude của cô ấy",
+    ),
+    ("Skill hints: {} fit ({})", "Skill hint: {} phù hợp ({})"),
+    ("Growth: {} +{}%", "Tăng trưởng: {} +{}%"),
+    (
+        "{} card fits her {} aptitudes",
+        "Card {} phù hợp với aptitude {}",
+    ),
+    (
+        "Scenario-linked character in {}",
+        "Nhân vật liên kết scenario trong {}",
+    ),
+    (
+        "Scenario-linked card in {}",
+        "Card liên kết scenario trong {}",
+    ),
+    (
+        "Flexible trainee across distances and styles",
+        "Trainee linh hoạt ở nhiều cự ly và style",
+    ),
+    // Plan Phase 2: natural skill descriptions, effect breakdowns and activation conditions.
+    ("Speed Boost", "Tăng Speed"),
+    ("Acceleration", "Tăng tốc"),
+    ("Passive", "Nội tại"),
+    ("Debuff", "Debuff"),
+    ("Lane Effect", "Hiệu ứng làn"),
+    ("Vision", "Tầm nhìn"),
+    ("Gold", "Vàng"),
+    ("Inherited unique", "Unique kế thừa"),
+    ("Evolved", "Tiến hóa"),
+    ("Opening leg", "Chặng đầu"),
+    ("Last Spurt (phase)", "Last Spurt"),
+    ("Sakura season", "Mùa Sakura"),
+    ("Target Speed", "Tốc độ mục tiêu"),
+    ("Current Speed", "Tốc độ hiện tại"),
+    ("Current Speed Surge", "Bứt tốc tức thì"),
+    ("Acceleration effect", "Gia tốc"),
+    ("HP recovery", "Hồi HP"),
+    ("Lane change speed", "Chuyển làn"),
+    ("Field of view", "Tầm nhìn"),
+    ("Start reaction", "Phản xạ xuất phát"),
+    ("Start delay", "Độ trễ xuất phát"),
+    ("Rushed chance", "Tỉ lệ Rushed"),
+    ("Rushed duration", "Thời gian Rushed"),
+    ("Racing Carnival bonus", "Thưởng Racing Carnival"),
+    ("Rare skill activations", "Kích hoạt skill hiếm"),
+    ("Avoid surrounded", "Tránh bị vây"),
+    ("All stats", "Mọi chỉ số"),
+    ("No effect", "Không có hiệu ứng"),
+    ("Rivals: {}", "Đối thủ: {}"),
+    ("{} {} m/s", "{} {} m/s"),
+    ("{} {} m/s²", "{} {} m/s²"),
+    ("{} {} s", "{} {} s"),
+    ("{} {}%", "{} {}%"),
+    ("{} {}", "{} {}"),
+    ("{0} · When: {1}", "{0} · Khi: {1}"),
+    ("Or: {}", "Hoặc: {}"),
+    ("After: {}", "Sau khi: {}"),
+    ("after {}", "sau khi {}"),
+    ("or {}", "hoặc {}"),
+    ("Original in-game text (EN)", "Mô tả gốc trong game (EN)"),
+    (
+        "When it triggers, from its activation conditions. Hover a cell for all of it.",
+        "Khi nào kích hoạt, theo điều kiện kích hoạt của skill. Rê chuột lên ô để xem đầy đủ.",
+    ),
+    ("Whether it triggers depends partly on Wit", "Việc kích hoạt một phần phụ thuộc vào Wit"),
+    ("G1", "G1"),
+    ("G2", "G2"),
+    ("G3", "G3"),
+    ("OP", "OP"),
+    ("Pre-OP", "Pre-OP"),
+    ("grade {}", "cấp {}"),
+    ("in a {} race", "trong cuộc đua {}"),
+    ("Dirt graded race", "cuộc đua Dirt có phân hạng"),
+    ("not a Dirt graded race", "không phải cuộc đua Dirt có phân hạng"),
+    ("standard distance", "cự ly chuẩn"),
+    ("non-standard distance", "không phải cự ly chuẩn"),
+    ("at night", "vào ban đêm"),
+    ("at midday", "vào buổi trưa"),
+    ("in the evening", "vào buổi tối"),
+    ("in the morning", "vào buổi sáng"),
+    ("spring season", "mùa xuân"),
+    ("summer season", "mùa hè"),
+    ("autumn season", "mùa thu"),
+    ("winter season", "mùa đông"),
+    ("very bad", "rất tệ"),
+    ("bad", "tệ"),
+    ("normal", "bình thường"),
+    ("good", "tốt"),
+    ("great", "rất tốt"),
+    ("motivation {} or higher", "tâm trạng từ {} trở lên"),
+    ("{} ground", "tình trạng mặt sân {}"),
+    ("{} weather", "thời tiết {}"),
+    ("{} is in the race", "{} có mặt trong cuộc đua"),
+    ("base Power {}", "Power gốc {}"),
+    ("base Speed {}", "Speed gốc {}"),
+    ("base Stamina {}", "Stamina gốc {}"),
+    ("base Guts {}", "Guts gốc {}"),
+    ("base Wit {}", "Wit gốc {}"),
+    ("{} corners on the course", "đường đua có {} khúc cua"),
+    ("{} m course", "cự ly {} m"),
+    ("a rival is visible", "có đối thủ trong tầm mắt"),
+    ("HP just hit zero", "HP vừa về 0"),
+    ("skill {} was used", "đã dùng skill {}"),
+    ("special race condition", "điều kiện đua đặc biệt"),
+    ("opening leg", "chặng đầu"),
+    ("middle leg", "chặng giữa"),
+    ("final leg", "chặng cuối"),
+    ("last spurt phase", "Last Spurt"),
+    ("phase {}", "chặng {}"),
+    ("the {0}", "{0}"),
+    ("the {0} or later", "từ {0} trở đi"),
+    ("the {0} or earlier", "từ {0} trở về trước"),
+    ("after the {0}", "sau {0}"),
+    ("before the {0}", "trước {0}"),
+    ("any phase except the {0}", "mọi chặng trừ {0}"),
+    ("in the {}", "ở {}"),
+    ("after the {}", "sau {}"),
+    ("from the {} onward", "từ {} trở đi"),
+    ("before the {}", "trước {}"),
+    ("up to the {}", "từ {} trở về trước"),
+    ("not in the {}", "không ở {}"),
+    ("first half of the {} (random)", "nửa đầu {} (ngẫu nhiên)"),
+    ("second half of the {} (random)", "nửa sau {} (ngẫu nhiên)"),
+    ("first quarter of the {} (random)", "một phần tư đầu {} (ngẫu nhiên)"),
+    (
+        "at a corner in the {} (random)",
+        "tại một khúc cua trong {} (ngẫu nhiên)",
+    ),
+    (
+        "on a straight in the first half of the {} (random)",
+        "trên một đoạn thẳng ở nửa đầu {} (ngẫu nhiên)",
+    ),
+    (
+        "on a straight in the second half of the {} (random)",
+        "trên một đoạn thẳng ở nửa sau {} (ngẫu nhiên)",
+    ),
+    (
+        "on a straight in the {} (random)",
+        "trên một đoạn thẳng trong {} (ngẫu nhiên)",
+    ),
+    ("at a corner in {0}", "tại khúc cua {0}"),
+    ("on a straight in {0}", "trên đoạn thẳng {0}"),
+    ("as {}", "khi chạy {}"),
+    ("{0} distance", "cự ly {0}"),
+    ("not {0} distance", "không phải cự ly {0}"),
+    ("{0} surface", "mặt sân {0}"),
+    ("not {0} surface", "không phải mặt sân {0}"),
+    ("at {}", "tại {}"),
+    ("right-handed course (CW)", "đường đua thuận tay phải (CW)"),
+    ("left-handed course (CCW)", "đường đua thuận tay trái (CCW)"),
+    ("not in a corner", "không ở khúc cua"),
+    ("in a corner", "ở khúc cua"),
+    ("at corner {}", "tại khúc cua thứ {}"),
+    ("not at corner {}", "không ở khúc cua thứ {}"),
+    ("at corner (random)", "tại một khúc cua (ngẫu nhiên)"),
+    ("at any corner", "tại bất kỳ khúc cua nào"),
+    ("on a straight (random)", "trên một đoạn thẳng (ngẫu nhiên)"),
+    ("before the final corner/straight", "trước khúc cua/đoạn thẳng cuối"),
+    ("at the final corner/straight", "tại khúc cua/đoạn thẳng cuối"),
+    ("at the final corner (random)", "tại khúc cua cuối (ngẫu nhiên)"),
+    ("second half of the final corner", "nửa sau khúc cua cuối"),
+    ("on the back straight", "trên đoạn thẳng phía sau"),
+    ("on straight type {}", "trên đoạn thẳng loại {}"),
+    ("just entered the final straight", "vừa vào đoạn thẳng về đích"),
+    ("has not entered the final straight", "chưa vào đoạn thẳng về đích"),
+    ("on the final straight (random)", "trên đoạn thẳng về đích (ngẫu nhiên)"),
+    ("on the final straight", "trên đoạn thẳng về đích"),
+    ("on the final corner", "tại khúc cua cuối"),
+    (
+        "on a straight before the final corner",
+        "trên đoạn thẳng trước khúc cua cuối",
+    ),
+    (
+        "in a corner before the final corner",
+        "tại khúc cua trước khúc cua cuối",
+    ),
+    ("in Last Spurt", "đang ở Last Spurt"),
+    ("not in Last Spurt", "chưa ở Last Spurt"),
+    ("Last spurt endurance good", "Last Spurt đủ sức bền"),
+    ("Last spurt endurance poor", "Last Spurt không đủ sức bền"),
+    ("always active", "luôn có hiệu lực"),
+    ("in position {}", "đang ở vị trí thứ {}"),
+    ("in position {} or worse", "đang xếp thứ {} trở đi"),
+    ("in the top {}", "trong top {}"),
+    ("not in position {}", "không ở vị trí thứ {}"),
+    ("in the top {}% of the field", "trong nhóm top {}% đoàn đua"),
+    (
+        "in the top under {}% of the field",
+        "trong nhóm top dưới {}% đoàn đua",
+    ),
+    ("in the bottom {}% of the field", "trong nhóm cuối {}% đoàn đua"),
+    (
+        "in the bottom under {}% of the field",
+        "trong nhóm cuối dưới {}% đoàn đua",
+    ),
+    ("not in the top {}% of the field", "không ở nhóm top {}% đoàn đua"),
+    ("in positions {0}–{1}", "đang ở hạng {0}–{1}"),
+    (
+        "in the top {0}%–{1}% of the field",
+        "trong nhóm top {0}%–{1}% đoàn đua",
+    ),
+    ("stayed in the top {}% of the field", "duy trì trong nhóm top {}% đoàn đua"),
+    (
+        "stayed in the bottom {}% of the field",
+        "duy trì trong nhóm cuối {}% đoàn đua",
+    ),
+    ("favorite rank {}", "hạng yêu thích {}"),
+    ("starting gate {}", "cổng xuất phát {}"),
+    ("{}% random chance", "tỉ lệ ngẫu nhiên {}%"),
+    (
+        "{}% of rivals share your running style",
+        "có {}% đối thủ cùng running style",
+    ),
+    ("{} rivals share your running style", "có {} đối thủ cùng running style"),
+    (
+        "the favorite shares your running style",
+        "đối thủ được yêu thích nhất cùng running style",
+    ),
+    (
+        "the favorite has a different running style",
+        "đối thủ được yêu thích nhất khác running style",
+    ),
+    ("{} other {} in the race", "có {} {} khác trong cuộc đua"),
+    ("{} Rushed {} rivals", "có {} đối thủ {} đang bị Rushed"),
+    ("{} times Rushed as {}", "bị Rushed {} lần khi chạy {}"),
+    ("{} Rushed rivals behind", "có {} đối thủ phía sau đang bị Rushed"),
+    ("{} Rushed rivals ahead", "có {} đối thủ phía trước đang bị Rushed"),
+    (
+        "{} times Rushed with a rival behind",
+        "bị Rushed {} lần với đối thủ phía sau",
+    ),
+    (
+        "{} times Rushed with a rival ahead",
+        "bị Rushed {} lần với đối thủ phía trước",
+    ),
+    ("Rushed", "đang bị Rushed"),
+    ("not Rushed", "không bị Rushed"),
+    ("Rushed {} times", "bị Rushed {} lần"),
+    ("at {}% of the race", "ở {}% quãng đường"),
+    ("after {}% of the race", "sau {}% quãng đường"),
+    ("before {}% of the race", "trước {}% quãng đường"),
+    ("not at {}% of the race", "không ở {}% quãng đường"),
+    ("after {}% of the race (random)", "sau {}% quãng đường (ngẫu nhiên)"),
+    ("from {0}% to {1}% of the race", "từ {0}% đến {1}% quãng đường"),
+    ("{} m remaining", "còn {} m"),
+    ("{} m or less remaining", "còn ≤{} m"),
+    ("less than {} m remaining", "còn <{} m"),
+    ("{} m or more remaining", "còn ≥{} m"),
+    ("more than {} m remaining", "còn >{} m"),
+    ("not at {} m remaining", "không ở mốc còn {} m"),
+    ("{} m remaining (player)", "còn {} m (người chơi)"),
+    ("{} m or less remaining (player)", "còn ≤{} m (người chơi)"),
+    ("less than {} m remaining (player)", "còn <{} m (người chơi)"),
+    ("{} m or more remaining (player)", "còn ≥{} m (người chơi)"),
+    ("more than {} m remaining (player)", "còn >{} m (người chơi)"),
+    (
+        "not at {} m remaining (player)",
+        "không ở mốc còn {} m (người chơi)",
+    ),
+    ("between {0} m and {1} m remaining", "còn từ {0} m đến {1} m"),
+    (
+        "between {0} m and {1} m remaining (player)",
+        "còn từ {0} m đến {1} m (người chơi)",
+    ),
+    ("{} s passed", "đã qua {} giây"),
+    ("at {}% HP", "ở {}% HP"),
+    ("HP {}% or less", "HP ≤{}%"),
+    ("HP {}% or more", "HP ≥{}%"),
+    ("HP not at {}%", "HP khác {}%"),
+    ("HP between {0}% and {1}%", "HP từ {0}% đến {1}%"),
+    ("overtaking a rival", "đang vượt qua đối thủ"),
+    ("not overtaking", "không vượt qua đối thủ"),
+    ("just overtook a rival", "vừa vượt qua đối thủ"),
+    ("just got overtaken", "vừa bị đối thủ vượt qua"),
+    ("position changed {}", "thay đổi thứ hạng {}"),
+    (
+        "overtook at least {} rivals in the final leg",
+        "vượt ít nhất {} đối thủ ở chặng cuối",
+    ),
+    (
+        "overtook at least {} rivals after the final corner",
+        "vượt ít nhất {} đối thủ sau khúc cua cuối",
+    ),
+    (
+        "overtook at least {} rivals in the middle leg",
+        "vượt ít nhất {} đối thủ ở chặng giữa",
+    ),
+    (
+        "targeted for overtaking for {} s",
+        "đang là mục tiêu bị vượt trong {} giây",
+    ),
+    (
+        "targeted for overtaking for {} s without advancing",
+        "bị nhắm vượt trong {} giây mà không tăng hạng",
+    ),
+    ("blocked in front", "bị chặn phía trước"),
+    ("not blocked in front", "không bị chặn phía trước"),
+    (
+        "blocked in front for at least {} s",
+        "bị chặn phía trước liên tục ≥{} giây",
+    ),
+    (
+        "blocked from the side for at least {} s",
+        "bị chặn ở bên cạnh liên tục ≥{} giây",
+    ),
+    (
+        "blocked from all sides for at least {} s",
+        "bị chặn mọi phía liên tục ≥{} giây",
+    ),
+    (
+        "a rival stays close ahead for at least {} s",
+        "có đối thủ ngay phía trước trong ≥{} giây",
+    ),
+    (
+        "a rival stays close behind for at least {} s",
+        "có đối thủ ngay phía sau trong ≥{} giây",
+    ),
+    ("a rival behind on the inside", "có đối thủ phía sau ở phía trong"),
+    ("no rival behind on the inside", "không có đối thủ phía sau ở phía trong"),
+    ("moved closer to the rail", "vừa chuyển làn vào phía trong"),
+    ("moved further from the rail", "vừa chuyển làn ra phía ngoài"),
+    ("in the inner lane", "ở làn trong"),
+    ("in the middle lane", "ở làn giữa"),
+    ("in the outer lane", "ở làn ngoài"),
+    ("in lane {}", "ở làn {}"),
+    ("on flat ground", "trên đường bằng"),
+    ("on an uphill", "trên dốc lên"),
+    ("on a downhill", "trên dốc xuống"),
+    ("on an uphill (random)", "trên dốc lên (ngẫu nhiên)"),
+    ("on a downhill (random)", "trên dốc xuống (ngẫu nhiên)"),
+    ("boxed in", "bị vây quanh"),
+    ("not boxed in", "không bị vây quanh"),
+    ("bad start", "xuất phát lỗi"),
+    ("not a bad start", "xuất phát không lỗi"),
+    ("any skill has activated", "đã kích hoạt bất kỳ skill nào"),
+    ("no skill has activated yet", "chưa kích hoạt skill nào"),
+    ("the linked skill has activated", "skill kích hoạt trước đó đã bật"),
+    (
+        "the linked skill has not activated",
+        "skill kích hoạt trước đó chưa bật",
+    ),
+    ("a rival used an HP recovery skill", "đối thủ đã dùng skill hồi HP"),
+    ("a rival used an advantage skill", "đối thủ đã dùng skill bất lợi"),
+    (
+        "within {} body lengths of the rival behind",
+        "cách đối thủ phía sau ≤{} thân ngựa",
+    ),
+    (
+        "{} body lengths from the rival behind",
+        "cách đối thủ phía sau ≥{} thân ngựa",
+    ),
+    (
+        "not within {} body lengths of the rival behind",
+        "không cách đối thủ phía sau ≤{} thân ngựa",
+    ),
+    (
+        "within {} body lengths of the rival ahead",
+        "cách đối thủ phía trước ≤{} thân ngựa",
+    ),
+    (
+        "{} body lengths behind the rival ahead",
+        "cách đối thủ phía trước ≥{} thân ngựa",
+    ),
+    (
+        "not within {} body lengths of the rival ahead",
+        "không cách đối thủ phía trước ≤{} thân ngựa",
+    ),
+    ("within {}% of the leader", "cách người dẫn đầu ≤{}% quãng đường"),
+    (
+        "{}% or more behind the leader",
+        "cách người dẫn đầu ≥{}% quãng đường",
+    ),
+    ("{}% behind the leader", "cách người dẫn đầu {}% quãng đường"),
+    (
+        "not within {}% of the leader",
+        "không cách người dẫn đầu ≤{}% quãng đường",
+    ),
+    ("within {} m of the leader", "cách người dẫn đầu ≤{} m"),
+    (
+        "{} m or more behind the leader",
+        "cách người dẫn đầu ≥{} m",
+    ),
+    ("{} m behind the leader", "cách người dẫn đầu {} m"),
+    ("not within {} m of the leader", "không cách người dẫn đầu ≤{} m"),
+    ("{} showdowns with rivals", "so kè với đối thủ {} lần"),
+    ("{} nearby rivals", "có {} đối thủ ở gần"),
+    ("{} rivals have this skill", "có {} đối thủ cùng skill"),
+    ("used {} skills total", "đã kích hoạt {} skill"),
+    ("used {} skills in the opening leg", "đã kích hoạt {} skill ở chặng đầu"),
+    ("used {} skills in the middle leg", "đã kích hoạt {} skill ở chặng giữa"),
+    (
+        "used {} skills from the final leg",
+        "đã kích hoạt {} skill từ chặng cuối trở đi",
+    ),
+    (
+        "used {} skills in the second half",
+        "đã kích hoạt {} skill ở nửa sau cuộc đua",
+    ),
+    ("used {} HP recovery skills", "đã kích hoạt {} skill hồi HP"),
+    (
+        "Raises Target Speed by {} m/s",
+        "Tăng tốc độ mục tiêu thêm {} m/s",
+    ),
+    (
+        "Lowers own Target Speed by {} m/s",
+        "Giảm tốc độ mục tiêu của bản thân {} m/s",
+    ),
+    (
+        "Slows rivals' Target Speed by {} m/s",
+        "Giảm tốc độ mục tiêu của đối thủ {} m/s",
+    ),
+    (
+        "Raises rivals' Target Speed by {} m/s",
+        "Tăng tốc độ mục tiêu cho đối thủ {} m/s",
+    ),
+    ("Raises Acceleration by {} m/s²", "Tăng gia tốc thêm {} m/s²"),
+    (
+        "Lowers own Acceleration by {} m/s²",
+        "Giảm gia tốc của bản thân {} m/s²",
+    ),
+    (
+        "Lowers rivals' Acceleration by {} m/s²",
+        "Giảm gia tốc của đối thủ {} m/s²",
+    ),
+    (
+        "Raises rivals' Acceleration by {} m/s²",
+        "Tăng gia tốc cho đối thủ {} m/s²",
+    ),
+    ("Restores {}% HP", "Hồi {}% HP"),
+    ("Drains own HP by {}%", "Tiêu hao {}% HP của bản thân"),
+    ("Drains rivals' HP by {}%", "Rút {}% HP của đối thủ"),
+    ("Restores rivals' HP by {}%", "Hồi {}% HP cho đối thủ"),
+    ("Raises {} by {}", "Tăng {} thêm {}"),
+    ("Lowers own {} by {}", "Giảm {} của bản thân {}"),
+    ("Lowers rivals' {} by {}", "Giảm {} của đối thủ {}"),
+    ("Raises rivals' {} by {}", "Tăng {} cho đối thủ {}"),
+    (
+        "Raises Current Speed by {} m/s",
+        "Tăng tốc độ hiện tại thêm {} m/s",
+    ),
+    (
+        "Lowers own Current Speed by {} m/s",
+        "Giảm tốc độ hiện tại của bản thân {} m/s",
+    ),
+    (
+        "Lowers rivals' Current Speed by {} m/s",
+        "Giảm tốc độ hiện tại của đối thủ {} m/s",
+    ),
+    (
+        "Raises rivals' Current Speed by {} m/s",
+        "Tăng tốc độ hiện tại cho đối thủ {} m/s",
+    ),
+    (
+        "Raises Current Speed Surge by {} m/s",
+        "Tăng bứt tốc tức thì thêm {} m/s",
+    ),
+    (
+        "Lowers own Current Speed Surge by {} m/s",
+        "Giảm bứt tốc tức thì của bản thân {} m/s",
+    ),
+    (
+        "Lowers rivals' Current Speed Surge by {} m/s",
+        "Giảm bứt tốc tức thì của đối thủ {} m/s",
+    ),
+    (
+        "Raises rivals' Current Speed Surge by {} m/s",
+        "Tăng bứt tốc tức thì cho đối thủ {} m/s",
+    ),
+    ("Faster lane changes (+{}%)", "Chuyển làn nhanh hơn (+{}%)"),
+    (
+        "Slows own lane changes ({}%)",
+        "Chuyển làn của bản thân chậm hơn ({}%)",
+    ),
+    (
+        "Slows rivals' lane changes ({}%)",
+        "Chuyển làn của đối thủ chậm hơn ({}%)",
+    ),
+    (
+        "Speeds up rivals' lane changes (+{}%)",
+        "Chuyển làn của đối thủ nhanh hơn (+{}%)",
+    ),
+    (
+        "Narrows rivals' vision (-{})",
+        "Thu hẹp tầm nhìn của đối thủ (-{})",
+    ),
+    (
+        "Widens rivals' field of view (+{})",
+        "Mở rộng tầm nhìn của đối thủ (+{})",
+    ),
+    ("Wider field of view (+{})", "Mở rộng tầm nhìn (+{})"),
+    (
+        "Narrows own field of view (-{})",
+        "Thu hẹp tầm nhìn của bản thân (-{})",
+    ),
+    (
+        "Slows rivals' start reaction (+{}%)",
+        "Làm đối thủ xuất phát chậm hơn (+{}%)",
+    ),
+    (
+        "Speeds up rivals' start reaction ({}%)",
+        "Làm đối thủ xuất phát nhanh hơn ({}%)",
+    ),
+    ("Faster start reaction ({}%)", "Xuất phát nhanh hơn ({}%)"),
+    ("Slower start reaction (+{}%)", "Xuất phát chậm hơn (+{}%)"),
+    (
+        "Delays rivals' start by +{} s",
+        "Làm đối thủ xuất phát trễ +{} giây",
+    ),
+    (
+        "Reduces rivals' start delay ({} s)",
+        "Giảm độ trễ xuất phát của đối thủ ({} giây)",
+    ),
+    (
+        "Fixes start delay (+{} s)",
+        "Cố định độ trễ xuất phát (+{} giây)",
+    ),
+    ("Shortens start delay ({} s)", "Giảm độ trễ xuất phát ({} giây)"),
+    (
+        "Makes rivals more likely to rush (+{}%)",
+        "Khiến đối thủ dễ bị Rushed hơn (+{}%)",
+    ),
+    (
+        "Lowers rivals' Rushed chance by {}%",
+        "Giảm tỉ lệ bị Rushed của đối thủ {}%",
+    ),
+    ("Lowers Rushed chance by {}%", "Giảm tỉ lệ bị Rushed {}%"),
+    ("Raises Rushed chance by {}%", "Tăng tỉ lệ bị Rushed {}%"),
+    (
+        "Extends rivals' Rushed time by {} s",
+        "Kéo dài thời gian bị Rushed của đối thủ thêm {} giây",
+    ),
+    (
+        "Shortens rivals' Rushed time by {} s",
+        "Rút ngắn thời gian bị Rushed của đối thủ {} giây",
+    ),
+    (
+        "Extends own Rushed time by {} s",
+        "Kéo dài thời gian bị Rushed của bản thân thêm {} giây",
+    ),
+    (
+        "Shortens own Rushed time by {} s",
+        "Rút ngắn thời gian bị Rushed của bản thân {} giây",
+    ),
+    ("Racing Carnival bonus +{}", "Thưởng Racing Carnival +{}"),
+    ("Activates {} rare skill(s)", "Kích hoạt {} skill hiếm"),
+    (
+        "Easier to avoid being surrounded (+{})",
+        "Dễ tránh bị vây hơn (+{})",
+    ),
+    ("All stats +{}", "Tất cả chỉ số +{}"),
+    (
+        "Runaway: a very aggressive strategy that drains HP much faster",
+        "Runaway: chiến thuật rất hung hãn, tiêu hao HP nhanh hơn nhiều",
+    ),
+    (
+        "Lasts {} s per 1000 m: a race scales it by its distance ÷ 1000, as the simulator does.",
+        "Kéo dài {} giây mỗi 1000 m: cuộc đua nhân theo cự ly ÷ 1000, giống như trình mô phỏng.",
+    ),
+    (
+        "Cooldown {} s (base, before the distance scaling)",
+        "Hồi chiêu {} giây (gốc, trước khi nhân theo cự ly)",
+    ),
+    ("Suggested {} card set(s) for {}", "Đã gợi ý {} bộ thẻ cho {}"),
+    ("Recommended card sets", "Đã gợi ý bộ thẻ"),
+    (
+        "Applied card set to Planner",
+        "Đã áp dụng bộ thẻ vào Planner",
+    ),
+    (
+        "Applied {} to the Planner",
+        "Đã áp dụng {} vào Planner",
+    ),
+    ("Set {} · Best Overall", "Bộ {} · Tốt nhất tổng thể"),
+    ("Set {} · {} variant", "Bộ {} · biến thể {}"),
+    ("Set {} · Speed/Wit Tempo", "Bộ {} · nhịp Speed/Wit"),
+    (
+        "Set {} · Stamina/Skill Focus",
+        "Bộ {} · tập trung Stamina/Skill",
+    ),
+    ("Expected (simulation): {}", "Dự kiến (mô phỏng): {}"),
+    ("Basis: {}", "Cơ sở: {}"),
+    ("simulation", "mô phỏng"),
+    ("community meta", "meta cộng đồng"),
+    ("data", "dữ liệu"),
+    ("📋 Apply to Planner", "📋 Áp dụng vào Planner"),
+    (
+        "Loads these 5 cards and the friend borrow into the working plan (undoable)",
+        "Đưa 5 card này và card mượn vào kế hoạch đang làm (có thể hoàn tác)",
+    ),
+    ("(auto-selected)", "(tự chọn)"),
+    ("+ 1 Friend", "+ 1 mượn"),
+    ("🤝 Friend", "🤝 Mượn"),
+    (
+        "Borrowed from a friend · MLB · Lv {}",
+        "Mượn từ bạn bè · MLB · Lv {}",
+    ),
+    (
+        "Not owned · MLB · Lv {}",
+        "Chưa sở hữu · MLB · Lv {}",
+    ),
+    ("At MLB (Lv {}): {}", "Ở MLB (Lv {}): {}"),
+    ("Skill hints: {}", "Skill hint: {}"),
+    ("Event skills: {}", "Skill sự kiện: {}"),
+    ("Why: {}", "Vì sao: {}"),
+    // Encyclopedia (Plan1 Phase 4).
+    ("Encyclopedia", "Thư viện"),
+    (
+        "Browse every support card and Umamusume profile, with deck recommendations and the inheritance advisor.",
+        "Duyệt toàn bộ support card và hồ sơ Umamusume, kèm đề xuất deck và cố vấn kế thừa.",
+    ),
+    (
+        "Browse every support card and Umamusume profile, with Recommended decks (Beta) and Inheritance (Beta).",
+        "Duyệt toàn bộ support card và hồ sơ Umamusume, kèm Deck đề xuất (Beta) và Kế thừa (Beta).",
+    ),
+    (
+        "Recommended decks and AI deck refinement are currently in Beta. Simulation scoring, scenario heuristics, and AI suggestions are still being tuned.",
+        "Deck đề xuất và tính năng tinh chỉnh deck bằng AI hiện đang trong giai đoạn Beta. Điểm mô phỏng, gợi ý theo kịch bản và đề xuất AI vẫn đang được tinh chỉnh.",
+    ),
+    (
+        "Beta: deck rankings and AI suggestions are experimental — double-check card LB, skills, and scenario targets before training.",
+        "Beta: xếp hạng deck và đề xuất AI vẫn đang thử nghiệm — hãy kiểm tra lại LB thẻ, skill và mục tiêu kịch bản trước khi train.",
+    ),
+    (
+        "The Inheritance advisor is currently in Beta. Compatibility scoring, spark plans, and AI/uma.moe recommendations may change as data and heuristics improve.",
+        "Cố vấn Kế thừa hiện đang trong giai đoạn Beta. Điểm tương thích, kế hoạch spark và đề xuất từ AI/uma.moe có thể thay đổi khi dữ liệu và thuật toán được cải thiện.",
+    ),
+    (
+        "Beta: parent compatibility, spark plans, and AI picks are experimental and still being tuned.",
+        "Beta: tương thích parent, kế hoạch spark và đề xuất AI vẫn đang thử nghiệm và tiếp tục được tinh chỉnh.",
+    ),
+    (
+        "🧪 Recommended decks & Inheritance (Beta)",
+        "🧪 Deck đề xuất & Kế thừa (Beta)",
+    ),
+    (
+        "Recommended decks and Inheritance in the Encyclopedia are currently in Beta. Both advisors run only when you ask; simulation scoring, spark plans, and AI suggestions are still being tuned.",
+        "Deck đề xuất và Kế thừa trong Thư viện hiện đang trong giai đoạn Beta. Cả hai cố vấn chỉ chạy khi bạn yêu cầu; điểm mô phỏng, kế hoạch spark và đề xuất AI vẫn đang được tinh chỉnh.",
+    ),
+    ("Switch tabs: Home, Collection, Encyclopedia, Career, Ask, Music, Live", "Chuyển tab: Home, Collection, Encyclopedia, Career, Ask, Music, Live"),
+    ("Switch tabs: Home, Collection, Encyclopedia, Career, Ask, Music", "Chuyển tab: Home, Collection, Encyclopedia, Career, Ask, Music"),
+    ("Switch tabs: Home, Collection, Encyclopedia, Career, Ask, Live", "Chuyển tab: Home, Collection, Encyclopedia, Career, Ask, Live"),
+    ("Switch tabs: Home, Collection, Encyclopedia, Career, Ask", "Chuyển tab: Home, Collection, Encyclopedia, Career, Ask"),
+    ("📖 Encyclopedia", "📖 Thư viện"),
+    ("Show or hide the Encyclopedia tab", "Hiện hoặc ẩn tab Thư viện"),
+    ("the Encyclopedia", "Thư viện"),
+    ("Open Encyclopedia", "Mở Thư viện"),
+    ("🃏 Support cards", "🃏 Support card"),
+    ("🐴 Umamusume", "🐴 Umamusume"),
+    ("Newest first", "Mới nhất trước"),
+    ("Oldest first", "Cũ nhất trước"),
+    ("Name (A–Z)", "Tên (A–Z)"),
+    ("ID (low to high)", "ID (thấp đến cao)"),
+    (
+        "🔍 Search uma, outfit, ID, skill or objective (Ctrl+F)",
+        "🔍 Tìm uma, outfit, ID, skill hoặc mục tiêu (Ctrl+F)",
+    ),
+    ("Filter", "Bộ lọc"),
+    ("Owned only", "Chỉ sở hữu"),
+    ("Only Umamusume you have on your account", "Chỉ những Umamusume có trên tài khoản"),
+    ("Surface ≥ A", "Surface ≥ A"),
+    ("Global DB", "Global DB"),
+    ("Local Global", "Local Global"),
+    ("Local JP", "Local JP"),
+    (
+        "Global profile data from uma.guide",
+        "Dữ liệu hồ sơ Global từ uma.guide",
+    ),
+    (
+        "Local Global game install (master.mdb profiles when configured)",
+        "Bản cài game Global cục bộ (hồ sơ master.mdb khi đã cấu hình)",
+    ),
+    (
+        "Local JP game install (master.mdb profiles when configured)",
+        "Bản cài game JP cục bộ (hồ sơ master.mdb khi đã cấu hình)",
+    ),
+    (
+        "Cached uma.moe resources (character, affinity, factors)",
+        "Tài nguyên uma.moe đã cache (character, affinity, factors)",
+    ),
+    ("Distance ≥ A", "Distance ≥ A"),
+    ("Style ≥ B", "Style ≥ B"),
+    ("Showing {} of {} Umamusume", "Hiển thị {} / {} Umamusume"),
+    (
+        "uma.moe: {} characters · {} affinity pairs",
+        "uma.moe: {} nhân vật · {} cặp affinity",
+    ),
+    (
+        "uma.moe: {} characters · {} affinity pairs · {} factors (v{})",
+        "uma.moe: {} nhân vật · {} cặp affinity · {} factor (v{})",
+    ),
+    (
+        "uma.moe API candidate (score {})",
+        "ứng viên từ uma.moe API (điểm {})",
+    ),
+    (
+        "uma.moe API candidate (score {}): {}",
+        "ứng viên từ uma.moe API (điểm {}): {}",
+    ),
+    ("uma.moe API: {}", "uma.moe API: {}"),
+    ("uma.moe API", "uma.moe API"),
+    ("Syncing uma.moe…", "Đang đồng bộ uma.moe…"),
+    ("uma.moe data not cached yet", "Chưa có dữ liệu uma.moe trong cache"),
+    ("Local master.mdb: {} profiles", "master.mdb cục bộ: {} hồ sơ"),
+    ("Reading local game profiles…", "Đang đọc hồ sơ game cục bộ…"),
+    ("No Umamusume match", "Không có Umamusume phù hợp"),
+    ("No Umamusume match", "Không có Umamusume phù hợp"),
+    ("Loosen or clear the filters.", "Nới lỏng hoặc xoá bộ lọc."),
+    ("Owned · ★{} · P{}", "Sở hữu · ★{} · P{}"),
+    ("Not owned", "Chưa sở hữu"),
+    ("Click for the full profile", "Bấm để xem hồ sơ đầy đủ"),
+    (
+        "{} [{}]\nID {}\nReleased {}\n{}\nClick for the full profile",
+        "{} [{}]\nID {}\nRa mắt {}\n{}\nBấm để xem hồ sơ đầy đủ",
+    ),
+    ("Story & lore", "Cốt truyện & tiểu sử"),
+    ("Best fit", "Phù hợp nhất"),
+    ("Career objectives & events", "Mục tiêu & sự kiện career"),
+    ("Deck summary", "Tóm tắt deck"),
+    ("Type mix", "Phân bổ loại card"),
+    ("Support effects", "Hiệu ứng hỗ trợ"),
+    ("Expected stats", "Chỉ số dự kiến"),
+    ("Expected SP: {}", "SP dự kiến: {}"),
+    ("Height", "Chiều cao"),
+    ("Weight", "Cân nặng"),
+    ("Birthday", "Sinh nhật"),
+    ("Measurements", "Số đo"),
+    ("Uma ID", "ID Uma"),
+    ("Career events", "Sự kiện career"),
+    ("No event data.", "Chưa có dữ liệu sự kiện."),
+    ("Track, aptitudes & stats", "Đường đua, aptitude & chỉ số"),
+    ("No objectives data.", "Chưa có dữ liệu mục tiêu."),
+    ("Base", "Gốc"),
+    ("Growth", "Tăng trưởng"),
+    ("Skills", "Skill"),
+    ("Unique", "Unique"),
+    ("Event", "Sự kiện"),
+    ("Evolved", "Tiến hoá"),
+    ("Recommended decks (Aptitude ≥ B)", "Deck đề xuất (Aptitude ≥ B)"),
+    (
+        "Recommended deck analysis runs only when you ask. Opening an Umamusume or changing filters never runs heavy simulations or spends AI tokens automatically.",
+        "Phân tích deck đề xuất chỉ chạy khi bạn yêu cầu. Mở Umamusume hoặc đổi bộ lọc không bao giờ tự chạy mô phỏng nặng hay tiêu token AI.",
+    ),
+    (
+        "🔄 Recommend decks (AI + Deep)",
+        "🔄 Đề xuất deck (AI + Deep)",
+    ),
+    (
+        "🔄 Recommend decks (Local Deep)",
+        "🔄 Đề xuất deck (Local Deep)",
+    ),
+    (
+        "No running style with aptitude B or higher.",
+        "Không có phong cách chạy nào đạt aptitude B trở lên.",
+    ),
+    ("Surface", "Mặt sân"),
+    ("Distance", "Cự ly"),
+    ("Owned cards first", "Ưu tiên card sở hữu"),
+    (
+        "Use only cards in your roster for the five own slots",
+        "Chỉ dùng card có trong roster cho 5 slot sở hữu",
+    ),
+    ("Computing recommended deck…", "Đang tính deck đề xuất…"),
+    ("Preparing recommended deck…", "Đang chuẩn bị deck đề xuất…"),
+    ("Inheritance", "Kế thừa"),
+    ("Loading profile sources…", "Đang tải nguồn hồ sơ…"),
+    (
+        "Waiting for the recommended deck…",
+        "Đang chờ deck đề xuất…",
+    ),
+    (
+        "🤖 AI Analysis ({} · {}) + uma.moe",
+        "🤖 Phân tích AI ({} · {}) + uma.moe",
+    ),
+    ("⚙ Local baseline + uma.moe", "⚙ Logic cơ bản cục bộ + uma.moe"),
+    ("Analyzing inheritance…", "Đang phân tích kế thừa…"),
+    (
+        "🔄 Fetch Inheritance (AI + uma.moe)",
+        "🔄 Lấy kế thừa (AI + uma.moe)",
+    ),
+    (
+        "🔄 Fetch Inheritance (Local + uma.moe)",
+        "🔄 Lấy kế thừa (cục bộ + uma.moe)",
+    ),
+    (
+        "Inheritance analysis runs only when you ask. Opening an Umamusume never spends AI tokens or queries uma.moe automatically.",
+        "Phân tích kế thừa chỉ chạy khi bạn yêu cầu. Mở Umamusume không bao giờ tự tiêu token AI hay gọi uma.moe.",
+    ),
+    ("↻ Refresh", "↻ Làm mới"),
+    ("🔄 Analyze with AI", "🔄 Phân tích với AI"),
+    ("⚙ Add AI API / uma.moe key", "⚙ Thêm AI API / uma.moe key"),
+    ("⚙ uma.moe key", "⚙ uma.moe key"),
+    ("Data sources: {}", "Nguồn dữ liệu: {}"),
+    ("Pair compatibility {} ({})", "Độ hợp cặp {} ({})"),
+    ("No eligible parent pair found.", "Không tìm thấy cặp parent hợp lệ."),
+    ("Inherited unique", "Unique thừa hưởng"),
+    ("Saved parent", "Parent đã lưu"),
+    ("Owned", "Sở hữu"),
+    ("Recommended sparks", "Spark đề xuất"),
+    ("Preparing inheritance analysis…", "Đang chuẩn bị phân tích kế thừa…"),
+    ("Loaded the card set into the Planner.", "Đã nạp bộ thẻ vào Planner."),
+    ("↶ Undo", "↶ Hoàn tác"),
+    ("Previous Umamusume (←)", "Umamusume trước (←)"),
+    ("Next Umamusume (→)", "Umamusume sau (→)"),
+    ("uma.moe affinity", "affinity từ uma.moe"),
+    ("master.mdb relations", "quan hệ từ master.mdb"),
+    ("aptitude heuristic", "ước lượng theo aptitude"),
+    ("account/parents.md", "account/parents.md"),
+    ("active deck", "deck đang chọn"),
+    ("AI analysis", "phân tích AI"),
+    // Settings → Data and updates: uma.moe row.
+    ("uma.moe API", "uma.moe API"),
+    (
+        "Optional key for uma.moe's inheritance API. Public versioned resources sync without a key; the key is stored only in the Windows Credential Vault (DPAPI) and never written to settings.json. Environment fallback: UMA_MOE_API_KEY.",
+        "Key tuỳ chọn cho API kế thừa của uma.moe. Tài nguyên phiên bản công khai tự đồng bộ không cần key; key chỉ lưu trong Windows Credential Vault (DPAPI) và không ghi vào settings.json. Biến môi trường thay thế: UMA_MOE_API_KEY.",
+    ),
+    ("Paste your uma.moe API key", "Dán uma.moe API key"),
+    ("💾 Save key", "💾 Lưu key"),
+    (
+        "Encrypt the key with DPAPI and store it in the Windows Credential Vault",
+        "Mã hoá key bằng DPAPI và lưu vào Windows Credential Vault",
+    ),
+    (
+        "Saved the uma.moe API key in the Windows Credential Vault.",
+        "Đã lưu uma.moe API key vào Windows Credential Vault.",
+    ),
+    ("Forget saved key", "Quên key đã lưu"),
+    (
+        "Remove the uma.moe API key from the Windows Credential Vault",
+        "Xoá uma.moe API key khỏi Windows Credential Vault",
+    ),
+    (
+        "Forgot the saved uma.moe API key.",
+        "Đã quên uma.moe API key đã lưu.",
+    ),
+    ("Syncing…", "Đang đồng bộ…"),
+    ("🔌 Verify & Sync", "🔌 Kiểm tra & đồng bộ"),
+    (
+        "Fetch the versioned uma.moe resources, verify the key when set, and refresh the 24-hour cache",
+        "Tải tài nguyên phiên bản uma.moe, kiểm tra key nếu có và làm mới cache 24 giờ",
+    ),
+    ("↻ Refresh cache stats", "↻ Làm mới thống kê cache"),
+    ("Re-read the uma.moe cache size from disk", "Đọc lại dung lượng cache uma.moe từ đĩa"),
+    ("🗑 Clear cache", "🗑 Xoá cache"),
+    ("Delete every cached uma.moe resource file", "Xoá mọi file tài nguyên uma.moe trong cache"),
+    ("Cleared the uma.moe cache.", "Đã xoá cache uma.moe."),
+    ("No cached uma.moe data yet.", "Chưa có dữ liệu uma.moe trong cache."),
+    ("{} cached files · {}", "{} file cache · {}"),
+    (
+        "Public resources (character, affinity, factors) sync without a key. The API key is optional and only used for inheritance candidate queries.",
+        "Tài nguyên công khai (character, affinity, factors) tự đồng bộ không cần key. API key là tuỳ chọn và chỉ dùng cho truy vấn parent kế thừa.",
+    ),
+    ("🔒 From {} in the environment", "🔒 Từ {} trong môi trường"),
+    ("✖ No key set yet", "✖ Chưa đặt key"),
+    ("uma.moe rejected the API key.", "uma.moe từ chối API key."),
+    (
+        "uma.moe rate limit reached (429); try again later.",
+        "uma.moe đã giới hạn tốc độ (429); hãy thử lại sau.",
+    ),
+    ("uma.moe API key verified.", "Đã xác minh uma.moe API key."),
+    ("uma.moe API answered HTTP {}", "uma.moe API trả về HTTP {}"),
+    ("uma.moe API returned invalid JSON: {}", "uma.moe API trả JSON không hợp lệ: {}"),
+    ("uma.moe worker stopped.", "Worker uma.moe đã dừng."),
+    (
+        "Synced {} characters and {} affinity pairs.",
+        "Đã đồng bộ {} nhân vật và {} cặp affinity.",
+    ),
+    ("uma.moe manifest answered HTTP {}", "manifest uma.moe trả về HTTP {}"),
+    (
+        "uma.moe manifest is not valid JSON: {}",
+        "manifest uma.moe không phải JSON hợp lệ: {}",
+    ),
+    ("uma.moe answered HTTP {} for {}", "uma.moe trả HTTP {} cho {}"),
+    ("gzip decode failed: {}", "giải nén gzip thất bại: {}"),
+    ("resource JSON decode failed: {}", "giải mã JSON tài nguyên thất bại: {}"),
+    // Inheritance advisor errors and notices.
+    (
+        "AI analysis unavailable; using the local baseline: {}",
+        "Phân tích AI không khả dụng; dùng logic cơ bản cục bộ: {}",
+    ),
+    ("The AI returned no text.", "AI không trả về nội dung."),
+    ("invalid Claude API JSON: {}", "JSON Claude API không hợp lệ: {}"),
+    ("invalid Gemini API JSON: {}", "JSON Gemini API không hợp lệ: {}"),
+    (
+        "Gemini blocked the request ({}).",
+        "Gemini đã chặn yêu cầu ({}).",
+    ),
+    (
+        "Gemini blocked the answer ({}).",
+        "Gemini đã chặn câu trả lời ({}).",
+    ),
+    (
+        "Gemini ran out of output tokens (MAX_TOKENS) before finishing its answer.",
+        "Gemini hết token đầu ra (MAX_TOKENS) trước khi hoàn tất câu trả lời.",
+    ),
+    (
+        "Gemini returned no text (finish reason: {}).",
+        "Gemini không trả về nội dung (lý do kết thúc: {}).",
+    ),
+    ("Ollama returned no message text.", "Ollama không trả về nội dung tin nhắn."),
+    (
+        "Ollama ran out of output tokens (num_predict {}) before finishing its answer.",
+        "Ollama hết token đầu ra (num_predict {}) trước khi hoàn tất câu trả lời.",
+    ),
+    (
+        "Ollama returned only reasoning and no answer text.",
+        "Ollama chỉ trả về phần suy luận và không có nội dung trả lời.",
+    ),
+    (
+        "couldn't prepare the AI request file: {}",
+        "không chuẩn bị được tệp yêu cầu AI: {}",
+    ),
+    (
+        "couldn't create the AI request folder: {}",
+        "không tạo được thư mục yêu cầu AI: {}",
+    ),
+    (
+        "couldn't secure the AI request folder: {}",
+        "không bảo vệ được thư mục yêu cầu AI: {}",
+    ),
+    (
+        "couldn't write the AI request file: {}",
+        "không ghi được tệp yêu cầu AI: {}",
+    ),
+    ("Ollama returned invalid JSON: {}", "Ollama trả JSON không hợp lệ: {}"),
+    (
+        "The Ollama URL must use http or https.",
+        "URL Ollama phải dùng http hoặc https.",
+    ),
+    (
+        "couldn't run curl.exe for Ollama: {}",
+        "không chạy được curl.exe cho Ollama: {}",
+    ),
+    ("Ollama isn't running on this server URL", "Ollama không chạy tại URL này"),
+    ("OpenCode timed out.", "OpenCode quá thời gian."),
+    ("OpenCode stopped.", "OpenCode đã dừng."),
+    ("OpenCode returned no text.", "OpenCode không trả về nội dung."),
+    (
+        "OpenCode tried to call tools during a one-shot analysis and was stopped.",
+        "OpenCode đã thử gọi công cụ trong phiên phân tích một bước nên đã bị dừng.",
+    ),
+    ("Analysis cancelled.", "Đã hủy phân tích."),
+    (
+        "OpenCode free-tier limit reached. Switch to another model or backend in Settings → AI assistant.",
+        "OpenCode đã hết hạn mức miễn phí. Hãy đổi sang model hoặc backend khác trong Cài đặt → Trợ lý AI.",
+    ),
+    ("OpenCode error: {}", "Lỗi OpenCode: {}"),
+    (
+        "The AI reply did not contain a JSON object.",
+        "Phản hồi AI không chứa đối tượng JSON.",
+    ),
+    (
+        "The AI reply did not contain a complete JSON object.",
+        "Phản hồi AI không chứa đối tượng JSON hoàn chỉnh.",
+    ),
+    ("The AI reply was not valid JSON: {}", "Phản hồi AI không phải JSON hợp lệ: {}"),
+    (
+        "The AI reply is missing the parents list.",
+        "Phản hồi AI thiếu danh sách parents.",
+    ),
+    (
+        "The AI reply has a parent without an id.",
+        "Phản hồi AI có parent không kèm id.",
+    ),
+    (
+        "The AI reply must name exactly two parents.",
+        "Phản hồi AI phải nêu đúng hai parent.",
+    ),
+    ("The AI picked the trainee herself.", "AI đã chọn chính trainee."),
+    ("The AI named unknown uma_id {}.", "AI đã nêu uma_id không tồn tại {}."),
+    (
+        "The AI picked the trainee's own character.",
+        "AI đã chọn cùng nhân vật với trainee.",
+    ),
+    ("The AI named the same parent twice.", "AI đã nêu cùng một parent hai lần."),
+    (
+        "The AI picked two outfits of one character.",
+        "AI đã chọn hai outfit của cùng một nhân vật.",
+    ),
+    ("Not enough eligible parents to build a pair.", "Không đủ parent hợp lệ để lập cặp."),
+    ("Affinity {} ({})", "Độ hợp {} ({})"),
+    ("Unique skill fits: {}", "Unique skill phù hợp: {}"),
+    ("heuristic", "ước lượng"),
+    ("Pink spark (aptitude): {} {}", "Spark hồng (aptitude): {} {}"),
+    ("Blue spark (stat): {} +{}%", "Spark xanh dương (chỉ số): {} +{}%"),
+    ("White spark (skill): {}", "Spark trắng (skill): {}"),
+    (
+        "◎ Excellent compatibility · ○ Good · △ Low | Blue = Stat · Pink = Aptitude · White = Skill",
+        "◎ Tương hợp xuất sắc · ○ Tốt · △ Thấp | Blue = chỉ số · Pink = aptitude · White = skill",
+    ),
+    (
+        "Top legacy picks for {} [{}] at {} {} {}: {} [{}] and {} [{}]. Pair compatibility {} ({}).",
+        "Gợi ý legacy hàng đầu cho {} [{}] ở {} {} {}: {} [{}] và {} [{}]. Độ hợp cặp {} ({}).",
+    ),
+    (
+        "Unavailable offline — sync from uma.moe or configure a local game folder",
+        "Không có dữ liệu ngoại tuyến — đồng bộ uma.moe hoặc cấu hình thư mục game cục bộ",
+    ),
+    // Encyclopedia: borrowable Inheritance User IDs.
+    ("ID: {}", "ID: {}"),
+    ("📋 Copy ID", "📋 Sao chép ID"),
+    ("✓ Copied", "✓ Đã sao chép"),
+    (
+        "Copy this trainer's User ID to follow her and borrow that parent",
+        "Sao chép User ID của trainer này để follow cô ấy và mượn parent đó",
+    ),
+    ("More IDs (+{})", "Thêm ID (+{})"),
+    ("{} · {} followers", "{} · {} người theo dõi"),
+    ("{} white · {} wins", "{} white · {} thắng"),
+    ("affinity {}", "độ hợp {}"),
+    ("User ID from account/parents.md", "User ID từ account/parents.md"),
+    (
+        "No open-slot User ID returned by uma.moe",
+        "uma.moe không trả về User ID nào còn chỗ trống",
+    ),
+    (
+        "Add an uma.moe API key in Settings → Data to fetch borrowable User IDs",
+        "Thêm uma.moe API key trong Cài đặt → Dữ liệu để lấy User ID có thể mượn",
+    ),
+    ("Copied User ID: {}", "Đã sao chép User ID: {}"),
+    ("🌐 uma.moe", "🌐 uma.moe"),
+    ("Copy CSV", "Sao chép CSV"),
+    ("🎨 Drawing {}…", "🎨 Đang vẽ {}…"),
+    ("Diagram", "Sơ đồ"),
+    ("Chart", "Biểu đồ"),
+    ("Visual grid", "Bảng trực quan"),
+    ("No data", "Không có dữ liệu"),
+    ("Total", "Tổng"),
+    ("diagram", "sơ đồ"),
+    ("chart", "biểu đồ"),
+    ("grid", "bảng"),
+    ("deck", "bộ thẻ"),
+    (
+        "Skipped deck block: unknown card id(s): {}",
+        "Bỏ qua block bộ thẻ: id thẻ không tồn tại: {}",
+    ),
+    (
+        "Skipped deck block: unknown uma id {}",
+        "Bỏ qua block bộ thẻ: id uma không tồn tại {}",
+    ),
+    // Startup loading screen.
+    ("Starting UmaYu…", "Đang khởi động UmaYu…"),
+    ("Preparing…", "Đang chuẩn bị…"),
+    ("Loading: {}", "Đang tải: {}"),
+    ("Elapsed: {} ms", "Đã trôi qua: {} ms"),
+    ("Last startup: {} ms", "Lần khởi động gần nhất: {} ms"),
+    ("Your account and roster", "Tài khoản và danh sách sở hữu của bạn"),
+    ("Knowledge base", "Cơ sở dữ liệu kiến thức"),
+    ("Race simulator", "Trình mô phỏng đua"),
+    ("AI assistant & security vault", "Trợ lý AI & kho bảo mật"),
+    ("Digest, caches & schedule", "Digest, bộ nhớ đệm & lịch thi đấu"),
+    ("Game audio & live services", "Âm thanh game & dịch vụ Live"),
+    ("Preparing the home screen", "Chuẩn bị màn hình trang chủ"),
+    (
+        "UmaYu startup worker stopped unexpectedly.",
+        "Tiến trình khởi động UmaYu đã dừng đột ngột.",
+    ),
+    // Graceful shutdown overlay.
+    ("Shutting down UmaYu…", "Đang tắt UmaYu…"),
+    ("Stopping: {}", "Đang dừng: {}"),
+    ("Saving data and closing…", "Đang lưu dữ liệu và đóng…"),
+    (
+        "Saving settings and chat history",
+        "Lưu cài đặt và lịch sử chat",
+    ),
+    ("Stopping the AI assistant", "Dừng trợ lý AI"),
+    ("Cancelling UmaYuLive setup", "Hủy thiết lập UmaYuLive"),
+    ("Closing Live 3D & Race 3D", "Đóng Live 3D & Race 3D"),
+    ("Stopping game audio", "Dừng âm thanh game"),
+    ("Force quit", "Buộc thoát"),
+    // Full factory reset (Plan1 Phase 3).
+    ("Factory reset", "Đặt lại ứng dụng về mặc định"),
+    (
+        "🗑 Reset app to factory defaults",
+        "🗑 Đặt lại ứng dụng về mặc định",
+    ),
+    (
+        "Permanently delete all user data, settings, caches, chat history, saved API keys and the auto-start entry, then return to first-launch setup. You'll be asked to confirm by typing RESET.",
+        "Xóa vĩnh viễn toàn bộ dữ liệu người dùng, cài đặt, bộ nhớ đệm, lịch sử chat, API key đã lưu và mục tự khởi động, rồi quay về thiết lập lần chạy đầu. Bạn sẽ được yêu cầu xác nhận bằng cách nhập RESET.",
+    ),
+    (
+        "⚠ Reset UmaYu to factory defaults?",
+        "⚠ Đặt lại UmaYu về mặc định?",
+    ),
+    (
+        "This permanently deletes all user data and settings and returns UmaYu to its first-launch state. This cannot be undone.",
+        "Thao tác này sẽ xóa vĩnh viễn toàn bộ dữ liệu người dùng và cài đặt, đưa UmaYu về trạng thái lần chạy đầu. Không thể hoàn tác.",
+    ),
+    ("Will be permanently deleted:", "Sẽ bị xóa vĩnh viễn:"),
+    (
+        "Account roster, plans, results, insights and profile backups",
+        "Danh sách sở hữu tài khoản, kế hoạch, kết quả, nhận định và bản sao lưu profile",
+    ),
+    (
+        "App settings (theme, language, scale, layout), caches and one-time notices",
+        "Cài đặt ứng dụng (giao diện, ngôn ngữ, tỷ lệ, bố cục), bộ nhớ đệm và các thông báo một lần",
+    ),
+    (
+        "AI chat history, local chat logs, and agent/OpenCode data",
+        "Lịch sử chat AI, nhật ký chat cục bộ và dữ liệu agent/OpenCode",
+    ),
+    (
+        "Saved API keys in Windows Credential Manager",
+        "API key đã lưu trong Windows Credential Manager",
+    ),
+    ("Windows auto-start entry", "Mục tự khởi động cùng Windows"),
+    ("Will NOT be touched:", "Sẽ KHÔNG bị đụng tới:"),
+    (
+        "The UmaYu executable and app files",
+        "Tệp chạy và tệp ứng dụng UmaYu",
+    ),
+    (
+        "Bundled knowledge/data/ game data",
+        "Dữ liệu game đi kèm trong knowledge/data/",
+    ),
+    (
+        "Your Uma Musume game installations",
+        "Các thư mục cài đặt game Uma Musume của bạn",
+    ),
+    (
+        "Custom export folders outside UmaYu",
+        "Các thư mục xuất tùy chỉnh nằm ngoài UmaYu",
+    ),
+    (
+        "Type RESET to confirm (case-sensitive):",
+        "Nhập RESET để xác nhận (phân biệt chữ hoa/thường):",
+    ),
+    (
+        "⚠ Delete all data & reset",
+        "⚠ Xóa toàn bộ dữ liệu & đặt lại",
+    ),
+    ("Resetting UmaYu…", "Đang đặt lại UmaYu…"),
+    (
+        "Stopping active services…",
+        "Đang dừng các dịch vụ đang chạy…",
+    ),
+    (
+        "Deleting user data, settings and caches…",
+        "Đang xóa dữ liệu người dùng, cài đặt và bộ nhớ đệm…",
+    ),
+    ("Finishing reset…", "Đang hoàn tất đặt lại…"),
+    (
+        "Factory reset complete. UmaYu is back to its first-launch state.",
+        "Đặt lại hoàn tất. UmaYu đã trở về trạng thái ban đầu.",
+    ),
+    (
+        "Factory reset finished with {} issue(s). Some files may not have been removed.",
+        "Đặt lại xong nhưng có {} vấn đề. Một số tệp có thể chưa bị xóa.",
+    ),
+    // Ask: conversation & message IDs and opt-in local chat logs.
+    ("Copy message ID", "Sao chép ID tin nhắn"),
+    ("ID", "ID"),
+    ("Copy conversation ID", "Sao chép ID cuộc trò chuyện"),
+    ("Conversation ID", "ID cuộc trò chuyện"),
+    ("Copied conversation ID: {}", "Đã sao chép ID hội thoại: {}"),
+    ("Copied message ID: {}", "Đã sao chép ID tin nhắn: {}"),
+    ("Copied ID", "Đã sao chép ID"),
+    ("⭐ Scenario", "⭐ Scenario"),
+    ("⭐ Scenario core", "⭐ Thẻ lõi scenario"),
+    ("⭐ Scenario core reserved", "⭐ Đã giữ chỗ thẻ lõi scenario"),
+    (
+        "⭐ Mandatory scenario core card",
+        "⭐ Thẻ lõi bắt buộc của scenario",
+    ),
+    (
+        "Includes mandatory {} core card: {}",
+        "Đã có thẻ lõi bắt buộc của {}: {}",
+    ),
+    (
+        "Missing mandatory {} core card ({})",
+        "Thiếu thẻ lõi bắt buộc của {} ({})",
+    ),
+    (
+        "AI set {} is missing a mandatory {} core card.",
+        "Bộ AI {} thiếu thẻ lõi bắt buộc của {}.",
+    ),
+    (
+        "📝 Local chat logs (for debugging & bug reports)",
+        "📝 Nhật ký trò chuyện cục bộ (để gỡ lỗi & báo lỗi)",
+    ),
+    (
+        "Enable local chat logging",
+        "Bật ghi nhật ký trò chuyện cục bộ",
+    ),
+    (
+        "Logs are stored only on this PC and never leave it unless you export or copy them yourself.",
+        "Nhật ký chỉ được lưu trên máy tính này và không bao giờ rời khỏi máy trừ khi bạn tự xuất hoặc sao chép.",
+    ),
+    (
+        "Logs are saved strictly on this PC in {}. They are never sent anywhere automatically. Each log keeps the conversation ID, message/reply IDs, chat text, and error details to help diagnose issues or attach to a bug report.",
+        "Nhật ký được lưu hoàn toàn trên máy này tại {}. Chúng không bao giờ được tự động gửi đi đâu. Mỗi nhật ký lưu ID cuộc trò chuyện, ID tin nhắn/phản hồi, nội dung trò chuyện và chi tiết lỗi để giúp chẩn đoán hoặc đính kèm vào báo lỗi.",
+    ),
+    (
+        "Local chat logging is off. No chat content is written to disk.",
+        "Ghi nhật ký cục bộ đang tắt. Không có nội dung trò chuyện nào được ghi ra đĩa.",
+    ),
+    (
+        "Maximum saved log files",
+        "Số tệp nhật ký tối đa được lưu",
+    ),
+    ("{} log files · {} KB", "{} tệp nhật ký · {} KB"),
+    ("📂 Open log folder", "📂 Mở thư mục nhật ký"),
+    (
+        "Open %APPDATA%\\UmaYu\\chat_logs\\ in File Explorer.",
+        "Mở %APPDATA%\\UmaYu\\chat_logs\\ trong File Explorer.",
+    ),
+    (
+        "📋 Copy active conversation diagnostic report",
+        "📋 Sao chép báo cáo chẩn đoán cuộc trò chuyện hiện tại",
+    ),
+    (
+        "A redacted copy of this conversation's log in JSON, ready to paste into a bug report.",
+        "Bản sao đã che thông tin nhạy cảm của nhật ký cuộc trò chuyện này dạng JSON, sẵn sàng dán vào báo lỗi.",
+    ),
+    (
+        "Copied the diagnostic report for this conversation.",
+        "Đã sao chép báo cáo chẩn đoán của cuộc trò chuyện này.",
+    ),
+    (
+        "No local chat log for this conversation yet.",
+        "Chưa có nhật ký cục bộ cho cuộc trò chuyện này.",
+    ),
+    ("📤 Export bug report", "📤 Xuất báo cáo lỗi"),
+    (
+        "Save a local JSON copy of the current conversation log to a file you choose.",
+        "Lưu bản sao JSON cục bộ của nhật ký cuộc trò chuyện hiện tại vào một tệp bạn chọn.",
+    ),
+    ("Export chat log", "Xuất nhật ký trò chuyện"),
+    ("Exported chat log to {}", "Đã xuất nhật ký trò chuyện tới {}"),
+    (
+        "Could not export chat log: {}",
+        "Không thể xuất nhật ký trò chuyện: {}",
+    ),
+    (
+        "Delete every local chat log? This cannot be undone.",
+        "Xóa mọi nhật ký trò chuyện cục bộ? Không thể hoàn tác.",
+    ),
+    (
+        "Cleared {} local chat log file(s).",
+        "Đã xóa {} tệp nhật ký trò chuyện cục bộ.",
+    ),
+    (
+        "🗑 Clear all chat logs",
+        "🗑 Xóa tất cả nhật ký trò chuyện",
+    ),
+    (
+        "Delete all saved chat logs from %APPDATA%\\UmaYu\\chat_logs\\.",
+        "Xóa tất cả nhật ký trò chuyện đã lưu khỏi %APPDATA%\\UmaYu\\chat_logs\\.",
+    ),
+    (
+        "Open log folder failed: {}",
+        "Mở thư mục nhật ký thất bại: {}",
+    ),
+    // Ask: local chat log security hardening.
+    ("Bug report contents", "Nội dung báo cáo lỗi"),
+    (
+        "IDs & Errors only (Recommended for public issues)",
+        "Chỉ ID & lỗi (Khuyến nghị cho báo lỗi công khai)",
+    ),
+    (
+        "Full redacted transcript",
+        "Toàn bộ bản trò chuyện đã che thông tin",
+    ),
+    (
+        "Exports conversation and message IDs, timestamps, backend and model, tool names and error details, with all chat text removed.",
+        "Xuất ID cuộc trò chuyện và tin nhắn, thời gian, backend và model, tên công cụ và chi tiết lỗi, đã bỏ toàn bộ nội dung trò chuyện.",
+    ),
+    (
+        "Decrypts in memory and exports the transcript with secrets, local paths and trainer name redacted.",
+        "Giải mã trong bộ nhớ và xuất bản trò chuyện với bí mật, đường dẫn cục bộ và tên huấn luyện viên đã được che.",
+    ),
+    (
+        "🔒 DPAPI encrypted (this Windows user only)",
+        "🔒 Mã hoá DPAPI (chỉ người dùng Windows này)",
+    ),
+    (
+        "✓ HMAC-SHA256 tamper-checked",
+        "✓ Kiểm tra toàn vẹn bằng HMAC-SHA256",
+    ),
+    (
+        "🛡 Owner-only ACL · Secrets auto-scrubbed",
+        "🛡 ACL chỉ chủ máy · Tự động che bí mật",
+    ),
+    (
+        "Rotate the log integrity key? Every existing chat log will be deleted because old logs can no longer be verified.",
+        "Tạo khoá toàn vẹn nhật ký mới? Mọi nhật ký hiện có sẽ bị xoá vì nhật ký cũ không còn xác minh được nữa.",
+    ),
+    ("⚠ Rotate & clear", "⚠ Tạo khoá mới & xoá"),
+    (
+        "Rotated the log integrity key and cleared {} old log file(s).",
+        "Đã tạo khoá toàn vẹn nhật ký mới và xoá {} tệp nhật ký cũ.",
+    ),
+    ("Rotate key failed: {}", "Tạo khoá mới thất bại: {}"),
+    (
+        "🔄 Rotate log integrity key & clear old logs",
+        "🔄 Tạo khoá toàn vẹn mới & xoá nhật ký cũ",
+    ),
+    (
+        "Creates a new HMAC-SHA256 key in Windows Credential Manager and deletes the old logs, which can no longer be verified.",
+        "Tạo khoá HMAC-SHA256 mới trong Windows Credential Manager và xoá nhật ký cũ vì không còn xác minh được.",
+    ),
+    // Deep deck advisor (Plan1 Phase 4).
+    ("Deep Local Analysis", "Phân tích sâu cục bộ"),
+    ("Auditing individual cards…", "Đang phân tích từng thẻ…"),
+    ("Simulating skills…", "Đang mô phỏng skill…"),
+    ("Optimizing 6-card synergy…", "Đang tối ưu synergy 6 thẻ…"),
+    ("Final verification…", "Đang kiểm chứng cuối…"),
+    ("AI deep review…", "AI đang rà soát sâu…"),
+    ("Accel", "Accel"),
+    ("Velocity", "Velocity"),
+    ("Recovery", "Recovery"),
+    ("Passive", "Nội tại"),
+    ("Debuff", "Debuff"),
+    ("Hint", "Hint"),
+    ("Event", "Sự kiện"),
+    ("Scenario link", "Link scenario"),
+    ("Unique active", "Unique đang kích hoạt"),
+    ("No key effect", "Không có hiệu ứng chính"),
+    ("No fitting skills", "Không có skill phù hợp"),
+    (
+        "{} fitting skill(s) ({}) · {} off-fit",
+        "{} skill phù hợp ({}) · {} skill không hợp",
+    ),
+    ("{} ({}/{})", "{} ({}/{})"),
+    ("Meets the target stat curve", "Đạt đường chỉ số mục tiêu"),
+    (
+        "{} is {} below the target stat",
+        "{} còn thấp hơn chỉ số mục tiêu {}",
+    ),
+    (
+        "About {} stat points spill past the target (overflow)",
+        "Khoảng {} điểm chỉ số vượt quá mục tiêu (tràn)",
+    ),
+    ("Skill pool covers {}", "Pool skill bao phủ {}"),
+    (
+        "No fitting Accel skill in the 6-card pool",
+        "Không có skill Accel phù hợp trong pool 6 thẻ",
+    ),
+    (
+        "No Recovery skill in the pool for a {} race",
+        "Không có skill Recovery trong pool cho cự ly {}",
+    ),
+    ("Race Bonus totals {}%", "Tổng Race Bonus {}%"),
+    (
+        "{} scenario-linked card(s) match {}",
+        "{} thẻ liên kết scenario khớp {}",
+    ),
+    (
+        "Backed by the community meta sheet",
+        "Có hậu thuẫn từ meta sheet cộng đồng",
+    ),
+    (
+        "Stamina supports a full spurt (needs about {} Stamina)",
+        "Stamina đủ cho full spurt (cần khoảng {} Stamina)",
+    ),
+    (
+        "Stamina falls short of a full spurt (needs about {} Stamina)",
+        "Stamina chưa đủ cho full spurt (cần khoảng {} Stamina)",
+    ),
+    ("Balanced 6-card set", "Bộ 6 thẻ cân bằng"),
+    (
+        "Verified 6-card deck: {} score · SP {} · {}% Race Bonus",
+        "Deck 6 thẻ đã kiểm chứng: điểm {} · SP {} · Race Bonus {}%",
+    ),
+    (
+        "Verified 6-card deck: {} score",
+        "Deck 6 thẻ đã kiểm chứng: điểm {}",
+    ),
+    ("Whole-deck synergy verified", "Đã kiểm chứng synergy cả deck"),
+    // Hybrid AI deck analysis (Plan1 Phase 5).
+    ("AI Deep Analysis · {}", "Phân tích AI chuyên sâu · {}"),
+    (
+        "AI review is off; using the deep local analysis.",
+        "Đã tắt rà soát AI; dùng phân tích sâu cục bộ.",
+    ),
+    (
+        "No AI provider is configured; using the deep local analysis.",
+        "Chưa cấu hình nhà cung cấp AI; dùng phân tích sâu cục bộ.",
+    ),
+    (
+        "AI analysis unavailable; using the local deep analysis: {}",
+        "Phân tích AI không khả dụng; dùng phân tích sâu cục bộ: {}",
+    ),
+    ("AI: {}", "AI: {}"),
+    ("Set {}", "Bộ {}"),
+    ("The AI named unknown card id {}.", "AI đã nêu mã thẻ không tồn tại {}."),
+    (
+        "The AI picked the trainee's own character card.",
+        "AI đã chọn thẻ của chính nhân vật huấn luyện.",
+    ),
+    ("The AI repeated card id {}.", "AI đã lặp lại mã thẻ {}."),
+    (
+        "The AI reused the character {} across deck slots.",
+        "AI đã dùng trùng nhân vật {} trong nhiều ô của deck.",
+    ),
+    (
+        "The AI picked a non-SSR Friend Borrow card ({}).",
+        "AI đã chọn thẻ Friend Borrow không phải SSR ({}).",
+    ),
+    (
+        "The AI picked an unreleased Friend Borrow card ({}).",
+        "AI đã chọn thẻ Friend Borrow chưa phát hành ({}).",
+    ),
+    (
+        "The AI picked Friend Borrow card {} outside the candidate pool.",
+        "AI đã chọn thẻ Friend Borrow {} ngoài danh sách ứng viên.",
+    ),
+    (
+        "The AI picked unowned card id {}.",
+        "AI đã chọn mã thẻ chưa sở hữu {}.",
+    ),
+    (
+        "The AI picked card id {} outside the candidate pool.",
+        "AI đã chọn mã thẻ {} ngoài danh sách ứng viên.",
+    ),
+    (
+        "The AI reply is missing the sets list.",
+        "Phản hồi AI thiếu danh sách sets.",
+    ),
+    (
+        "The AI reply listed no deck sets.",
+        "Phản hồi AI không liệt kê deck nào.",
+    ),
+    (
+        "AI set {} is missing its cards list.",
+        "Set AI {} thiếu danh sách thẻ.",
+    ),
+    (
+        "AI set {} must list exactly 5 own cards.",
+        "Set AI {} phải liệt kê đúng 5 thẻ sở hữu.",
+    ),
+    (
+        "AI set {} has a card without a valid id.",
+        "Set AI {} có thẻ không có mã hợp lệ.",
+    ),
+    (
+        "AI set {} is missing a valid Friend Borrow id.",
+        "Set AI {} thiếu mã Friend Borrow hợp lệ.",
+    ),
+    ("AI set {} breaks the deck rules.", "Set AI {} vi phạm quy tắc deck."),
+    (
+        "AI set {} scored {}, below the verified baseline floor {}.",
+        "Set AI {} đạt {} điểm, dưới ngưỡng kiểm chứng {}.",
+    ),
+    (
+        "The AI reply listed no usable deck sets.",
+        "Phản hồi AI không có set deck khả dụng.",
+    ),
+    // Deep deck UI, Ask async tool and Planner deep deck advisor (Plan1 Phase 6).
+    ("Missing \"uma\".", "Thiếu \"uma\"."),
+    (
+        "No card sets could be suggested for {}.",
+        "Không thể gợi ý bộ thẻ nào cho {}.",
+    ),
+    (
+        "The deck analysis stopped before it finished.",
+        "Phân tích deck đã dừng trước khi hoàn tất.",
+    ),
+    (
+        "The deck analysis stopped unexpectedly.",
+        "Phân tích deck đã dừng bất ngờ.",
+    ),
+    (
+        "The AI deck changed a locked slot; using the local deep analysis.",
+        "Deck AI đã thay đổi ô bị khoá; dùng phân tích sâu cục bộ.",
+    ),
+    ("Card score: {}", "Điểm thẻ: {}"),
+    ("Stats: {}", "Chỉ số: {}"),
+    ("Skills: {}", "Skill: {}"),
+    ("Deck", "Deck"),
+    ("Card {}", "Thẻ {}"),
+    (
+        "Card-by-card stat & skill audit",
+        "Kiểm tra chỉ số & skill từng thẻ",
+    ),
+    ("Deck score: {}", "Điểm deck: {}"),
+    ("Deep analysis & 6-card synergy", "Phân tích sâu & synergy 6 thẻ"),
+    ("Expected SP (simulation): {}", "SP dự kiến (mô phỏng): {}"),
+    (
+        "How many distinct 6-card sets to analyze (1 or 3)",
+        "Số bộ 6 thẻ riêng cần phân tích (1 hoặc 3)",
+    ),
+    ("Key skills from the deck", "Skill chính từ deck"),
+    ("LB{} Lv{}", "LB{} Lv{}"),
+    (
+        "Let the configured AI model review the finished analysis. Without a provider, or when the AI call fails, the deep local analysis is used instead.",
+        "Để model AI đã cấu hình rà soát bản phân tích hoàn tất. Nếu chưa có nhà cung cấp hoặc gọi AI thất bại, phân tích sâu cục bộ sẽ được dùng thay thế.",
+    ),
+    ("MLB Lv{}", "MLB Lv{}"),
+    (
+        "No recommended deck matches these filters.",
+        "Không có deck đề xuất nào khớp bộ lọc này.",
+    ),
+    (
+        "Restart the deep analysis for this Umamusume and ignore the cached result.",
+        "Chạy lại phân tích sâu cho Umamusume này và bỏ qua kết quả đã lưu cache.",
+    ),
+    ("Score {}", "Điểm {}"),
+    ("Sets", "Số bộ"),
+    ("Strengths", "Điểm mạnh"),
+    ("Warnings", "Cảnh báo"),
+    ("{} [{}]", "{} [{}]"),
+    ("{} {}/{}", "{} {}/{}"),
+    ("↻ Re-analyze", "↻ Phân tích lại"),
+    ("⚙ AI settings", "⚙ Cài đặt AI"),
+    ("⚠ {}", "⚠ {}"),
+    ("✅ {}", "✅ {}"),
+    ("✖ Cancel", "✖ Huỷ"),
+    ("🤖 Use AI", "🤖 Dùng AI"),
+    ("🤝 Friend · MLB Lv{}", "🤝 Mượn · MLB Lv{}"),
+    ("Deep deck analysis", "Phân tích deck sâu"),
+    ("🤖 AI", "🤖 AI"),
+    (
+        "Let the configured AI model review and refine the deep 6-card analysis; falls back to the local deep analysis when no provider is configured.",
+        "Để model AI đã cấu hình rà soát và tinh chỉnh phân tích 6 thẻ chuyên sâu; tự quay về phân tích sâu cục bộ khi chưa có nhà cung cấp.",
+    ),
+    (
+        "Pick a trainee before recommending a deck.",
+        "Chọn một trainee trước khi gợi ý deck.",
+    ),
+    ("Deep deck recommendation", "Gợi ý deck sâu"),
+    ("Deep analysis applied: {}", "Đã áp dụng phân tích sâu: {}"),
+    (
+        "The deck analysis found no legal 6-card deck for this plan.",
+        "Phân tích deck không tìm được bộ 6 thẻ hợp lệ cho kế hoạch này.",
+    ),
+    ("Stat bonus", "Cộng chỉ số"),
+    (
+        "At least one source must stay enabled.",
+        "Cần giữ ít nhất một nguồn dữ liệu đang bật.",
+    ),
+    (
+        "Configure the local Global game folder in Settings → Game audio first.",
+        "Hãy cấu hình thư mục game Global cục bộ trong Cài đặt → Âm thanh game trước.",
+    ),
+    (
+        "Configure the local JP game folder in Settings → Game audio first.",
+        "Hãy cấu hình thư mục game JP cục bộ trong Cài đặt → Âm thanh game trước.",
+    ),
+    (
+        "Sync uma.moe data in Settings → Data and updates to use this source.",
+        "Hãy đồng bộ dữ liệu uma.moe trong Cài đặt → Dữ liệu và cập nhật để dùng nguồn này.",
+    ),
+    (
+        "uma.moe data not cached yet — sync in Settings → Data and updates → uma.moe API",
+        "Chưa có dữ liệu uma.moe trong cache — hãy đồng bộ tại Cài đặt → Dữ liệu và cập nhật → uma.moe API",
+    ),
+    (
+        "Local Global master.mdb: {} profiles",
+        "master.mdb Local Global: {} hồ sơ",
+    ),
+    (
+        "Local JP master.mdb: {} profiles",
+        "master.mdb Local JP: {} hồ sơ",
+    ),
+    ("Reading {} profiles…", "Đang đọc hồ sơ {}…"),
+    ("{}: not configured", "{}: chưa cấu hình"),
+    ("Local Global master.mdb", "Local Global master.mdb"),
+    ("Local JP master.mdb", "Local JP master.mdb"),
+    (
+        "Waiting for enabled sources to finish loading, or re-enable Global DB.",
+        "Đang chờ các nguồn đã bật tải xong, hoặc hãy bật lại Global DB.",
+    ),
+    (
+        "No Umamusume match the enabled sources yet. Sync uma.moe, configure a local game folder, or enable Global DB.",
+        "Chưa có Umamusume nào khớp với các nguồn đã bật. Hãy đồng bộ uma.moe, cấu hình thư mục game cục bộ hoặc bật Global DB.",
+    ),
+    ("Suggested next", "Gợi ý tiếp theo"),
+    (
+        "Generating follow-up suggestions…",
+        "Đang tạo gợi ý tiếp theo…",
+    ),
+    ("💡 Follow-up suggestions", "💡 Gợi ý câu hỏi tiếp theo"),
+    (
+        "After each completed reply, show 3 clickable follow-up prompts based on the last question and answer. Uses zero extra tokens when the model includes them inline; falls back cleanly to a short background request or local suggestions.",
+        "Sau mỗi câu trả lời hoàn tất, hiển thị 3 gợi ý câu hỏi tiếp theo có thể bấm dựa trên câu hỏi và câu trả lời vừa rồi. Không tốn thêm token khi model trả kèm trực tiếp; nếu thiếu sẽ tự chuyển sang yêu cầu nền ngắn hoặc gợi ý cục bộ.",
+    ),
+    (
+        "Show 3 follow-up suggestions after each reply",
+        "Hiển thị 3 gợi ý câu hỏi tiếp theo sau mỗi câu trả lời",
+    ),
+    (
+        "Run a quick simulation to compare builds for {}.",
+        "Chạy mô phỏng nhanh để so sánh các build cho {}.",
+    ),
+    (
+        "Suggest the best support card deck I own for {}.",
+        "Gợi ý bộ support card tốt nhất tôi sở hữu cho {}.",
+    ),
+    (
+        "Which skills and sparks should I prioritize for {}?",
+        "Nên ưu tiên những skill và spark nào cho {}?",
+    ),
+    (
+        "Compare {} with another strong card I own.",
+        "So sánh {} với một support card mạnh khác tôi sở hữu.",
+    ),
+    (
+        "Which Umamusume use {} best in the current scenario?",
+        "Những Umamusume nào dùng {} tốt nhất ở scenario hiện tại?",
+    ),
+    (
+        "Check {}'s key effects at my owned LB and level.",
+        "Kiểm tra hiệu ứng chính của {} ở LB và level tôi đang sở hữu.",
+    ),
+    (
+        "Show the best style ranking and decks for {}.",
+        "Xem xếp hạng style và deck tốt nhất cho {}.",
+    ),
+    (
+        "Check the stamina requirement and key accel skills for {}.",
+        "Kiểm tra yêu cầu Stamina và các skill tăng tốc chính cho {}.",
+    ),
+    (
+        "Which of my owned umas fits {} best?",
+        "Uma nào tôi sở hữu hợp với {} nhất?",
+    ),
+    (
+        "Verify these recommendations with a race simulation.",
+        "Kiểm chứng các gợi ý này bằng mô phỏng đua.",
+    ),
+    (
+        "Compare these decks with my owned LB/level effects.",
+        "So sánh các deck này theo hiệu ứng ở LB/level tôi đang có.",
+    ),
+    (
+        "List the highest-value skills and SP priorities for this build.",
+        "Liệt kê các skill giá trị cao nhất và thứ tự ưu tiên SP cho build này.",
+    ),
+    (
+        "Check stamina safety and possible skill swaps.",
+        "Kiểm tra độ an toàn Stamina và các skill có thể thay thế.",
+    ),
+    (
+        "Turn this recommendation into a saved career plan draft.",
+        "Chuyển gợi ý này thành bản nháp kế hoạch career.",
+    ),
+    (
+        "Compare the top 2 alternatives and explain the trade-offs.",
+        "So sánh 2 phương án tốt nhất và giải thích sự đánh đổi.",
+    ),
+    (
+        "Check what would improve this build most next.",
+        "Kiểm tra yếu tố nào sẽ cải thiện build này nhiều nhất tiếp theo.",
+    ),
+    (
+        "Which owned cards or umas should I prioritize next?",
+        "Tôi nên ưu tiên nâng cấp card hoặc uma nào tiếp theo?",
+    ),
+    // Phase 4: Unified Thinking & Reasoning Engine.
+    ("Enhanced", "Tăng cường"),
+    ("Low", "Thấp"),
+    ("Deep", "Sâu"),
+    ("Native thinking · {}", "Suy luận gốc · {}"),
+    (
+        "Native thinking + structured checklist · {}",
+        "Suy luận gốc + checklist có cấu trúc · {}",
+    ),
+    ("Structured reasoning · {}", "Suy luận có cấu trúc · {}"),
+    (
+        "Simulated thinking (non-thinking model) · {}",
+        "Suy luận mô phỏng (model không có thinking) · {}",
+    ),
+    ("Thinking off", "Đã tắt suy luận"),
+    (
+        "🧠 Thinking: native reasoning tokens supported",
+        "🧠 Thinking: hỗ trợ reasoning token gốc",
+    ),
+    ("🧠 Thinking & Reasoning", "🧠 Thinking & Reasoning"),
+    (
+        "Gives non-thinking models structured simulated thinking (<think>…</think>) and lets thinking models optionally layer UmaYu's verification checklist for higher accuracy. Also adds leading \"reasoning\" deliberation to Deck and Inheritance AI advisors.",
+        "Trang bị suy luận mô phỏng có cấu trúc (<think>…</think>) cho các model không có thinking, và cho phép model có thinking tùy chọn chồng thêm checklist kiểm chứng của UmaYu để tăng độ chính xác. Đồng thời bổ sung bước phân tích \"reasoning\" ở đầu JSON cho cố vấn Deck và Kế thừa bằng AI.",
+    ),
+    (
+        "Use native thinking when supported, or simulated thinking automatically when not",
+        "Dùng thinking gốc khi model hỗ trợ, hoặc tự động dùng suy luận mô phỏng khi không có",
+    ),
+    (
+        "Always layer UmaYu's structured verification checklist (all models)",
+        "Luôn áp dụng checklist kiểm chứng có cấu trúc của UmaYu (mọi model)",
+    ),
+    (
+        "Disable thinking directives and advisor reasoning config",
+        "Tắt chỉ dẫn suy luận và cấu hình reasoning cho advisor",
+    ),
+    (
+        "Concise 3-bullet check and smaller reasoning budget",
+        "Kiểm tra ngắn gọn 3 gạch đầu dòng và ngân sách reasoning nhỏ",
+    ),
+    (
+        "Balanced 4-step Uma Musume verification",
+        "Kiểm chứng cân bằng 4 bước theo luật Uma Musume",
+    ),
+    (
+        "Thorough analysis with explicit legality self-critique",
+        "Phân tích kỹ lưỡng kèm bước tự phản biện kiểm tra tính hợp lệ",
+    ),
+    (
+        "Show collapsible thought process in Ask chat",
+        "Hiển thị khối quá trình suy nghĩ thu gọn được trong Ask",
+    ),
+    (
+        "Use structured reasoning in Deck & Inheritance AI advisors",
+        "Dùng suy luận có cấu trúc cho cố vấn Deck và Kế thừa bằng AI",
+    ),
+    ("Reasoning (Simulated)…", "Đang suy luận (Mô phỏng)…"),
+    ("Thinking…", "Đang suy nghĩ…"),
+    ("Thought process · Simulated", "Quá trình suy nghĩ · Mô phỏng"),
+    ("Thought process", "Quá trình suy nghĩ"),
+    ("Collapse thought process", "Thu gọn quá trình suy nghĩ"),
+    ("Expand thought process", "Mở rộng quá trình suy nghĩ"),
+    ("Deliberating…", "Đang cân nhắc…"),
+    // Phase 2 (Plan1): Manual Thinking Toggle & Always-On lock.
+    (
+        "Built-in thinking (always on) · {}",
+        "Thinking tích hợp sẵn (luôn bật) · {}",
+    ),
+    (
+        "Built-in thinking (always on) + checklist · {}",
+        "Thinking tích hợp sẵn (luôn bật) + checklist · {}",
+    ),
+    (
+        "Enable Thinking & Reasoning",
+        "Bật Thinking & Reasoning",
+    ),
+    (
+        "🔒 Always on automatically for this model",
+        "🔒 Luôn bật tự động cho model này",
+    ),
+    (
+        "Built-in thinking is always enabled automatically on this model and cannot be turned off.",
+        "Thinking tích hợp sẵn luôn tự động bật trên model này và không thể tắt.",
+    ),
+    (
+        "Built-in thinking is always enabled automatically on this model. Click to open Settings.",
+        "Thinking tích hợp sẵn luôn tự động bật trên model này. Nhấp để mở Cài đặt.",
+    ),
+    (
+        "Click to toggle ON/OFF · Right-click for Settings",
+        "Nhấp để bật/tắt · Chuột phải để mở Cài đặt",
+    ),
+    ("Thinking enabled", "Đã bật thinking"),
+    ("Thinking disabled", "Đã tắt thinking"),
+    (
+        "Thinking enabled for next turns (full prompt refreshes on a new chat).",
+        "Đã bật thinking cho các lượt tiếp theo (prompt đầy đủ làm mới ở chat mới).",
+    ),
+    (
+        "Thinking disabled for next turns (full prompt refreshes on a new chat).",
+        "Đã tắt thinking cho các lượt tiếp theo (prompt đầy đủ làm mới ở chat mới).",
+    ),
+    // Phase 3 (Plan1): API key paste normalization, Show/Hide and inline save feedback.
+    ("Show key", "Hiện key"),
+    ("Hide key", "Ẩn key"),
+    (
+        "Paste your API key above first",
+        "Hãy dán API key vào ô phía trên trước",
+    ),
+    ("The key is empty.", "Key đang trống."),
+    (
+        "The key has spaces around it.",
+        "Key có khoảng trắng ở đầu hoặc cuối.",
+    ),
+    (
+        "The key contains a control character.",
+        "Key chứa ký tự điều khiển không hợp lệ.",
+    ),
+    (
+        "The key contains characters that are not ASCII.",
+        "Key chứa ký tự không phải ASCII.",
+    ),
+    ("The key contains a space.", "Key chứa khoảng trắng."),
+    (
+        "An Anthropic key starts with sk-ant-.",
+        "Key Anthropic phải bắt đầu bằng sk-ant-.",
+    ),
+    (
+        "A Google AI key starts with AIza.",
+        "Key Google AI phải bắt đầu bằng AIza.",
+    ),
+    (
+        "The key is too short to be real.",
+        "Key quá ngắn nên không hợp lệ.",
+    ),
+    (
+        "The key is too long to be real.",
+        "Key quá dài nên không hợp lệ.",
+    ),
+    // Phase 4 (Plan1): Hybrid Local + Online Web Search (native + opt-in SerpAPI).
+    ("Search ON", "Tìm web BẬT"),
+    ("Search OFF", "Tìm web TẮT"),
+    ("SerpAPI ON", "SerpAPI BẬT"),
+    ("Key needed", "Cần key"),
+    ("Sources", "Nguồn"),
+    ("Searching the web…", "Đang tìm trên web…"),
+    ("Searched the web", "Đã tìm trên web"),
+    ("Web search enabled", "Đã bật tìm kiếm web"),
+    ("Web search disabled", "Đã tắt tìm kiếm web"),
+    ("SerpAPI web search enabled", "Đã bật tìm kiếm web SerpAPI"),
+    ("SerpAPI web search disabled", "Đã tắt tìm kiếm web SerpAPI"),
+    (
+        "Save a SerpAPI key in Settings → AI assistant to enable web search for this model.",
+        "Hãy lưu key SerpAPI trong Cài đặt → Trợ lý AI để bật tìm kiếm web cho model này.",
+    ),
+    (
+        "Hybrid Local + Native Web Search is ON. Click to turn OFF · Right-click for Settings.",
+        "Tìm kiếm kết hợp (Cục bộ + Web gốc) đang BẬT. Bấm để TẮT · Chuột phải để mở Cài đặt.",
+    ),
+    (
+        "Web Search is OFF (using local game data only). Click to turn ON · Right-click for Settings.",
+        "Tìm kiếm Web đang TẮT (chỉ dùng dữ liệu cục bộ). Bấm để BẬT · Chuột phải để mở Cài đặt.",
+    ),
+    (
+        "Hybrid Local + SerpAPI Web Search is ON (max 4 queries/question). Click to turn OFF · Right-click for Settings.",
+        "Tìm kiếm kết hợp (Cục bộ + SerpAPI) đang BẬT (tối đa 4 truy vấn/câu hỏi). Bấm để TẮT · Chuột phải để mở Cài đặt.",
+    ),
+    (
+        "This model has no native web search. Add a SerpAPI key in Settings → AI assistant to enable online search.",
+        "Model này không có tìm kiếm web gốc. Thêm key SerpAPI trong Cài đặt → Trợ lý AI để bật tìm kiếm trực tuyến.",
+    ),
+    (
+        "This model has no native web search (default OFF). Click to toggle SerpAPI search (requires SerpAPI key) · Right-click for Settings.",
+        "Model này không có tìm kiếm web gốc (mặc định TẮT). Bấm để bật/tắt SerpAPI (cần key SerpAPI) · Chuột phải để mở Cài đặt.",
+    ),
+    ("🌐 Web Search", "🌐 Tìm kiếm Web"),
+    (
+        "Combine UmaYu's local game data with live web search for recent banners, new scenarios, and meta shifts. Local game data always takes priority; web-sourced facts are labeled as online search.",
+        "Kết hợp dữ liệu game cục bộ của UmaYu với tìm kiếm web trực tiếp cho banner mới, scenario mới và thay đổi meta. Dữ liệu cục bộ luôn được ưu tiên; thông tin từ web được gắn nhãn tìm kiếm trực tuyến.",
+    ),
+    (
+        "Enable native web search on supported models (Gemini, Claude) — default ON",
+        "Bật tìm kiếm web gốc trên model hỗ trợ (Gemini, Claude) — mặc định BẬT",
+    ),
+    (
+        "Enable third-party SerpAPI search on non-native models (Ollama, OpenCode) — default OFF",
+        "Bật tìm kiếm SerpAPI bên thứ ba trên model không hỗ trợ gốc (Ollama, OpenCode) — mặc định TẮT",
+    ),
+    (
+        "Use online search in Deck & Inheritance AI advisors",
+        "Dùng tìm kiếm trực tuyến trong cố vấn AI Deck & Inheritance",
+    ),
+    (
+        "Privacy notice: Ollama stays local, but SerpAPI search queries leave your PC to serpapi.com (personal paths, trainer name, and secrets are scrubbed).",
+        "Lưu ý quyền riêng tư: Ollama vẫn chạy cục bộ, nhưng truy vấn tìm kiếm SerpAPI sẽ gửi tới serpapi.com (đường dẫn cục bộ, tên trainer và bí mật đều được xóa lọc).",
+    ),
+    (
+        "SerpAPI key stored in Windows Credential Vault (DPAPI)",
+        "Key SerpAPI đã lưu trong Windows Credential Vault (DPAPI)",
+    ),
+    (
+        "SerpAPI key loaded from SERPAPI_API_KEY",
+        "Key SerpAPI được nạp từ biến môi trường SERPAPI_API_KEY",
+    ),
+    (
+        "No SerpAPI key configured — third-party search will stay inactive",
+        "Chưa có key SerpAPI — tìm kiếm bên thứ ba sẽ tạm tắt",
+    ),
+    (
+        "Optional: add a SerpAPI key for Ollama / OpenCode web search",
+        "Tùy chọn: thêm key SerpAPI để tìm kiếm web cho Ollama / OpenCode",
+    ),
+    (
+        "Paste your SerpAPI key from serpapi.com",
+        "Dán key SerpAPI từ serpapi.com",
+    ),
+    ("🔌 Verify key", "🔌 Kiểm tra key"),
+    (
+        "Checks GET /account.json on serpapi.com without consuming search credits.",
+        "Kiểm tra GET /account.json trên serpapi.com mà không tốn lượt tìm kiếm.",
+    ),
+    ("Get key at serpapi.com", "Lấy key tại serpapi.com"),
+    (
+        "The key has characters a key cannot contain.",
+        "Key chứa ký tự không hợp lệ.",
+    ),
+    (
+        "✔ Verified · {} · {} · {} searches left",
+        "✔ Đã xác minh · {} · {} · còn {} lượt tìm",
+    ),
+    (
+        "✔ Verified · {} · {}",
+        "✔ Đã xác minh · {} · {}",
+    ),
+    (
+        "✨ Refine recommended decks with AI",
+        "✨ Tinh chỉnh deck đề xuất bằng AI",
+    ),
+    ("AI off", "AI tắt"),
+    ("⤢ Expand", "⤢ Mở rộng"),
+    ("⤡ Compact", "⤡ Thu gọn"),
+    ("Expand the AI chat box", "Mở rộng khung trò chuyện AI"),
+    ("Make the AI chat box compact", "Thu gọn khung trò chuyện AI"),
+    ("✔ Copied", "✔ Đã sao chép"),
+    (
+        "Enter to send · Shift+Enter for new line",
+        "Enter để gửi · Shift+Enter để xuống dòng",
+    ),
+    ("↺ Reset to original", "↺ Khôi phục bản gốc"),
+    ("More Stamina", "Thêm Stamina"),
+    ("More Speed / Wit", "Thêm Speed / Wit"),
+    ("Focus Gold Recovery", "Ưu tiên Gold Recovery"),
+    ("Owned cards only", "Chỉ thẻ đang sở hữu"),
+    ("Swap Friend Borrow", "Đổi thẻ Friend Borrow"),
+    (
+        "Apply this adjustment prompt to the current decks",
+        "Áp dụng gợi ý tinh chỉnh này cho các bộ deck hiện tại",
+    ),
+    ("You", "Bạn"),
+    ("AI", "AI"),
+    ("Send", "Gửi"),
+    (
+        "Tell AI what to adjust (e.g., 'I have Kitasan 1LB, borrow Kitasan MLB, add Stamina for 3200m')…",
+        "Cho AI biết cần chỉnh gì (vd: 'Mình có Kitasan 1LB, mượn Kitasan MLB, thêm Stamina cho 3200m')…",
+    ),
+    (
+        "Refining decks and re-simulating…",
+        "Đang tinh chỉnh deck và mô phỏng lại…",
+    ),
+    (
+        "Refined decks updated and re-simulated.",
+        "Đã cập nhật và mô phỏng lại các bộ deck sau tinh chỉnh.",
+    ),
+    (
+        "Undid the last deck refinement.",
+        "Đã hoàn tác lần tinh chỉnh deck gần nhất.",
+    ),
+    (
+        "Restored the original recommended decks.",
+        "Đã khôi phục các bộ deck đề xuất ban đầu.",
+    ),
+    (
+        "Updated the recommended decks based on your request.",
+        "Đã cập nhật các bộ deck đề xuất theo yêu cầu của bạn.",
+    ),
+    (
+        "Enter a refinement request before sending.",
+        "Hãy nhập yêu cầu tinh chỉnh trước khi gửi.",
+    ),
+    ("Refinement cancelled.", "Đã hủy tinh chỉnh."),
+    (
+        "Enable '🤖 Use AI' to refine recommended decks with AI.",
+        "Hãy bật '🤖 Use AI' để tinh chỉnh deck đề xuất bằng AI.",
+    ),
+    (
+        "No AI provider is configured in Settings → AI assistant.",
+        "Chưa cấu hình AI provider trong Settings → AI assistant.",
+    ),
+    (
+        "Kept your requested card override(s) — check the ⚠ warning(s) below.",
+        "Đã giữ các thẻ bạn yêu cầu ghi đè — kiểm tra cảnh báo ⚠ bên dưới.",
+    ),
+    (
+        "⚠ Missing mandatory {} core card (kept per your request).",
+        "⚠ Thiếu thẻ lõi bắt buộc của {} (vẫn giữ theo yêu cầu của bạn).",
+    ),
+    (
+        "⚠ Uses unowned card(s) despite Owned-only filter: {} (kept per your request).",
+        "⚠ Có thẻ chưa sở hữu dù đang bật chỉ thẻ sở hữu: {} (vẫn giữ theo yêu cầu của bạn).",
+    ),
+    (
+        "Refined set {} is missing its cards list.",
+        "Bộ tinh chỉnh {} bị thiếu danh sách thẻ.",
+    ),
+    (
+        "Refined set {} must list exactly 5 own cards.",
+        "Bộ tinh chỉnh {} phải liệt kê đúng 5 thẻ sở hữu.",
+    ),
+    (
+        "Refined set {} has a card without a valid id.",
+        "Bộ tinh chỉnh {} có thẻ không có id hợp lệ.",
+    ),
+    (
+        "Refined set {} is missing a valid Friend Borrow id.",
+        "Bộ tinh chỉnh {} bị thiếu id Friend Borrow hợp lệ.",
+    ),
+    (
+        "Refined set {} breaks the deck rules.",
+        "Bộ tinh chỉnh {} vi phạm quy tắc deck.",
+    ),
+    ("Refined Set {}", "Bộ tinh chỉnh {}"),
+    // Phase 1: Hardened Encrypted Vault & Process Hardening.
+    (
+        "🔐 Stored in encrypted vault.dat (DPAPI)",
+        "🔐 Đã lưu trong vault.dat được mã hóa (DPAPI)",
+    ),
+    (
+        "🔐 Moved to encrypted vault.dat (DPAPI)",
+        "🔐 Đã chuyển sang vault.dat được mã hóa (DPAPI)",
+    ),
+    (
+        "Key saved to encrypted vault.dat (DPAPI).",
+        "Đã lưu khóa vào vault.dat được mã hóa (DPAPI).",
+    ),
+    (
+        "Saved the uma.moe API key in encrypted vault.dat.",
+        "Đã lưu khóa API uma.moe vào vault.dat được mã hóa.",
+    ),
+    (
+        "Encrypt the key with DPAPI and store it in vault.dat",
+        "Mã hóa khóa bằng DPAPI và lưu vào vault.dat",
+    ),
+    (
+        "Remove the uma.moe API key from vault.dat",
+        "Xóa khóa API uma.moe khỏi vault.dat",
+    ),
+    (
+        "Hide key (auto-hides after 15 s)",
+        "Ẩn khóa (tự ẩn sau 15 giây)",
+    ),
+    (
+        "Show key (auto-hides after 15 s)",
+        "Hiện khóa (tự ẩn sau 15 giây)",
+    ),
+    (
+        "🔐 Encrypted Vault & Master Passphrase",
+        "🔐 Kho mã hóa & Mật khẩu khóa chính",
+    ),
+    ("DPAPI + Domain Entropy", "DPAPI + Entropy động"),
+    (
+        "Master Passphrase · AES-256-GCM",
+        "Mật khẩu khóa chính · AES-256-GCM",
+    ),
+    ("🔒 Locked", "🔒 Đang khóa"),
+    ("🔓 Unlocked", "🔓 Đã mở khóa"),
+    ("RAM sealed + VirtualLock", "RAM niêm phong + VirtualLock"),
+    ("RAM sealed", "RAM niêm phong"),
+    ("RAM sealing unavailable", "Không thể niêm phong RAM"),
+    (
+        "Process hardening {}/{}",
+        "Gia cố tiến trình {}/{}",
+    ),
+    (
+        "🔒 Vault is locked — unlock it to use saved API keys.",
+        "🔒 Kho bảo mật đang khóa — hãy mở khóa để dùng API key đã lưu.",
+    ),
+    ("🔒 Unlock vault", "🔒 Mở khóa kho"),
+    ("🔒 Lock vault now", "🔒 Khóa kho ngay"),
+    (
+        "Vault unlocked. Saved API keys are ready.",
+        "Đã mở khóa kho. Các API key đã lưu sẵn sàng sử dụng.",
+    ),
+    (
+        "Vault locked and RAM keys wiped.",
+        "Đã khóa kho và xóa khóa trong RAM.",
+    ),
+    (
+        "Master passphrase saved (AES-256-GCM).",
+        "Đã lưu mật khẩu khóa chính (AES-256-GCM).",
+    ),
+    (
+        "Master passphrase removed. Vault now uses DPAPI + domain entropy.",
+        "Đã gỡ mật khẩu khóa chính. Kho hiện dùng DPAPI + entropy động.",
+    ),
+    (
+        "Enter your master passphrase to unlock saved API keys.",
+        "Nhập mật khẩu khóa chính để mở khóa các API key đã lưu.",
+    ),
+    ("Master passphrase", "Mật khẩu khóa chính"),
+    ("Current passphrase", "Mật khẩu hiện tại"),
+    ("New passphrase (min 8 chars)", "Mật khẩu mới (tối thiểu 8 ký tự)"),
+    ("Confirm new passphrase", "Xác nhận mật khẩu mới"),
+    ("Set master passphrase", "Đặt mật khẩu khóa chính"),
+    ("Change master passphrase", "Đổi mật khẩu khóa chính"),
+    ("Remove master passphrase", "Gỡ mật khẩu khóa chính"),
+    (
+        "Change or remove your master passphrase (requires your current passphrase):",
+        "Đổi hoặc gỡ mật khẩu khóa chính (cần nhập mật khẩu hiện tại):",
+    ),
+    (
+        "Optional: add a master passphrase (PBKDF2-HMAC-SHA256 210k + AES-256-GCM) on top of DPAPI so other processes under your Windows account cannot read saved keys.",
+        "Tùy chọn: thêm mật khẩu khóa chính (PBKDF2-HMAC-SHA256 210k + AES-256-GCM) chồng lên DPAPI để tiến trình khác dưới cùng tài khoản Windows không thể đọc khóa đã lưu.",
+    ),
+    ("Deriving vault key…", "Đang dẫn xuất khóa bảo mật…"),
+    // Phase 3: Global Developer mode & Race 3D gating.
+    (
+        "Advanced (Developer mode)",
+        "Tùy chọn nâng cao (Chế độ nhà phát triển)",
+    ),
+    ("Developer mode", "Chế độ nhà phát triển"),
+    ("Developer", "Nhà phát triển"),
+    (
+        "Enable to reveal experimental developer features such as 3D Race Simulation (UmaYuLive) in Race sim.",
+        "Bật để hiển thị các tính năng thử nghiệm dành cho nhà phát triển như Mô phỏng đua 3D (UmaYuLive) trong Race sim.",
+    ),
+    ("Developer mode enabled.", "Đã bật chế độ nhà phát triển."),
+    ("Developer mode turned off.", "Đã tắt chế độ nhà phát triển."),
+    (
+        "Developer mode turned off and Race 3D stopped.",
+        "Đã tắt chế độ nhà phát triển và dừng Race 3D.",
+    ),
+    ("🏁 Race 3D", "🏁 Race 3D"),
+    // Phase 4: Command Code Provider API support.
+    (
+        "⚡ Command Code API · your key",
+        "⚡ Command Code API · key của bạn",
+    ),
+    (
+        "Access curated Claude, GPT, Gemini, and open models via Command Code Provider API with your key.",
+        "Dùng các model Claude, GPT, Gemini và mã nguồn mở qua Command Code Provider API bằng key của bạn.",
+    ),
+    (
+        "Command Code rejected the request because CommandCode-Session-Id was missing or invalid (session_id_required). Start a new conversation or retry.",
+        "Command Code từ chối yêu cầu vì thiếu hoặc sai header CommandCode-Session-Id (session_id_required). Hãy tạo cuộc trò chuyện mới hoặc thử lại.",
+    ),
+    (
+        "Command Code API error ({}): {}",
+        "Lỗi Command Code API ({}): {}",
+    ),
+    ("Command Code API error: {}", "Lỗi Command Code API: {}"),
+    (
+        "Not a usable Command Code model id: {}",
+        "ID model Command Code không hợp lệ: {}",
+    ),
+    (
+        "invalid Command Code API JSON: {}",
+        "JSON trả về từ Command Code API không hợp lệ: {}",
+    ),
+    (
+        "No Command Code API key. Enter one in ⚙ Settings → AI assistant or set COMMAND_CODE_API_KEY.",
+        "Chưa có Command Code API key. Hãy nhập trong ⚙ Cài đặt → Trợ lý AI hoặc đặt biến môi trường COMMAND_CODE_API_KEY.",
+    ),
+    (
+        "Save your key and click Verify key & Refresh models to load the live Command Code model list, or enter a model ID below.",
+        "Lưu key và nhấn Kiểm tra key & Làm mới model để tải danh sách model Command Code mới nhất, hoặc nhập ID model thủ công bên dưới.",
+    ),
+    ("Custom model ID:", "ID model tùy chỉnh:"),
+    (
+        "🛡 Automatically sends CommandCode-Session-Id per conversation",
+        "🛡 Tự động gửi CommandCode-Session-Id riêng cho mỗi cuộc trò chuyện",
+    ),
+    (
+        "🔌 Verify key & Refresh models",
+        "🔌 Kiểm tra key & Làm mới model",
+    ),
+    (
+        "Calls GET /provider/v1/models on api.commandcode.ai to verify TLS and load live models without spending chat tokens.",
+        "Gọi GET /provider/v1/models trên api.commandcode.ai để kiểm tra TLS và tải danh sách model mà không tốn token chat.",
+    ),
+    (
+        "Requests connect only to api.commandcode.ai/provider/v1 over TLS 1.3/1.2. You can also supply COMMAND_CODE_API_KEY via environment variable. Docs:",
+        "Yêu cầu chỉ kết nối tới api.commandcode.ai/provider/v1 qua TLS 1.3/1.2. Bạn cũng có thể cấp key bằng biến môi trường COMMAND_CODE_API_KEY. Tài liệu:",
+    ),
+    ("{} tokens", "{} token"),
+    (
+        "Connects straight to api.anthropic.com, generativelanguage.googleapis.com or api.commandcode.ai instead of through the system proxy. Turn it on when you do not trust what sits between this PC and the internet.",
+        "Kết nối thẳng tới api.anthropic.com, generativelanguage.googleapis.com hoặc api.commandcode.ai thay vì qua proxy hệ thống. Bật khi bạn không tin tưởng lớp trung gian giữa máy tính và internet.",
     ),
 ];

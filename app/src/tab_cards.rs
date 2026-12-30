@@ -222,6 +222,18 @@ pub(crate) struct ArtQueue {
     watch: Option<u32>,
 }
 
+impl ArtQueue {
+    /// Whether this card id has already been queued for download.
+    pub(crate) fn is_queued(&self, id: u32) -> bool {
+        self.seen.contains(&id)
+    }
+
+    /// Downloads waiting or running right now.
+    pub(crate) fn in_flight(&self) -> usize {
+        self.pending.len() + self.running.len()
+    }
+}
+
 impl Default for CardsState {
     fn default() -> Self {
         Self {
@@ -1981,7 +1993,7 @@ impl App {
     }
 
     /// Queue card art to download from uma.guide (not in tests or screenshot runs).
-    fn queue_art(&mut self, ids: impl IntoIterator<Item = u32>) {
+    pub(crate) fn queue_art(&mut self, ids: impl IntoIterator<Item = u32>) {
         if cfg!(test) || std::env::var_os("UMALORD_SCREENSHOT").is_some() || self.root.is_none() {
             return;
         }
@@ -1993,7 +2005,7 @@ impl App {
     }
 
     /// Start queued downloads, four at a time, and collect finished ones.
-    fn pump_art(&mut self, ctx: &egui::Context) {
+    pub(crate) fn pump_art(&mut self, ctx: &egui::Context) {
         let mut done = Vec::new();
         self.cards.art.running.retain(|rx| match rx.try_recv() {
             Ok(r) => {
@@ -2169,22 +2181,66 @@ impl App {
             );
             return;
         };
-        let level = u32::from(card.level);
+        let owned_level = u32::from(card.level);
         let max_level = u32::from(card.rarity.max_level(4));
+        let preview_id = egui::Id::unique(("cards_preview_lb", card.id));
+        let mut preview_lb = ui
+            .ctx()
+            .data(|d| d.get_temp::<u8>(preview_id))
+            .unwrap_or(card.lb)
+            .min(4);
+        let is_previewing = preview_lb != card.lb;
+        let level = if is_previewing {
+            u32::from(card.rarity.max_level(preview_lb))
+        } else {
+            owned_level
+        };
 
         card_explained(
             ui,
             "Support effects",
             "What the card adds to training. Green numbers in the last column are what you'd gain by maxing it.",
             |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(t!("Preview LB")).size(12.5).color(p.weak));
+                    if crate::ui_util::lb_selector(
+                        ui,
+                        &mut preview_lb,
+                        Some(card.rarity),
+                        5.0,
+                        ("cards_preview_lb_sel", card.id),
+                    ) {
+                        ui.ctx().data_mut(|d| d.insert_temp(preview_id, preview_lb));
+                    }
+                    if is_previewing
+                        && ui
+                            .small_btn(t!("↺ Reset"))
+                            .on_hover_text(t!("Return to your owned LB and level"))
+                            .clicked()
+                    {
+                        preview_lb = card.lb;
+                        ui.ctx().data_mut(|d| d.remove::<u8>(preview_id));
+                    }
+                });
+                ui.add_space(4.0);
+                let col_hdr = if is_previewing {
+                    tf!(
+                        "Preview {} · Lv {}",
+                        crate::ui_util::lb_label(preview_lb),
+                        level
+                    )
+                } else {
+                    tf!("Yours · Lv {}", level)
+                };
                 egui::Grid::new("card_effects")
-                    .num_columns(3)
+                    .num_columns(4)
                     .striped(true)
-                    .spacing([18.0, 5.0])
+                    .spacing([14.0, 5.0])
                     .show(ui, |ui| {
                         ui.label(RichText::new(t!("Effect")).color(p.weak));
-                        ui.label(RichText::new(tf!("Yours · Lv {}", level)).color(p.weak));
+                        ui.label(RichText::new(col_hdr).color(p.weak));
                         ui.label(RichText::new(tf!("MLB · Lv {}", max_level)).color(p.weak));
+                        ui.label(RichText::new("Δ").color(p.weak));
                         ui.end_row();
                         for e in &info.effects {
                             let now = effect_at(&e.points, level);
@@ -2199,10 +2255,20 @@ impl App {
                             ));
                             let max_text = max.map_or("—".to_string(), |v| v.to_string());
                             ui.label(if max != now {
-                                semibold(max_text, 14.0).color(pal(ui).good)
+                                semibold(max_text, 14.0)
+                                    .color(crate::ui_util::readable(ui, pal(ui).good))
                             } else {
                                 RichText::new(max_text).color(p.weak)
                             });
+                            let delta = max.unwrap_or(0) - now.unwrap_or(0);
+                            if delta > 0 {
+                                ui.label(
+                                    semibold(format!("+{delta}"), 13.0)
+                                        .color(crate::ui_util::readable(ui, pal(ui).good)),
+                                );
+                            } else {
+                                ui.label(RichText::new("—").color(p.weak));
+                            }
                             ui.end_row();
                         }
                     });

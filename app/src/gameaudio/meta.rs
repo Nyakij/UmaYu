@@ -195,9 +195,11 @@ mod mc_ffi {
             }
         }
 
-        // 2. Current working directory
-        candidates.push(PathBuf::from("sqlite3mc.dll"));
-        candidates.push(PathBuf::from("app").join("sqlite3mc.dll"));
+        // 2. Current working directory (resolved to absolute paths for LOAD_LIBRARY_SEARCH_SYSTEM32)
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("sqlite3mc.dll"));
+            candidates.push(cwd.join("app").join("sqlite3mc.dll"));
+        }
 
         // 3. User profile nuget cache
         if let Some(user_profile) = std::env::var_os("USERPROFILE") {

@@ -158,8 +158,7 @@ impl LiveTabState {
         if cached {
             return None;
         }
-        let (key, missing) =
-            preflight_missing_assets(manifest, entries, game_dir, generation)?;
+        let (key, missing) = preflight_missing_assets(manifest, entries, game_dir, generation)?;
         let toast_count = (!missing.is_empty()).then_some(missing.len());
         self.asset_preflight = Some((key, missing));
         toast_count
@@ -619,7 +618,8 @@ impl App {
         // Launch at the layout engine's exact 16:9 client size so Unity never has to resize (and
         // re-centre) after its reveal. A pinned resolution preset or a non-windowed mode keeps
         // the user's own values untouched.
-        let stage_spec = crate::window_layout::StageWindowSpec::from_preset(window_mode, resolution);
+        let stage_spec =
+            crate::window_layout::StageWindowSpec::from_preset(window_mode, resolution);
         let launch = UnityLaunch {
             exe,
             port,
@@ -2860,9 +2860,7 @@ impl App {
                     ui.add_enabled_ui(!exporting, |ui| {
                         if ui
                             .button(t!("📝 Export Sub (.srt)"))
-                            .on_hover_text(t!(
-                                "Export this song's lyrics as an .srt subtitle file"
-                            ))
+                            .on_hover_text(t!("Export this song's lyrics as an .srt subtitle file"))
                             .clicked()
                         {
                             self.live_tab

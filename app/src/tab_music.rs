@@ -1,19 +1,19 @@
 //! Music tab: game audio library (Files browser, Jukebox, and Live music player).
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, vec2};
 use egui_extras::{Column, TableBuilder};
 
-use crate::App;
 use crate::collection_kit as kit;
 use crate::gameaudio::mixer::{CueInfo, PlaybackState};
-use crate::gameaudio::{GameAudioState, JukeboxVersion, ManifestEntry};
+use crate::gameaudio::{GameAudioState, JukeboxVersion, ManifestEntry, PlaybackSource};
 use crate::theme::{Palette, pal};
 use crate::ui_util::{card, empty_state, primary_button, segmented, semibold};
+use crate::{App, Tab};
 
 /// Pressing "previous" this far into a song rewinds it instead of moving a track back.
 const REWIND_INSTEAD_OF_PREV_SECS: f32 = 3.0;
@@ -181,6 +181,14 @@ pub(crate) struct MusicTabState {
     pub juke_last_direction: Option<TrackDirection>,
     /// Smooth animation state of the Jukebox hero player.
     pub player_anim: crate::music_player_ui::MusicPlayerAnimState,
+    /// Whether the global persistent music bar is folded into its compact pill.
+    pub player_collapsed: bool,
+    /// Whether playback controls are detached into the floating mini-player viewport.
+    pub detached_player: bool,
+    /// Whether the detached viewport was shown on the previous frame.
+    pub detached_viewport_open: bool,
+    /// State handed to the deferred detached mini-player viewport pass.
+    pub detached_shared: Arc<Mutex<crate::music_player_ui::DetachedPlayerShared>>,
     /// Music ids in the order the Jukebox table currently shows them; the
     /// snapshot source for rebuilding the auto-advance queue.
     juke_visible_ids: Vec<i32>,
@@ -304,6 +312,14 @@ impl Default for MusicTabState {
             juke_natural_order: Vec::new(),
             juke_last_direction: None,
             player_anim: crate::music_player_ui::MusicPlayerAnimState::new(),
+            player_collapsed: crate::settings::get("music_player_collapsed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            detached_player: false,
+            detached_viewport_open: false,
+            detached_shared: Arc::new(Mutex::new(
+                crate::music_player_ui::DetachedPlayerShared::default(),
+            )),
             juke_visible_ids: Vec::new(),
             textures: crate::gameaudio::TextureManager::default(),
             last_readiness_version: 0,
@@ -637,7 +653,6 @@ impl App {
     /// Main entry point for rendering the Music tab.
     pub(crate) fn music_tab(&mut self, ui: &mut egui::Ui) {
         self.music.poll();
-        self.music.textures.poll(ui.ctx());
 
         // Ensure background filter runs when manifest is loaded
         let manifest_arc = Arc::clone(&self.gameaudio.manifest_entries);
@@ -653,34 +668,10 @@ impl App {
             }))
             .show(ui, |ui| self.music_bar(ui));
 
-        // The Jukebox carries its own hero player in the right-hand column, so the bottom dock
-        // bar only exists for the Files browser (and any other sub-tab that has no deck).
-        let has_active_audio = self.gameaudio.current_title().is_some()
-            || self.gameaudio.playback_state() != PlaybackState::Stopped;
-        let wants_dock = has_active_audio && self.music.sub_tab == MusicSubTab::Files;
-
-        if wants_dock {
-            egui::Panel::bottom("music_mini_player")
-                .frame(egui::Frame::new().inner_margin(Margin {
-                    left: 14,
-                    right: 18,
-                    top: 2,
-                    bottom: 8,
-                }))
-                .show(ui, |ui| {
-                    self.music_dock_player(ui);
-                });
-        }
-
         // Central area rendering current sub-tab
         egui::CentralPanel::default()
             .frame(crate::page_frame())
             .show(ui, |ui| {
-                // Request timely UI update while audio is actively playing
-                if self.gameaudio.playback_state() == PlaybackState::Playing {
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
-                }
-
                 let p = pal(ui);
                 if !self.gameaudio.active_catalog().is_configured() {
                     let reg_label = self.gameaudio.active_region.label();
@@ -1623,6 +1614,7 @@ impl App {
             direction: self.music.juke_last_direction,
             max_disc,
             tight,
+            collapsed: false,
         };
 
         let mut anim = std::mem::take(&mut self.music.player_anim);
@@ -1663,22 +1655,79 @@ impl App {
                 PlayerAction::ToggleShuffle => self.music.toggle_shuffle(),
                 PlayerAction::CycleLoop => self.music.cycle_loop_mode(&mut self.gameaudio),
                 PlayerAction::Seek(position) => self.gameaudio.seek(position),
+                PlayerAction::VinylScrubStart { position_secs } => {
+                    self.gameaudio.vinyl_scrub_start(position_secs);
+                }
+                PlayerAction::VinylScrubUpdate {
+                    target_secs,
+                    velocity,
+                } => {
+                    self.gameaudio.vinyl_scrub_update(target_secs, velocity);
+                }
+                PlayerAction::VinylScrubEnd { position_secs } => {
+                    self.gameaudio.vinyl_scrub_end(position_secs);
+                }
                 PlayerAction::SetVolume(volume) => self.request_set_volume(volume),
                 PlayerAction::ToggleMute => self.gameaudio.toggle_muted(),
                 PlayerAction::Stop => {
                     self.gameaudio.stop();
                     self.music.player_anim.reset_track();
                 }
+                PlayerAction::OpenMusicTab => {
+                    self.tab = Tab::Music;
+                    self.music.sub_tab = MusicSubTab::Jukebox;
+                }
+                PlayerAction::ToggleDetach => {
+                    self.music.detached_player = !self.music.detached_player;
+                    let mut shared = self
+                        .music
+                        .detached_shared
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    shared.pending.clear();
+                    if self.music.detached_player {
+                        shared.snapshot = None;
+                    }
+                }
+                PlayerAction::ToggleCollapse => {
+                    self.music.player_collapsed = !self.music.player_collapsed;
+                    crate::settings::set(
+                        "music_player_collapsed",
+                        serde_json::json!(self.music.player_collapsed),
+                    );
+                }
             }
         }
     }
 
-    /// Compact docked player for the Files browser: the same controls, one thin row, so the
-    /// file table keeps its height.
-    fn music_dock_player(&mut self, ui: &mut egui::Ui) {
-        let source = self.gameaudio.current_source();
-        let (music_id, title, subtitle) = match source {
-            crate::gameaudio::PlaybackSource::Jukebox { music_id, version } => {
+    /// Whether the persistent music bar has playback to control.
+    fn music_player_active(&self) -> bool {
+        #[cfg(test)]
+        if FORCE_MUSIC_PLAYER_ACTIVE.with(|flag| flag.get()) {
+            return true;
+        }
+        self.gameaudio.current_title().is_some()
+            || self.gameaudio.playback_state() != PlaybackState::Stopped
+    }
+
+    /// Whether the global music bar should be drawn on the current screen.
+    pub(crate) fn global_music_bar_visible(&self) -> bool {
+        self.gameaudio.enabled
+            && self.music_player_active()
+            && !self.music.detached_player
+            && !matches!(self.gameaudio.current_source(), PlaybackSource::Live { .. })
+            && !(self.tab == Tab::Music && self.music.sub_tab == MusicSubTab::Jukebox)
+    }
+
+    /// Renders the global persistent music bar in `App::frame()`, above the status bar.
+    pub(crate) fn music_global_player(&mut self, ui: &mut egui::Ui) {
+        self.music_dock_player(ui);
+    }
+
+    /// Plays the audio metadata the docked and detached compact players display.
+    fn music_now_playing(&self) -> (i32, String, String) {
+        match self.gameaudio.current_source() {
+            PlaybackSource::Jukebox { music_id, version } => {
                 let song = self
                     .gameaudio
                     .master
@@ -1701,10 +1750,95 @@ impl App {
                 0,
                 self.gameaudio
                     .current_title()
-                    .unwrap_or_else(|| t!("Track").to_string()),
+                    .unwrap_or_else(|| t!("Music track").to_string()),
                 String::new(),
             ),
+        }
+    }
+
+    /// Builds the owned snapshot handed to the detached mini-player viewport.
+    fn detached_player_snapshot(&mut self) -> crate::music_player_ui::DetachedPlayerSnapshot {
+        let (music_id, title, subtitle) = self.music_now_playing();
+        let cover = if music_id != 0 {
+            self.music
+                .textures
+                .get_or_request_jacket_slot(
+                    &self.gameaudio.game_path,
+                    music_id,
+                    &self.gameaudio.manifest_entries,
+                )
+                .ready()
+                .cloned()
+        } else {
+            None
         };
+        crate::music_player_ui::DetachedPlayerSnapshot {
+            music_id,
+            title,
+            subtitle,
+            cover,
+            is_playing: self.gameaudio.playback_state() == PlaybackState::Playing,
+            position_secs: self.gameaudio.position_secs(),
+            duration_secs: self.gameaudio.duration_secs(),
+            shuffled: self.music.juke_shuffled,
+            loop_mode: self.music.juke_loop_mode,
+            volume: self.gameaudio.volume(),
+            muted: self.gameaudio.muted(),
+            direction: self.music.juke_last_direction,
+        }
+    }
+
+    /// Drains detached-player actions and renders or closes the floating viewport.
+    pub(crate) fn sync_detached_music_player(&mut self, ctx: &egui::Context) {
+        let pending = {
+            let mut shared = self
+                .music
+                .detached_shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut shared.pending)
+        };
+        if !pending.is_empty() {
+            self.apply_player_actions(pending);
+        }
+        if !self.gameaudio.enabled || !self.music_player_active() {
+            self.music.detached_player = false;
+        }
+        if self.music.detached_player {
+            let snapshot = self.detached_player_snapshot();
+            {
+                let mut shared = self
+                    .music
+                    .detached_shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                shared.snapshot = Some(snapshot);
+            }
+            crate::music_player_ui::show_detached_viewport(
+                ctx,
+                Arc::clone(&self.music.detached_shared),
+            );
+            self.music.detached_viewport_open = true;
+        } else if self.music.detached_viewport_open {
+            ctx.send_viewport_cmd_to(
+                crate::music_player_ui::detached_viewport_id(),
+                egui::ViewportCommand::Close,
+            );
+            self.music.detached_viewport_open = false;
+            let mut shared = self
+                .music
+                .detached_shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            shared.snapshot = None;
+            shared.anim.reset_track();
+        }
+    }
+
+    /// Compact docked player for the persistent global bar: the same controls, one thin row,
+    /// so the page keeps its height.
+    fn music_dock_player(&mut self, ui: &mut egui::Ui) {
+        let (music_id, title, subtitle) = self.music_now_playing();
 
         let cover = if music_id != 0 {
             self.music
@@ -1734,6 +1868,7 @@ impl App {
             direction: self.music.juke_last_direction,
             max_disc: 32.0,
             tight: false,
+            collapsed: self.music.player_collapsed,
         };
 
         let mut anim = std::mem::take(&mut self.music.player_anim);
@@ -2545,6 +2680,13 @@ impl App {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Lets headless layout tests show the global bar without starting an audio engine.
+    pub(crate) static FORCE_MUSIC_PLAYER_ACTIVE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2585,5 +2727,147 @@ mod tests {
         assert_eq!(state.juke_queue_pos, 0);
         assert_eq!(state.juke_selected_id, None);
         assert!(!state.juke_scroll_to_playing);
+    }
+
+    /// Open-Jukebox, detach and collapse actions update state and persist the collapse setting.
+    #[test]
+    fn player_actions_switch_tab_toggle_detach_and_collapse() {
+        let dir = std::env::temp_dir().join(format!("umayu-player-actions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _settings = crate::settings::TestSettingsPath::redirect(&dir.join("settings.json"));
+        let mut a = crate::App::for_tests();
+        a.music.player_collapsed = false;
+        a.music.detached_player = false;
+
+        a.apply_player_actions(vec![crate::music_player_ui::PlayerAction::OpenMusicTab]);
+        assert_eq!(a.tab, Tab::Music);
+        assert_eq!(a.music.sub_tab, MusicSubTab::Jukebox);
+
+        a.apply_player_actions(vec![crate::music_player_ui::PlayerAction::ToggleDetach]);
+        assert!(a.music.detached_player);
+        a.apply_player_actions(vec![crate::music_player_ui::PlayerAction::ToggleDetach]);
+        assert!(!a.music.detached_player);
+
+        a.apply_player_actions(vec![crate::music_player_ui::PlayerAction::ToggleCollapse]);
+        assert!(a.music.player_collapsed);
+        assert_eq!(
+            crate::settings::get("music_player_collapsed").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        a.apply_player_actions(vec![crate::music_player_ui::PlayerAction::ToggleCollapse]);
+        assert!(!a.music.player_collapsed);
+        assert_eq!(
+            crate::settings::get("music_player_collapsed").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The global bar follows enabled/active/Live-stage/detached/Jukebox rules.
+    #[test]
+    fn global_music_bar_visibility_rules() {
+        FORCE_MUSIC_PLAYER_ACTIVE.with(|flag| flag.set(true));
+        let mut a = crate::App::for_tests();
+        a.gameaudio.enabled = true;
+        a.tab = Tab::Home;
+        a.music.sub_tab = MusicSubTab::Files;
+        a.gameaudio.current_source = PlaybackSource::Jukebox {
+            music_id: 1,
+            version: JukeboxVersion::Short,
+        };
+        assert!(a.global_music_bar_visible());
+        a.music.detached_player = true;
+        assert!(!a.global_music_bar_visible());
+        a.music.detached_player = false;
+        a.tab = Tab::Music;
+        a.music.sub_tab = MusicSubTab::Jukebox;
+        assert!(!a.global_music_bar_visible());
+        a.music.sub_tab = MusicSubTab::Files;
+        assert!(a.global_music_bar_visible());
+        a.gameaudio.current_source = PlaybackSource::Live { music_id: 1 };
+        assert!(!a.global_music_bar_visible());
+        a.gameaudio.enabled = false;
+        a.gameaudio.current_source = PlaybackSource::None;
+        assert!(!a.global_music_bar_visible());
+        FORCE_MUSIC_PLAYER_ACTIVE.with(|flag| flag.set(false));
+    }
+
+    /// The global bar renders headless across tabs and both themes at both target sizes.
+    #[test]
+    fn global_music_bar_renders_across_tabs_in_both_modes() {
+        FORCE_MUSIC_PLAYER_ACTIVE.with(|flag| flag.set(true));
+        let mut a = crate::App::for_tests();
+        a.gameaudio.enabled = true;
+        a.gameaudio.current_source = PlaybackSource::Jukebox {
+            music_id: 1,
+            version: JukeboxVersion::Short,
+        };
+        a.music.player_collapsed = false;
+        a.music.detached_player = false;
+        let ctx = egui::Context::default();
+        for mode in [crate::theme::Mode::Dark, crate::theme::Mode::Light] {
+            crate::theme::install(&ctx, mode);
+            for size in [vec2(960.0, 600.0), vec2(1400.0, 900.0)] {
+                let input = || egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                let pages = [Tab::Home, Tab::Career, Tab::Ask, Tab::Music];
+                a.career_tab = crate::CareerTab::Plan;
+                let mut expanded_out = None;
+                for tab in pages {
+                    a.tab = tab;
+                    if tab == Tab::Music {
+                        a.music.sub_tab = MusicSubTab::Files;
+                    }
+                    for _ in 0..2 {
+                        expanded_out =
+                            Some(crate::ui_util::test_frame(&ctx, input(), |ui| a.frame(ui)));
+                    }
+                }
+                a.music.player_collapsed = true;
+                a.tab = Tab::Home;
+                let collapsed_out = crate::ui_util::test_frame(&ctx, input(), |ui| a.frame(ui));
+                a.music.player_collapsed = false;
+                for out in [expanded_out.unwrap(), collapsed_out] {
+                    let background = out
+                        .shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            egui::Shape::Rect(r)
+                                if r.corner_radius == CornerRadius::ZERO
+                                    && r.rect.width() >= size.x - 1.0
+                                    && r.rect.height() > size.y * 0.5 =>
+                            {
+                                Some(r.rect)
+                            }
+                            _ => None,
+                        })
+                        .next_back()
+                        .expect("painted page background");
+                    let card = out
+                        .shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            egui::Shape::Rect(r)
+                                if r.corner_radius == CornerRadius::same(12)
+                                    && r.rect.width() >= size.x - 50.0
+                                    && r.rect.min.y > size.y * 0.5 =>
+                            {
+                                Some(r.rect)
+                            }
+                            _ => None,
+                        })
+                        .next_back()
+                        .expect("docked music player card");
+                    assert!(
+                        background.contains_rect(card),
+                        "page background {background:?} must cover music card {card:?}"
+                    );
+                }
+            }
+        }
+        FORCE_MUSIC_PLAYER_ACTIVE.with(|flag| flag.set(false));
     }
 }

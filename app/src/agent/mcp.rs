@@ -87,10 +87,11 @@ pub(crate) fn serve(
                         a.agent.mcp = true;
                         a
                     });
-                    // A long-lived client (Claude Desktop): the per-question simulation limit
-                    // starts again after a quiet spell.
+                    // A long-lived client (Claude Desktop): per-question caps start again
+                    // after a quiet spell.
                     if last_call.elapsed() > Duration::from_secs(180) {
                         a.agent.sims = 0;
+                        a.agent.web_searches = 0;
                     }
                     last_call = Instant::now();
                     let out = call(a, &ctx, &name, &args);

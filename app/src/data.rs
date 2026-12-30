@@ -88,6 +88,15 @@ impl Rarity {
         }
     }
 
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "SSR" => Some(Self::SSR),
+            "SR" => Some(Self::SR),
+            "R" => Some(Self::R),
+            _ => None,
+        }
+    }
+
     /// Level cap at a given limit break (LB4 = MLB).
     pub fn max_level(self, lb: u8) -> u8 {
         let base = match self {

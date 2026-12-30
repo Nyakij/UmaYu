@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -42,6 +42,368 @@ const CHIME_RAMP_SECS: f32 = 0.09;
 
 /// Ratio between the chime's end and start pitch.
 const CHIME_PITCH_RATIO: f32 = 2.0 / 3.0;
+
+/// Maximum absolute varispeed rate allowed during vinyl scrubbing (`±4×`).
+pub(crate) const VINYL_MAX_SCRUB_RATE: f32 = 4.0;
+/// Seconds the platter takes to spin up or brake down after releasing a scrub.
+const VINYL_RELEASE_RAMP_SECS: f32 = 0.15;
+/// Proportional position-error pull window (seconds) keeping the playhead locked to the finger.
+const VINYL_POS_TRACK_SECS: f32 = 0.045;
+/// Rate slew-limit time constant (seconds) for responsive direct-drive scratch feel.
+const VINYL_RATE_SLEW_SECS: f32 = 0.012;
+/// Compact mixer chunk size while scrubbing for low-latency reversals.
+const VINYL_SCRUB_CHUNK_FRAMES: usize = 512;
+/// Maximum queued unread interleaved samples while scrubbing (~46 ms at 44.1 kHz).
+const VINYL_MAX_RING_SAMPLES: usize = 2048 * STEREO_SAMPLES_PER_FRAME;
+/// Worker sleep interval while vinyl DSP is active (ms).
+const VINYL_ACTIVE_SLEEP_MS: u64 = 2;
+/// Frequency of the subtle vintage turntable motor rumble, in Hz.
+const VINYL_RUMBLE_FREQ_HZ: f32 = 55.0;
+/// Duration of the soft stylus-touch micro-thump on grab, in seconds.
+const VINYL_THUMP_DURATION_SECS: f32 = 0.022;
+/// Frequency of the soft stylus-touch micro-thump, in Hz.
+const VINYL_THUMP_FREQ_HZ: f32 = 95.0;
+/// Non-zero default seed for the deterministic xorshift64* noise generator.
+const VINYL_PRNG_SEED: u64 = 0x5EED_CAFE_BA5E_1979;
+
+/// Operating state of the real-time vinyl turntable DSP processor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VinylScrubMode {
+    Inactive,
+    Scrubbing,
+    Releasing,
+}
+
+/// Zero-allocation real-time vintage turntable DSP for interactive vinyl scrubbing.
+///
+/// Runs exclusively on the mixer worker thread: provides fractional-frame forward/reverse
+/// varispeed stereo playback, warm analog phono low-pass filtering, speed-reactive surface
+/// hiss/crackle/motor rumble, a stylus-drop thump on grab, and a smooth spin-up/coast-down
+/// ramp on release.
+#[derive(Debug, Clone)]
+pub(crate) struct VinylTurntableDsp {
+    pub(crate) mode: VinylScrubMode,
+    pub(crate) playhead_frame: f64,
+    pub(crate) current_rate: f32,
+    pub(crate) target_rate: f32,
+    pub(crate) target_frame: f64,
+    pub(crate) was_playing: bool,
+    wet: f32,
+    release_elapsed: f32,
+    release_start_rate: f32,
+    thump_phase: f32,
+    thump_env: f32,
+    lpf_l: f32,
+    lpf_r: f32,
+    hiss_lpf: f32,
+    crackle_env: f32,
+    rumble_phase: f32,
+    prng: u64,
+}
+
+impl VinylTurntableDsp {
+    pub(crate) const fn new() -> Self {
+        Self {
+            mode: VinylScrubMode::Inactive,
+            playhead_frame: 0.0,
+            current_rate: 0.0,
+            target_rate: 0.0,
+            target_frame: 0.0,
+            was_playing: false,
+            wet: 0.0,
+            release_elapsed: 0.0,
+            release_start_rate: 0.0,
+            thump_phase: 0.0,
+            thump_env: 0.0,
+            lpf_l: 0.0,
+            lpf_r: 0.0,
+            hiss_lpf: 0.0,
+            crackle_env: 0.0,
+            rumble_phase: 0.0,
+            prng: VINYL_PRNG_SEED,
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.mode != VinylScrubMode::Inactive
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.mode = VinylScrubMode::Inactive;
+        self.current_rate = 0.0;
+        self.target_rate = 0.0;
+        self.wet = 0.0;
+        self.release_elapsed = 0.0;
+        self.release_start_rate = 0.0;
+        self.thump_env = 0.0;
+        self.lpf_l = 0.0;
+        self.lpf_r = 0.0;
+        self.hiss_lpf = 0.0;
+        self.crackle_env = 0.0;
+    }
+
+    /// Starts a scrub session from `current_frame`, clamping safely within `max_frame`.
+    pub(crate) fn start(&mut self, current_frame: f64, was_playing: bool, max_frame: f64) {
+        let max_f = if max_frame.is_finite() {
+            max_frame.max(0.0)
+        } else {
+            0.0
+        };
+        let pos = if current_frame.is_finite() {
+            current_frame.clamp(0.0, max_f)
+        } else {
+            0.0
+        };
+        self.mode = VinylScrubMode::Scrubbing;
+        self.playhead_frame = pos;
+        self.target_frame = pos;
+        self.was_playing = was_playing;
+        self.current_rate = if was_playing { 0.85 } else { 0.0 };
+        self.target_rate = 0.0;
+        self.wet = 1.0;
+        self.release_elapsed = 0.0;
+        self.thump_phase = 0.0;
+        self.thump_env = 1.0;
+        self.lpf_l = 0.0;
+        self.lpf_r = 0.0;
+        self.crackle_env = 0.0;
+    }
+
+    /// Updates the drag target frame and signed velocity multiplier (`+` CW, `-` CCW).
+    pub(crate) fn update(&mut self, target_frame: f64, velocity: f32, max_frame: f64) {
+        if self.mode != VinylScrubMode::Scrubbing {
+            return;
+        }
+        let max_f = if max_frame.is_finite() {
+            max_frame.max(0.0)
+        } else {
+            0.0
+        };
+        if target_frame.is_finite() {
+            self.target_frame = target_frame.clamp(0.0, max_f);
+        }
+        self.target_rate = if velocity.is_finite() {
+            velocity.clamp(-VINYL_MAX_SCRUB_RATE, VINYL_MAX_SCRUB_RATE)
+        } else {
+            0.0
+        };
+    }
+
+    /// Transitions into the smooth motor spin-up or coast-down ramp back to normal playback.
+    pub(crate) fn end(&mut self, target_frame: f64, max_frame: f64) {
+        if self.mode != VinylScrubMode::Scrubbing {
+            return;
+        }
+        let max_f = if max_frame.is_finite() {
+            max_frame.max(0.0)
+        } else {
+            0.0
+        };
+        if target_frame.is_finite() {
+            self.target_frame = target_frame.clamp(0.0, max_f);
+        }
+        self.mode = VinylScrubMode::Releasing;
+        self.release_elapsed = 0.0;
+        self.release_start_rate = self.current_rate;
+        self.target_rate = if self.was_playing { 1.0 } else { 0.0 };
+    }
+
+    /// Fast deterministic xorshift64* PRNG returning a sample in `[-1.0, 1.0]`.
+    #[inline]
+    fn next_noise(&mut self) -> f32 {
+        let mut x = self.prng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.prng = x;
+        let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        ((v >> 40) as f32 / (1u32 << 23) as f32) - 1.0
+    }
+
+    /// Renders `frames` stereo interleaved frames from `samples` into `out` with zero allocations.
+    ///
+    /// Returns `(generated_samples, finished_release)`.
+    pub(crate) fn render(
+        &mut self,
+        samples: &[f32],
+        sample_rate: u32,
+        volume: f32,
+        frames: usize,
+        out: &mut [f32],
+    ) -> (usize, bool) {
+        if self.mode == VinylScrubMode::Inactive
+            || sample_rate == 0
+            || samples.len() < STEREO_SAMPLES_PER_FRAME
+            || frames == 0
+        {
+            return (0, false);
+        }
+
+        let max_frame = (samples.len() / STEREO_SAMPLES_PER_FRAME).saturating_sub(1) as f64;
+        let sr = sample_rate as f32;
+        let dt = 1.0 / sr;
+        let slew_alpha = 1.0 - (-dt / VINYL_RATE_SLEW_SECS).exp();
+        let pos_kp = 1.0 / (VINYL_POS_TRACK_SECS * sr);
+        let safe_vol = if volume.is_finite() {
+            volume.clamp(0.0, 3.0)
+        } else {
+            1.0
+        };
+        let thump_decay = (-dt / (VINYL_THUMP_DURATION_SECS * 0.35)).exp();
+        let rumble_inc = VINYL_RUMBLE_FREQ_HZ / sr;
+        let out_frames = frames.min(out.len() / STEREO_SAMPLES_PER_FRAME);
+
+        let mut finished_release = false;
+
+        for frame_idx in 0..out_frames {
+            // 1. Update target and slew-limited signed playback rate.
+            let desired_rate = match self.mode {
+                VinylScrubMode::Scrubbing => {
+                    let err = self.target_frame - self.playhead_frame;
+                    let corr = (err * f64::from(pos_kp)) as f32;
+                    (self.target_rate + corr).clamp(-VINYL_MAX_SCRUB_RATE, VINYL_MAX_SCRUB_RATE)
+                }
+                VinylScrubMode::Releasing => {
+                    self.release_elapsed += dt;
+                    let t = (self.release_elapsed / VINYL_RELEASE_RAMP_SECS).clamp(0.0, 1.0);
+                    // Cubic ease-out mimics turntable platter motor torque.
+                    let eased = 1.0 - (1.0 - t).powi(3);
+                    self.wet = (1.0 - eased).max(0.0);
+                    if t >= 1.0 {
+                        finished_release = true;
+                    }
+                    self.release_start_rate + (self.target_rate - self.release_start_rate) * eased
+                }
+                VinylScrubMode::Inactive => 0.0,
+            };
+
+            if self.mode == VinylScrubMode::Releasing {
+                self.current_rate = desired_rate;
+            } else {
+                self.current_rate += (desired_rate - self.current_rate) * slew_alpha;
+            }
+
+            // 2. Sample stereo PCM with fractional linear interpolation.
+            let (raw_l, raw_r) = sample_stereo_lerp(samples, self.playhead_frame);
+
+            // 3. Advance playhead safely within track bounds.
+            let prev_frame = self.playhead_frame;
+            self.playhead_frame =
+                (self.playhead_frame + f64::from(self.current_rate)).clamp(0.0, max_frame);
+            let moving = (self.playhead_frame - prev_frame).abs() > 1e-5;
+            let abs_speed = if moving { self.current_rate.abs() } else { 0.0 };
+
+            // Attenuate held DC sample when braked under the finger.
+            let brake_gain = if self.mode == VinylScrubMode::Scrubbing && abs_speed < 0.08 {
+                (abs_speed / 0.08).clamp(0.18, 1.0)
+            } else {
+                1.0
+            };
+
+            // 4. Warm analog phono 1-pole low-pass filter (cutoff scales with speed).
+            let cutoff_hz = (2600.0 + abs_speed.min(4.0) * 2400.0).min(sr * 0.42);
+            let lpf_coeff = 1.0 - (-std::f32::consts::TAU * cutoff_hz * dt).exp();
+            let dry_l = raw_l * brake_gain;
+            let dry_r = raw_r * brake_gain;
+            self.lpf_l += (dry_l - self.lpf_l) * lpf_coeff;
+            self.lpf_r += (dry_r - self.lpf_r) * lpf_coeff;
+            let mut sig_l = dry_l * (1.0 - self.wet) + self.lpf_l * self.wet;
+            let mut sig_r = dry_r * (1.0 - self.wet) + self.lpf_r * self.wet;
+
+            // 5. Speed-reactive vinyl hiss, crackle/pops, stylus friction & motor rumble.
+            if self.wet > 0.001 {
+                let speed_norm = (abs_speed / VINYL_MAX_SCRUB_RATE).clamp(0.0, 1.0);
+                let white = self.next_noise();
+                self.hiss_lpf += (white - self.hiss_lpf) * 0.14;
+
+                let hiss = self.hiss_lpf * (0.005 + 0.022 * speed_norm);
+                // Sparse pops: probability grows slightly as the needle whips faster.
+                let pop_chance = 0.00055 + 0.0028 * speed_norm;
+                let trigger = self.next_noise().abs();
+                if trigger > 1.0 - pop_chance {
+                    self.crackle_env = 0.08 + 0.14 * speed_norm;
+                } else {
+                    self.crackle_env *= 0.88;
+                }
+                let crackle = white * self.crackle_env;
+
+                self.rumble_phase += rumble_inc;
+                if self.rumble_phase >= 1.0 {
+                    self.rumble_phase -= 1.0;
+                }
+                let rumble = (self.rumble_phase * std::f32::consts::TAU).sin()
+                    * (0.004 + 0.009 * speed_norm);
+
+                let thump = if self.thump_env > 0.001 {
+                    self.thump_phase += VINYL_THUMP_FREQ_HZ / sr;
+                    if self.thump_phase >= 1.0 {
+                        self.thump_phase -= 1.0;
+                    }
+                    let s = (self.thump_phase * std::f32::consts::TAU).sin() * self.thump_env * 0.09;
+                    self.thump_env *= thump_decay;
+                    s
+                } else {
+                    0.0
+                };
+
+                let fx = (hiss + crackle + rumble + thump) * self.wet;
+                // Slight stereo offset on the surface noise gives it vintage cartridge width.
+                sig_l += fx;
+                sig_r += fx * 0.92;
+            }
+
+            let out_l = (sig_l * safe_vol).clamp(-1.0, 1.0);
+            let out_r = (sig_r * safe_vol).clamp(-1.0, 1.0);
+            out[frame_idx * STEREO_SAMPLES_PER_FRAME] =
+                if out_l.is_finite() { out_l } else { 0.0 };
+            out[frame_idx * STEREO_SAMPLES_PER_FRAME + 1] =
+                if out_r.is_finite() { out_r } else { 0.0 };
+
+            if finished_release {
+                self.mode = VinylScrubMode::Inactive;
+                self.wet = 0.0;
+                self.current_rate = self.target_rate;
+                return ((frame_idx + 1) * STEREO_SAMPLES_PER_FRAME, true);
+            }
+        }
+
+        (out_frames * STEREO_SAMPLES_PER_FRAME, finished_release)
+    }
+}
+
+/// Linearly interpolates a stereo interleaved PCM buffer at fractional `frame_pos`.
+#[inline]
+fn sample_stereo_lerp(samples: &[f32], frame_pos: f64) -> (f32, f32) {
+    let total_frames = samples.len() / STEREO_SAMPLES_PER_FRAME;
+    if total_frames == 0 || !frame_pos.is_finite() {
+        return (0.0, 0.0);
+    }
+    let max_idx = total_frames - 1;
+    let clamped = frame_pos.clamp(0.0, max_idx as f64);
+    let i0 = clamped.floor() as usize;
+    let i1 = (i0 + 1).min(max_idx);
+    let frac = (clamped - i0 as f64) as f32;
+    let base0 = i0 * STEREO_SAMPLES_PER_FRAME;
+    let base1 = i1 * STEREO_SAMPLES_PER_FRAME;
+    let l = samples[base0] + (samples[base1] - samples[base0]) * frac;
+    let r = samples[base0 + 1] + (samples[base1 + 1] - samples[base0 + 1]) * frac;
+    (l, r)
+}
+
+/// Returns the active stereo PCM slice (track or live oke accompaniment) for scrubbing.
+fn current_scrub_samples<'a>(
+    track: &'a Option<DecodedAudio>,
+    live: &'a Option<LivePerformance>,
+) -> Option<&'a [f32]> {
+    if let Some(t) = track {
+        (t.samples.len() >= STEREO_SAMPLES_PER_FRAME).then_some(t.samples.as_slice())
+    } else if let Some(l) = live {
+        (l.oke_audio.samples.len() >= STEREO_SAMPLES_PER_FRAME)
+            .then_some(l.oke_audio.samples.as_slice())
+    } else {
+        None
+    }
+}
 
 /// Triangle-wave chime voice: a short pitch-swept blip layered onto the mix on a track switch.
 struct ChimeVoice {
@@ -724,6 +1086,19 @@ pub enum MixerCommand {
         position_secs: f32,
         seq: u64,
     },
+    /// Begins interactive vinyl turntable scrubbing from the current track position.
+    VinylScrubStart {
+        position_secs: f32,
+    },
+    /// Updates target scrub position and signed rate (`+` CW forward, `-` CCW reverse).
+    VinylScrubUpdate {
+        target_secs: f32,
+        velocity: f32,
+    },
+    /// Releases interactive vinyl scrubbing, spinning smoothly back to play or pause.
+    VinylScrubEnd {
+        position_secs: f32,
+    },
     SetVolume(f32),
     SetLoop(bool),
     SetOutputRate(u32),
@@ -1044,6 +1419,50 @@ impl AudioEngine {
     pub fn trigger_transition_chime(&self) {
         let _ = self.tx_cmd.send(MixerCommand::TriggerChime);
     }
+
+    /// Starts real-time vintage vinyl scrubbing from `position_secs`.
+    pub fn vinyl_scrub_start(&self, position_secs: f32) {
+        let target = sanitize_seek(position_secs, self.status.duration_secs());
+        self.status
+            .position_bits
+            .store(f32::to_bits(target), Ordering::Release);
+        self.status.track_ended.store(false, Ordering::Release);
+        let _ = self
+            .tx_cmd
+            .send(MixerCommand::VinylScrubStart { position_secs: target });
+    }
+
+    /// Updates the vinyl scrub target timestamp and signed playback velocity multiplier.
+    pub fn vinyl_scrub_update(&self, target_secs: f32, velocity: f32) {
+        let target = sanitize_seek(target_secs, self.status.duration_secs());
+        let vel = if velocity.is_finite() {
+            velocity.clamp(-VINYL_MAX_SCRUB_RATE, VINYL_MAX_SCRUB_RATE)
+        } else {
+            0.0
+        };
+        self.status
+            .position_bits
+            .store(f32::to_bits(target), Ordering::Release);
+        let _ = self.tx_cmd.send(MixerCommand::VinylScrubUpdate {
+            target_secs: target,
+            velocity: vel,
+        });
+    }
+
+    /// Ends vinyl scrubbing, committing `position_secs` with a smooth platter ramp.
+    pub fn vinyl_scrub_end(&self, position_secs: f32) {
+        let target = sanitize_seek(position_secs, self.status.duration_secs());
+        self.status
+            .seek_requested_seq
+            .fetch_add(1, Ordering::AcqRel);
+        self.status
+            .position_bits
+            .store(f32::to_bits(target), Ordering::Release);
+        self.status.track_ended.store(false, Ordering::Release);
+        let _ = self
+            .tx_cmd
+            .send(MixerCommand::VinylScrubEnd { position_secs: target });
+    }
 }
 
 /// Applies slot-keyed real-time control updates to performer channels.
@@ -1094,6 +1513,8 @@ fn run_mixer_thread(
     // The transition chime lives on this worker thread: it is a few floats, so it can never
     // stall the real-time output callback.
     let mut chime = ChimeVoice::new();
+    // Real-time vintage vinyl scrubbing DSP (zero allocations during active drag).
+    let mut vinyl_dsp = VinylTurntableDsp::new();
 
     loop {
         // 1. Process commands
@@ -1105,8 +1526,9 @@ fn run_mixer_thread(
                 } => {
                     audio.resample_to(output_sample_rate);
                     audio.ensure_stereo();
-                    // A new track invalidates any seek that was meant for the old one.
+                    // A new track invalidates any seek or vinyl scrub that belonged to the old one.
                     pending_seek_secs = None;
+                    vinyl_dsp.reset();
 
                     if is_playing {
                         pending_swap = Some((Some(audio), None, autoplay));
@@ -1134,8 +1556,9 @@ fn run_mixer_thread(
                 MixerCommand::LoadLive { mut live, autoplay } => {
                     live.oke_audio.resample_to(output_sample_rate);
                     live.oke_audio.ensure_stereo();
-                    // A new source invalidates any seek that was meant for the old one.
+                    // A new source invalidates any seek or vinyl scrub meant for the old one.
                     pending_seek_secs = None;
+                    vinyl_dsp.reset();
 
                     for p in &mut live.performers {
                         if let Some(m) = &mut p.main_audio {
@@ -1191,16 +1614,19 @@ fn run_mixer_thread(
                     }
                 }
                 MixerCommand::Play => {
+                    vinyl_dsp.reset();
                     if current_track.is_some() || current_live.is_some() {
                         is_playing = true;
                         *status.state.lock().unwrap() = PlaybackState::Playing;
                     }
                 }
                 MixerCommand::Pause => {
+                    vinyl_dsp.reset();
                     is_playing = false;
                     *status.state.lock().unwrap() = PlaybackState::Paused;
                 }
                 MixerCommand::Stop => {
+                    vinyl_dsp.reset();
                     is_playing = false;
                     current_sample_idx = 0;
                     pending_seek_secs = None;
@@ -1211,6 +1637,7 @@ fn run_mixer_thread(
                     *status.state.lock().unwrap() = PlaybackState::Stopped;
                 }
                 MixerCommand::Seek { position_secs, seq } => {
+                    vinyl_dsp.reset();
                     applied_seek_seq = seq;
                     status.seek_applied_seq.store(seq, Ordering::Release);
                     status.track_ended.store(false, Ordering::Relaxed);
@@ -1237,6 +1664,62 @@ fn run_mixer_thread(
                         }
                     }
                 }
+                MixerCommand::VinylScrubStart { position_secs } => {
+                    if let Some(samples) = current_scrub_samples(&current_track, &current_live) {
+                        if pending_swap.is_none() {
+                            let max_frame =
+                                (samples.len() / STEREO_SAMPLES_PER_FRAME).saturating_sub(1) as f64;
+                            let target_secs = sanitize_seek(position_secs, status.duration_secs());
+                            let start_frame = if is_playing {
+                                (current_sample_idx / STEREO_SAMPLES_PER_FRAME)
+                                    .saturating_sub(
+                                        ring.effective_unread_samples() / STEREO_SAMPLES_PER_FRAME,
+                                    ) as f64
+                            } else {
+                                f64::from(target_secs) * f64::from(output_sample_rate)
+                            };
+                            ring.clear();
+                            vinyl_dsp.start(start_frame, is_playing, max_frame);
+                            status.track_ended.store(false, Ordering::Relaxed);
+                        }
+                    }
+                }
+                MixerCommand::VinylScrubUpdate {
+                    target_secs,
+                    velocity,
+                } => {
+                    if let Some(samples) = current_scrub_samples(&current_track, &current_live) {
+                        let max_frame =
+                            (samples.len() / STEREO_SAMPLES_PER_FRAME).saturating_sub(1) as f64;
+                        let target = sanitize_seek(target_secs, status.duration_secs());
+                        let target_frame = f64::from(target) * f64::from(output_sample_rate);
+                        vinyl_dsp.update(target_frame, velocity, max_frame);
+                    }
+                }
+                MixerCommand::VinylScrubEnd { position_secs } => {
+                    applied_seek_seq = status.seek_requested_seq.load(Ordering::Acquire);
+                    status
+                        .seek_applied_seq
+                        .store(applied_seek_seq, Ordering::Release);
+                    if let Some(samples) = current_scrub_samples(&current_track, &current_live) {
+                        let max_frame =
+                            (samples.len() / STEREO_SAMPLES_PER_FRAME).saturating_sub(1) as f64;
+                        let target = sanitize_seek(position_secs, status.duration_secs());
+                        let target_frame = f64::from(target) * f64::from(output_sample_rate);
+                        if vinyl_dsp.mode == VinylScrubMode::Scrubbing {
+                            vinyl_dsp.end(target_frame, max_frame);
+                        } else {
+                            // If scrub started during a swap or missed start, jump cleanly.
+                            current_sample_idx =
+                                seek_sample_index(target, output_sample_rate, samples.len());
+                            ring.clear();
+                            fade_factor = 0.0;
+                            status
+                                .position_bits
+                                .store(f32::to_bits(target), Ordering::Release);
+                        }
+                    }
+                }
                 MixerCommand::SetVolume(v) => {
                     let clamped = v.clamp(0.0, 3.0);
                     volume = clamped;
@@ -1253,6 +1736,7 @@ fn run_mixer_thread(
                 }
                 MixerCommand::SetOutputRate(new_rate) => {
                     if new_rate > 0 && new_rate != output_sample_rate {
+                        vinyl_dsp.reset();
                         let old_rate = output_sample_rate;
                         output_sample_rate = new_rate;
                         fade_step = 1.0f32 / (output_sample_rate as f32 * 0.02).max(1.0);
@@ -1307,6 +1791,56 @@ fn run_mixer_thread(
         }
 
         // 2. Audio sample generation
+        if vinyl_dsp.is_active() && pending_swap.is_none() {
+            if let Some(samples) = current_scrub_samples(&current_track, &current_live) {
+                let free_space = ring.capacity.saturating_sub(ring.available_read());
+                let chunk_len = VINYL_SCRUB_CHUNK_FRAMES * STEREO_SAMPLES_PER_FRAME;
+                if free_space >= chunk_len
+                    && ring.effective_unread_samples() < VINYL_MAX_RING_SAMPLES
+                {
+                    let (generated, finished_release) = vinyl_dsp.render(
+                        samples,
+                        output_sample_rate,
+                        volume,
+                        VINYL_SCRUB_CHUNK_FRAMES,
+                        &mut chunk_buf,
+                    );
+                    if generated > 0 {
+                        ring.write(&chunk_buf[..generated]);
+                    }
+                    let play_secs = (vinyl_dsp.playhead_frame / f64::from(output_sample_rate))
+                        as f32;
+                    if vinyl_dsp.mode == VinylScrubMode::Releasing {
+                        status
+                            .position_bits
+                            .store(f32::to_bits(play_secs), Ordering::Release);
+                    }
+                    if finished_release {
+                        current_sample_idx = seek_sample_index(
+                            play_secs,
+                            output_sample_rate,
+                            samples.len(),
+                        );
+                        is_playing = vinyl_dsp.was_playing;
+                        fade_factor = 1.0;
+                        status.track_ended.store(false, Ordering::Release);
+                        status
+                            .position_bits
+                            .store(f32::to_bits(play_secs), Ordering::Release);
+                        *status.state.lock().unwrap() = if is_playing {
+                            PlaybackState::Playing
+                        } else {
+                            PlaybackState::Paused
+                        };
+                    }
+                }
+            } else {
+                vinyl_dsp.reset();
+            }
+            thread::sleep(Duration::from_millis(VINYL_ACTIVE_SLEEP_MS));
+            continue;
+        }
+
         if is_playing || pending_swap.is_some() {
             let available_space = ring.capacity.saturating_sub(ring.available_read());
             if available_space >= chunk_buf.len() {
@@ -1875,5 +2409,104 @@ mod tests {
         for secs in [0.01f32, 0.33, 1.7, 12.5] {
             assert_eq!(seek_sample_index(secs, 44_100, 44_100 * 20) % 2, 0);
         }
+    }
+
+    fn sine_stereo_samples(frames: usize, sample_rate: u32, freq_hz: f32) -> Vec<f32> {
+        let mut out = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = (std::f32::consts::TAU * freq_hz * i as f32 / sample_rate as f32).sin() * 0.4;
+            out.push(s);
+            out.push(s * 0.8);
+        }
+        out
+    }
+
+    #[test]
+    fn vinyl_dsp_forward_and_reverse_varispeed_move_playhead_and_stay_bounded() {
+        let sr = 44_100u32;
+        let frames = sr as usize * 4;
+        let samples = sine_stereo_samples(frames, sr, 220.0);
+        let max_frame = (frames - 1) as f64;
+        let mut buf = vec![0.0f32; 512 * 2];
+
+        // Forward clockwise scrub moves playhead forward and keeps output finite in [-1, 1].
+        let mut dsp = VinylTurntableDsp::new();
+        dsp.start(sr as f64, true, max_frame);
+        dsp.update(sr as f64 * 2.5, 2.0, max_frame);
+        let (n, done) = dsp.render(&samples, sr, 1.0, 512, &mut buf);
+        assert_eq!(n, 1024);
+        assert!(!done);
+        assert!(dsp.playhead_frame > sr as f64);
+        assert!(buf.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+
+        // Reverse counter-clockwise scrub moves playhead backward cleanly.
+        let before_rev = dsp.playhead_frame;
+        dsp.update(sr as f64 * 0.25, -2.5, max_frame);
+        for _ in 0..6 {
+            let _ = dsp.render(&samples, sr, 1.0, 512, &mut buf);
+        }
+        assert!(
+            dsp.playhead_frame < before_rev,
+            "CCW reverse scrub must rewind playhead: {before_rev} -> {}",
+            dsp.playhead_frame
+        );
+        assert!(buf.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+    }
+
+    #[test]
+    fn vinyl_dsp_clamps_bounds_and_sanitizes_non_finite_inputs() {
+        let sr = 44_100u32;
+        let frames = 2048usize;
+        let samples = sine_stereo_samples(frames, sr, 440.0);
+        let max_frame = (frames - 1) as f64;
+        let mut buf = vec![0.0f32; 512 * 2];
+
+        let mut dsp = VinylTurntableDsp::new();
+        dsp.start(f64::NAN, false, max_frame);
+        assert_eq!(dsp.playhead_frame, 0.0);
+
+        dsp.update(f64::NEG_INFINITY, f32::NAN, max_frame);
+        assert_eq!(dsp.target_rate, 0.0);
+
+        dsp.update(-5000.0, -4.0, max_frame);
+        let _ = dsp.render(&samples, sr, 2.0, 512, &mut buf);
+        assert!(dsp.playhead_frame >= 0.0 && dsp.playhead_frame <= max_frame);
+        assert!(buf.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+
+        dsp.update(999_999.0, 4.0, max_frame);
+        for _ in 0..10 {
+            let _ = dsp.render(&samples, sr, 3.0, 512, &mut buf);
+        }
+        assert!(dsp.playhead_frame >= 0.0 && dsp.playhead_frame <= max_frame);
+        assert!(buf.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+    }
+
+    #[test]
+    fn vinyl_dsp_release_returns_to_inactive_with_correct_play_state() {
+        let sr = 44_100u32;
+        let frames = sr as usize * 2;
+        let samples = sine_stereo_samples(frames, sr, 330.0);
+        let max_frame = (frames - 1) as f64;
+        let mut buf = vec![0.0f32; 512 * 2];
+
+        let mut dsp = VinylTurntableDsp::new();
+        dsp.start(sr as f64 * 0.5, true, max_frame);
+        dsp.update(sr as f64 * 0.7, -1.5, max_frame);
+        let _ = dsp.render(&samples, sr, 1.0, 512, &mut buf);
+        dsp.end(sr as f64 * 0.7, max_frame);
+        assert_eq!(dsp.mode, VinylScrubMode::Releasing);
+
+        let mut finished = false;
+        for _ in 0..32 {
+            let (_, done) = dsp.render(&samples, sr, 1.0, 512, &mut buf);
+            if done {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "release ramp must finish cleanly");
+        assert_eq!(dsp.mode, VinylScrubMode::Inactive);
+        assert!(dsp.was_playing);
+        assert!((dsp.current_rate - 1.0).abs() < 1e-4);
     }
 }
