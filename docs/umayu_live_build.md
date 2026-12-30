@@ -7,7 +7,7 @@ Tài liệu này hướng dẫn cách chuẩn bị môi trường, dùng bộ ad
 ## 1. Kiến trúc & Bản quyền
 
 - **Mục đích:** `UmaYuLive` là bản fork cục bộ từ dự án mã nguồn mở [UmaViewer](https://github.com/katboi01/UmaViewer) của tác giả katboi01, được bổ sung tầng máy chủ IPC (giao thức JSON qua TCP loopback) và các bộ điều khiển tự động hóa (bootstrap, camera, hiệu ứng sân khấu, chụp ảnh supersampling).
-- **Vị trí tệp:** Nằm **hoàn toàn ngoài kho mã nguồn GPL-3.0 của UmaYu** (mặc định tại `C:\Users\<Tên_người_dùng>\Documents\APPsub_UmaYu\UmaYuLive\`).
+- **Vị trí tệp:** Nằm **hoàn toàn ngoài kho mã nguồn GPL-3.0 của UmaYu** (mặc định tại `%LOCALAPPDATA%\UmaYu\umayulive\` hoặc thư mục riêng ngoài kho mã nguồn).
 - **Bản quyền:** UmaViewer không kèm tệp LICENSE chính thức (thuộc diện *All rights reserved* theo quy định GitHub). Do đó, mã nguồn Unity fork chỉ phục vụ nhu cầu cá nhân của người dùng, không gộp hay phân phối lại trong kho mã nguồn chính của UmaYu.
 
 ### 1.1 Phạm vi độ trung thực: chỉ JP (JP-only)
@@ -141,7 +141,7 @@ powershell -ExecutionPolicy Bypass -File .\setup-umayu-live.ps1 -PreserveLibrary
    - `Assets/Scenes/Version2.unity` (vị trí 0)
    - `Assets/Scenes/LiveScene.unity` (vị trí 1)
 5. Chọn nền tảng **Windows, Mac, Linux**, Target Platform **Windows**, Architecture **x86_64**.
-6. Nhấn **Build**, chọn thư mục đầu ra (ví dụ `C:\Users\<Tên_người_dùng>\Documents\APPsub_UmaYu\UmaYuLiveBuild`).
+6. Nhấn **Build**, chọn thư mục đầu ra (ví dụ `C:\Users\<Tên_người_dùng>\Documents\UmaYuLive\work\UmaYuLiveBuild`).
 
 ### Cách 4: Build tay bằng batch mode trên dự án đã vá
 

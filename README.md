@@ -30,6 +30,10 @@
     <td width="50%"><img src="docs/readme/collection.png" alt="Collection: everything you own at your level, with effects at your limit break, the skills each card teaches, and every skill that can trigger on a course."></td>
     <td width="50%"><img src="docs/readme/ask.png" alt="Ask: an assistant that works the app. It plans, picks and races a career in plain English, and asks before it saves. Free models built in, or local models through Ollama."></td>
   </tr>
+  <tr>
+    <td width="50%"><img src="docs/readme/music.png" alt="Music: jukebox, local sound archives and live multi-track audio player with interactive vinyl turntable scrubbing and offline 16-bit WAV export."></td>
+    <td width="50%"><img src="docs/readme/live3d.png" alt="Live 3D: Winning Live concerts in 3D with choreography, dynamic cameras, synced multi-track vocals, custom lineups, subtitles, and stage FX powered locally by UmaYuLive."></td>
+  </tr>
 </table>
 
 <details>
@@ -37,19 +41,24 @@
 
 <br>
 
-- 📅 **Live Champions Meeting schedule** from the game's official news and Umalator's presets: announced or estimated, countdowns in your time zone, and the skills each CM turns off (auto-pick never buys those).
+- 📅 **Home `"Coming up"` event board & live CM schedule**: horizontal stacked date-column board (plus vertical view) with `Show both` / `Live now` / `Ended` status filters synchronized with category counts, a `Today` divider, 2-month pagination, expandable `Info` details, clickable featured Uma/Card thumbnails, countdowns in your time zone, and CM-disabled skill flags (auto-pick never buys those).
+- 📖 **Encyclopedia tab (`Support cards` & `Umamusume`)**: browse every Global card and trainee (plus optional read-only local Global/JP `master.mdb` sources via toggleable `Source` chips and `uma.moe` API v3 sync). Preview card effects (`Selected | MLB | Δ` + Unique Effect), `5★` icons and `P1–P5` Potential skills, **Recommended decks (Beta)** (two-stage deep 6-card optimizer + optional AI review, declarative `⭐ Scenario` core reservation, What-If `Friend LB`/`Unowned LB` selectors, and an expandable **inline AI chat deck refinement panel**), and **Inheritance (Beta)** (affinity, spark gap analysis, and `uma.moe` Borrow User IDs).
+- 🏋️ **Five training scenarios & deep deck optimizer**: plans cover **URA Finale**, **Unity Cup**, **Trackblazer**, **Grand Concert**, and **Grandmasters** (defaulting to the latest active Global scenario). Planner Step 4 runs whole-deck optimization off the UI thread with optional AI review while honoring locked slots, paired with interactive 4-diamond `0LB–3LB`/`MLB` selectors across Encyclopedia, Planner, and Collection (`Preview LB` with `Δ` column).
 - 🛒 **Skill shop mode**: at the end of a real career, enter your final stats and SP and tick what's on offer; auto-pick works on exactly that.
 - 🎯 **Three aims for skills**: win the CM race in lengths, Team Trials (gains weighted by how often they trigger), or rating points for a parent's spark stars.
 - ⚠️ **Aptitude warnings**: a grade below B for the goal shows what it costs her, from the simulator's own coefficients.
-- 📈 **Race sim charts**: the gap of every race, where along the course the lengths are won, speed and HP of the typical race with a replay, a timeline of every skill, what each skill is worth and where the next training points matter.
+- 📈 **Race sim charts & optional Race 3D (Developer mode)**: gap distribution, where along the course the lengths are won, median speed and HP with replay, skill timeline, skill value, and stat sensitivity. Enable opt-in **Developer mode** in `Settings → Appearance` to unlock experimental Race 3D replay options.
 - 🃏 **Compare two cards** side by side at your levels, filter cards by a skill they teach or an effect's minimum, and see the community tier list on every skill.
+- 💬 **Ask AI assistant (Beta Chat UI, 5 backends & rich visuals)**: default ambient **Beta AI Chat UI** (switchable to Classic) renders bordered Markdown tables with CSV copy, Mermaid flowcharts/sequence diagrams, charts, KPI grids, 3×2 deck widgets, `#id` copy tags, and **3 contextual follow-up chips**. Supports **OpenCode** (free built-in models), **Ollama** (local offline), **Claude API**, **Google Gemini API** (Dec 2026 catalog, default `gemini-helium`), and **Command Code Provider API** (`api.commandcode.ai/provider/v1`), with a 1-click **Thinking & Reasoning** toggle, **Hybrid Local + Online Web Search** (native Gemini/Claude search or opt-in SerpAPI), multimodal attachments, local chat history, and opt-in sealed chat logs (`DPAPI` + `HMAC-SHA256`).
+- 🔒 **Hardened local security & privacy**: unified encrypted vault (`%APPDATA%\UmaYu\vault.dat`, DPAPI with dynamic entropy + optional **Master Passphrase** using `PBKDF2-HMAC-SHA256` 210k + `AES-256-GCM`), RAM sealing (`CryptProtectMemory` + `VirtualLock`), streaming secret redaction, 15 s auto-remask key inputs, sensitive env stripping on child processes, and early Windows process hardening (`LOAD_LIBRARY_SEARCH_SYSTEM32`, mitigation policies, dump suppression).
 - 🧩 **Setup in minutes**: click what you own on art grids, paste a list, or load a profile file. ⚙ Settings → Profile → Save my data puts your whole account in one file.
 - 🔄 **Clean slate reset (`Start over`)**: ⚙ Settings → Profile → Start over empties the app back to a fresh first-run state, saving your current data to `profiles\backups` first so nothing is lost.
+- 🌐 **Bilingual UI & desktop polish**: switch smoothly between **English** and **Vietnamese**, with a bounded-stage splash startup, clean shutdown, system tray controls (with close prompt), and multi-monitor window layout (`Ctrl+Shift+L`).
 - 📦 **Packaging menu (`UmaYu-package.bat`)**: interactive menu at the project root to package UmaYu into either a standalone release ZIP (`dist\UmaYu-<date>.zip`) or a Windows Installer setup (`dist\UmaYu-<date>-Setup.exe`) via Inno Setup without bundling private data.
-- 🎬 **Winning Live Viewer (Beta, optional)**: customize and watch 3D winning concerts using your local game installation (Global or JP). Features dual-mode playback: high-fidelity Unity Live 3D mode via external companion fork ([build guide](docs/umayu_live_build.md)) with full choreography, camera timelines, facial emotions, lipsync, dynamic stage lights and effects (cyalume, monitor, laser), or built-in Lite 2D/3D fallback modes. Includes 2D stage diagram, synced multi-track vocals & lyrics, customizable lineups and costumes, and lossless PNG screenshots. Runs 100% offline with zero asset redistribution.
-- 🎵 **Game Audio & Music tab (optional)**: connect to your local game installation (Global or JP) in Settings → Game audio to browse game sounds, listen to Jukebox songs (Short & Game-size with automatic fallback), and stage multi-track Live concerts with synced karaoke lyrics, custom character lineups, and 16-bit WAV export to `exports/audio/`. Runs 100% locally and offline.
-- ⌨️ **Keyboard shortcuts**: Ctrl+1–6 for tabs (Ctrl+5 for Music, Ctrl+6 for Live when enabled), Ctrl+, for Settings, Ctrl+F to search, Ctrl+S to save the plan, F5 to reload, ? for help.
-- 🦙 **Local models with Ollama**: run the assistant's model on your own PC through [Ollama](https://ollama.com), fully offline, so questions and game data never leave the machine. Pick it in ⚙ Settings → AI assistant → Answered by, next to OpenCode's free models and your Claude key; the [guide](docs/guide.txt) covers the install and which model fits your graphics card.
+- 🎬 **Winning Live Viewer (Beta, optional)**: customize and watch 3D winning concerts using your local game installation (Global or JP). Features an automatic setup & build pipeline for the external companion fork `UmaYuLive` ([build guide](docs/umayu_live_build.md)), full choreography, dynamic cameras, facial emotions, lipsync, stage FX (cyalume, monitor, laser), built-in Lite 2D fallback, synced multi-track vocals, custom SRT/LRC/CSV subtitles, FFmpeg video recording (`F9`), lossless PNG screenshots (`F12`), and dock/pop-up/toolbar controls. Runs 100% offline with zero asset redistribution.
+- 🎵 **Game Audio & Music tab (Beta, optional)**: connect to your local game installation (Global or JP) in Settings → Game audio to browse sound files, listen to Jukebox songs (Short & Game-size with automatic fallback), **scrub the interactive vinyl turntable** (CW/CCW drag, `±4×`, reverse playback, warm analog phono filter, surface crackle/rumble, inertia), mix multi-track Live concerts with synced karaoke lyrics, pop out a detached mini-player, and export 16-bit PCM WAV to `exports/audio/`. Runs 100% locally and offline.
+- ⌨️ **Keyboard shortcuts**: `Ctrl+1–7` for tabs (`1` Home, `2` Collection, `3` Encyclopedia, `4` Career, `5` Ask, `6` Music and `7` Live when enabled), `Ctrl+,` for Settings, `Ctrl+F` to search, `Ctrl+S` to save the plan, `Ctrl+N` for a new Ask chat, `Ctrl+Shift+L` to arrange 3D/control windows, `F5` to reload, `?` for Help, plus Live playback keys (`Space`, `0–9`, `← →`, `M`, `L`, `C`, `F9` record, `F11` fullscreen, `F12` screenshot).
+- 🦙 **Local models with Ollama**: run the assistant's model on your own PC through [Ollama](https://ollama.com), fully offline, so questions and game data never leave the machine. Pick it in ⚙ Settings → AI assistant → Answered by, next to OpenCode's free models, Claude, Google Gemini, and Command Code; the [guide](docs/guide.txt) covers the install and which model fits your graphics card.
 - 🤖 **MCP server**: the assistant's tools work in Claude Code and Claude Desktop too ([below](#-use-it-with-claude-code)).
 
 </details>
@@ -114,12 +123,12 @@ UmaYu includes an optional, privacy-respecting audio player and multi-track live
 - **How to enable & Navigation:**
   - Open **⚙ Settings** (top right or `Ctrl+,`) → **Game audio**, tick **Enable game audio plug-in**, and click **Auto-detect** (or select your game's `Persistent` folder manually).
   - The plug-in is disabled by default, keeping UmaYu completely lightweight and clean for users who do not have the game installed.
-  - Once enabled, a **🎵 Music** tab appears in the top navigation bar (accessible anytime via **Ctrl+5**).
+  - Once enabled, a **🎵 Music (Beta)** tab appears in the top navigation bar (accessible anytime via **Ctrl+6**).
 - **100% Local & Offline Privacy Guarantee:** All asset reading, decryption (CRIWARE ACB/AWB/HCA), UnityFS score decompression, and audio playback happen entirely offline on your computer. No game files, audio streams, or user data are ever uploaded or transmitted anywhere.
-- **Three Dedicated Sub-Tabs:**
+- **Dedicated Sub-Tabs & Vinyl Player:**
   - **📁 Files (Asset Explorer):** Browse raw game sound archives categorized into 6 sections: *BGM*, *Cutin*, *Jingle*, *Live*, *System*, and *Voice*. Features instant background search indexing, cue inspection, duration and format metadata, individual cue previewing, and batch archive extraction.
-  - **📻 Jukebox Player:** Browse the game's full jukebox catalog with dual **Short** preview and full **Game-size** playback, featuring smart fallback if a version is not yet downloaded on disk. Includes real-time search, category/version filters, and one-click playback.
-  - **🎤 Live Stage Player:** Interactive multi-channel live music mixer supporting backing tracks (`oke`), audience cheering SFX, UnityFS score parsing (`lz4_flex`), synchronized scrolling karaoke lyrics, and customizable character vocal assignments with independent volume, solo, and singing mode controls (Auto, Force Main, Force Extra, Force Merge, Mute).
+  - **📻 Jukebox Player:** Browse the game's full jukebox catalog with dual **Short** preview and full **Game-size** playback, smart automatic fallback, real-time search, category/version filters, and an **interactive vinyl turntable** supporting circular hold-and-drag scrubbing (CW/CCW `±4×`, true reverse playback, warm analog phono low-pass filtering, surface crackle/rumble, inertia, and animated tonearm).
+  - **Detached Mini-Player & Live Mixes:** Pop out the Jukebox deck into a floating mini-player window, or drive multi-channel live concert vocals (backing `oke`, audience SFX, UnityFS score parsing, synced karaoke lyrics, and per-slot singing mode/volume/solo controls).
 - **Persistent Bottom Mini-Player:**
   - A persistent control bar sits at the bottom of the Music tab across all sub-tabs.
   - Provides quick play/pause, stop, seamless loop toggle, high-precision seek bar with current and total time display, master volume slider, and one-click WAV export without interrupting browsing.
@@ -134,13 +143,14 @@ UmaYu includes an optional, privacy-respecting 3D concert viewer that reads asse
 - **How to enable & Navigation:**
   - Open **⚙ Settings** (top right or `Ctrl+,`) → **Game audio**, and tick **Enable Winning Live viewer (Beta)**.
   - The plug-in is disabled by default, keeping UmaYu lightweight when not in use.
-  - Once enabled, an **🎬 Live (Beta)** tab appears in the top navigation bar (accessible anytime via **Ctrl+6**).
+  - Once enabled, an **🎬 Live (Beta)** tab appears in the top navigation bar (accessible anytime via **Ctrl+7**, or **Ctrl+6** when Music is disabled).
 - **100% Local & Clean-room Architecture:**
-  - Developed 100% clean-room in Rust and WGSL without copying third-party code or shaders.
+  - Developed clean-room in Rust with loopback IPC to the optional external companion fork **UmaYuLive** (auto-download, patch, and build pipeline right inside **Settings → Game audio**, or manual build via the [build guide](docs/umayu_live_build.md)).
   - All asset reading, decryption, 3D model assembly, and motion playback run completely offline from your local game files with zero asset bundling or redistribution.
-- **Two Dedicated Sub-Tabs:**
-  - **🎭 Studio:** Full 3D concert stage viewport with real-time dance choreography, interactive camera director (Auto, Stage, Free orbit), synchronized multi-track vocals & lyrics, per-slot character and costume customizer, 2D stage formation diagram, and lossless PNG screenshot capture (`📸 Screenshot`).
+- **Two Dedicated Sub-Tabs & Controls:**
+  - **🎭 Studio:** Full 3D concert stage viewport (or built-in Lite 2D fallback) with real-time dance choreography, interactive camera director (Auto, Stage, Free orbit/fly), dynamic stage FX (cyalume, monitor, laser), synchronized multi-track vocals, custom subtitles (SRT/LRC/CSV), FFmpeg video recording (`F9`), lossless PNG screenshots (`F12`), per-slot character/costume customizer, 2D stage formation diagram, and multi-monitor layout with dock/pop-up/toolbar controls (`Ctrl+Shift+L`).
   - **📋 Songs:** Complete catalog table of winning concerts with song IDs, member counts, default outfits, stage IDs, and vocal track readiness.
+  - **🏁 Race 3D (Developer mode):** Experimental 3D race replays are hidden by default and unlocked only when **Developer mode** is enabled in **Settings → Appearance**.
 
 ## 🛠️ Build from source
 
