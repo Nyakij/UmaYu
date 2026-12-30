@@ -12,7 +12,8 @@
   "umamusumedb": "https://umamusumedb.com/tools/training-calculator/ (facility level multipliers 1.0 to 2.0; friendship training at bond 80)",
   "game8_race": "https://game8.co/games/Umamusume-Pretty-Derby/archives/572831 (race rewards at 1st place: G1 45 SP, G2/G3 35, OP/Pre-OP 30; Trackblazer 35/25/20)",
   "game8_bond": "https://game8.co/games/Umamusume-Pretty-Derby/archives/542672 (bond +7 per training, +5 per hint)",
-  "uma_guide_cms": "knowledge/data/cm_schedule.json (which scenario was current for each Champions Meeting)"
+  "uma_guide_cms": "knowledge/data/cm_schedule.json (which scenario was current for each Champions Meeting)",
+  "assumed_grandmasters": "No published Global Grandmasters training table was listed in sources.md as of 2026-12-19 (uma.guide's CM schedule only says Grandmasters starts at CM 23). Every Grandmasters number below is modeled from Grand Concert and marked assumed; replace them when GameTora/uma.guide publish Global values or logged careers calibrate them."
 },
 "common": {
   "turns": 72,
@@ -57,8 +58,18 @@
       [2, 0, 0, 0, 10, 5, 5]
     ],
     "stat_caps": [1400, 1400, 1400, 1400, 1400],
-    "link": ["Aoi Kiryuin"],
-    "link_note": "With an Aoi Kiryuin card, the Three-Legged Race event gives a Lv 3 hint for 鋼の意志 instead of Lv 1.",
+    "link": ["Aoi Kiryuin", "Trainer Kiryuin"],
+    "link_note": "With a Trainer Kiryuin (Aoi Kiryuin) card, the Three-Legged Race event gives a Lv 3 hint for 鋼の意志 instead of Lv 1.",
+    "core_supports": [
+      {
+        "characters": ["Tazuna Hayakawa", "Trainer Kiryuin", "Aoi Kiryuin"],
+        "card_types": ["Pal"],
+        "required": false,
+        "bonus_stats": 0,
+        "bonus_sp": 0,
+        "note": "Optional Pal comfort/energy support; no mandatory scenario slot in URA Finale."
+      }
+    ],
     "race_sp": {"G1": 45, "G2": 35, "G3": 35, "OP": 30},
     "finale_races": 3,
     "extra_sp": [
@@ -85,6 +96,16 @@
     "stat_caps": [1300, 1300, 1300, 1300, 1800],
     "link": ["Haru Urara", "Rice Shower", "Matikanefukukitaru", "Taiki Shuttle"],
     "link_note": "The story characters. Scenario-linked cards add +1 to every stat in unity training, and Spirit Bursts with them give 20/10 stats and 10 SP instead of 15/7 and 5. GameTora names Haru Urara as linked; the other three are the remaining story characters.",
+    "core_supports": [
+      {
+        "characters": ["Riko Kashimoto"],
+        "card_types": ["Pal"],
+        "required": true,
+        "bonus_stats": 120,
+        "bonus_sp": 80,
+        "note": "Assumed core Unity Cup scenario Pal: outing energy/mood recovery, Stamina & Guts stability, and reliable training turns."
+      }
+    ],
     "race_sp": {"G1": 45, "G2": 35, "G3": 35, "OP": 30},
     "finale_races": 3,
     "extra_sp": [
@@ -111,6 +132,7 @@
     "stat_caps_note": "GameTora expected Global to start at 1200 each; JP's are 1200/1900/1200/1200/1500.",
     "link": [],
     "link_note": "No scenario link.",
+    "core_supports": [],
     "race_sp": {"G1": 35, "G2": 25, "G3": 25, "OP": 20},
     "finale_races": 3,
     "optional_races": 22,
@@ -134,6 +156,16 @@
     "stat_caps": [1600, 1300, 1300, 1500, 1300],
     "link": ["Silence Suzuka", "Agnes Tachyon", "Smart Falcon", "Mihono Bourbon", "Light Hello"],
     "link_note": "Linked cards give more performance tokens. With a linked character's card, the lyrics event (16+ songs by early November, year 3) can give that character's gold hint.",
+    "core_supports": [
+      {
+        "characters": ["Light Hello"],
+        "card_types": ["Pal"],
+        "required": true,
+        "bonus_stats": 90,
+        "bonus_sp": 140,
+        "note": "Assumed core Grand Concert scenario Pal: extra performance tokens, concert/lesson SP, energy/mood recovery, and friend outing reliability."
+      }
+    ],
     "link_golds": {"Smart Falcon": "Full Speed!", "Mihono Bourbon": "Concentration", "Silence Suzuka": "Trackblazer", "Agnes Tachyon": "Come What May"},
     "race_sp": {"G1": 45, "G2": 35, "G3": 35, "OP": 30},
     "finale_races": 0,
@@ -148,6 +180,41 @@
     "event_chance_multiplier": 1.2,
     "event_chance_note": "Assumed: the Support Event Chance Up live bonus.",
     "card_note": "Lives add Friendship Bonus, Speciality Rate and Support Event Chance; linked cards fill the token needs and unlock their gold hints."
+  },
+  {
+    "name": "Grandmasters",
+    "aliases": ["Grand Masters", "Three Goddesses"],
+    "global": true,
+    "source": "assumed_grandmasters",
+    "assumed": "Placeholder model copied from Grand Concert until Global Grandmasters is sourced: base_training rows, flat 1600 stat caps, race rewards, zero link bonus and the Wisdom lesson SP are all assumptions.",
+    "base_training": [
+      [8, 0, 4, 0, 0, 4, -19],
+      [0, 8, 0, 6, 0, 4, -20],
+      [0, 4, 9, 0, 0, 4, -20],
+      [2, 0, 2, 7, 0, 4, -20],
+      [2, 0, 0, 0, 6, 5, 5]
+    ],
+    "stat_caps": [1600, 1600, 1600, 1600, 1600],
+    "stat_caps_note": "Assumed flat 1600 caps.",
+    "link": ["Darley Arabian", "Godolphin Barb", "Byerley Turk"],
+    "link_note": "The Three Goddesses. Darley Arabian has a Global Group card in knowledge/data/cards.json (30137); Godolphin Barb and Byerley Turk have no Global cards in the current data yet. Linked cards earn extra Wisdom progress.",
+    "core_supports": [
+      {
+        "characters": ["Darley Arabian", "Ancestors & Guides", "Three Goddesses"],
+        "card_types": ["Group"],
+        "required": true,
+        "bonus_stats": 180,
+        "bonus_sp": 120,
+        "note": "Assumed core Grandmasters scenario Group card: Wisdom-fragment progress, Goddess outings, and all-stat/SP momentum."
+      }
+    ],
+    "race_sp": {"G1": 45, "G2": 35, "G3": 35, "OP": 30},
+    "finale_races": 0,
+    "extra_sp": [
+      {"what": "Wisdom (Goddess fragment) lessons, assumed 20 learned (15 SP each)", "sp": 300, "sourced": false}
+    ],
+    "link_bonus": {"sp": 0, "stats": 0, "assumed": "not documented in sources yet; modeled as zero until sourced"},
+    "card_note": "Wisdom (Goddess fragment) lessons add skill points, and scenario-linked Three Goddesses cards boost Wisdom progress."
   }
 ]
 }

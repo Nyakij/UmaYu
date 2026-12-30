@@ -9,6 +9,7 @@ usage:
     python -I -X utf8 tools/update_knowledge.py --only umalator   # just Moomoolator's data
     python -I -X utf8 tools/update_knowledge.py --only cm         # just the CM schedule
     python -I -X utf8 tools/update_knowledge.py --only meta       # just the PvP meta sheet
+    python -I -X utf8 tools/update_knowledge.py --sync-uma-art    # download missing art/umas/*.webp icons
 
 Writes (all Global server data):
     knowledge/data/umas.json      trainees: stats, growth, aptitudes, skills, objectives, events
@@ -44,6 +45,29 @@ def fetch(url: str) -> str:
     req = urllib.request.Request(url, headers=UA)
     with urllib.request.urlopen(req, timeout=120) as resp:
         return resp.read().decode("utf-8")
+
+
+def fetch_bytes(url: str) -> bytes:
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        return resp.read()
+
+
+def is_webp_bytes(data: bytes) -> bool:
+    """A real WebP file: RIFF container with WEBP fourcc (rejects HTML/JSON error pages)."""
+    return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+
+
+def extract_dress_ids(src: str) -> dict:
+    """Card id -> default dress id map emitted by uma.guide next to the character blocks."""
+    match = re.search(r"=\{((?:\d{6}:\d{6},){20,}\d{6}:\d{6})\}", src)
+    if not match:
+        return {}
+    out = {}
+    for pair in match.group(1).split(","):
+        key, value = pair.split(":", 1)
+        out[int(key)] = int(value)
+    return out
 
 
 def discover_chunks() -> dict:
@@ -296,6 +320,7 @@ def unique_effect(u: dict, effect_names: dict):
 
 def build(chunks: dict, sources: dict) -> None:
     uma_blocks = json_blocks(chunks["uma-data"])
+    dress_ids = extract_dress_ids(chunks["uma-data"])
     chars = pick(uma_blocks, "talentSpeed", "aptitudeTurf")
     skills_raw = pick(uma_blocks, "skillId", "activationCondition", "needSkillPoint")
     cards_raw = pick(uma_blocks, "supportCardId", "effects", "skillHints")
@@ -369,7 +394,7 @@ def build(chunks: dict, sources: dict) -> None:
             for ev in evolved_raw
             if str(ev["evolvedSkill"]["skillId"]).startswith(str(c["cardId"]))
         ]
-        umas.append({
+        rec = {
             "id": c["cardId"], "chara_id": c["charaId"], "name": c["charaName"],
             "outfit": c["cardTitle"].strip("[]"), "release": date(c.get("startDate")),
             "base": [c["baseSpeed"], c["baseStamina"], c["basePower"], c["baseGuts"], c["baseWisdom"]],
@@ -381,7 +406,11 @@ def build(chunks: dict, sources: dict) -> None:
             "evolved": evolved,
             "objectives": [objective_text(o) for o in objectives_by_id.get(c.get("uraObjectives"), [])],
             "events": events,
-        })
+        }
+        dress_id = dress_ids.get(c["cardId"]) or c.get("dressId") or c.get("dress_id")
+        if dress_id:
+            rec["dress_id"] = int(dress_id)
+        umas.append(rec)
 
     # --- cards
     effect_names = {}
@@ -992,7 +1021,54 @@ def write_skill_tiers() -> None:
     print(f"skill tiers: {len(out)} skills (sheet updated {updated}), {len(unmatched)} names not on Global: {', '.join(unmatched)}")
 
 
+def sync_uma_art() -> None:
+    """Download missing `app/assets/umas/{id}.webp` outfit icons from uma.guide."""
+    with open(os.path.join(OUT, "umas.json"), encoding="utf-8") as f:
+        umas = json.load(f)
+    try:
+        dress_ids = extract_dress_ids(fetch(discover_chunks()["uma-data"]))
+    except Exception as e:
+        print(f"couldn't read uma.guide dress mapping ({e}); using uma ids as dress ids")
+        dress_ids = {}
+    art_dir = os.path.join(ROOT, "app", "assets", "umas")
+    os.makedirs(art_dir, exist_ok=True)
+    downloaded, present, failed = 0, 0, []
+    for u in umas:
+        uma_id = int(u["id"])
+        target = os.path.join(art_dir, f"{uma_id}.webp")
+        if os.path.isfile(target) and os.path.getsize(target) > 0:
+            present += 1
+            continue
+        chara_id = int(u.get("chara_id") or 0) or uma_id // 100
+        dress_id = int(u.get("dress_id") or dress_ids.get(uma_id) or uma_id)
+        urls = [
+            f"{SITE}/icon/uma/chr_icon_{chara_id}_{dress_id}_01.webp",
+            f"{SITE}/icon/uma/chr_icon_{chara_id}.webp",
+        ]
+        saved = False
+        for url in urls:
+            try:
+                data = fetch_bytes(url)
+            except Exception:
+                continue
+            if not is_webp_bytes(data):
+                continue
+            part = target + ".part"
+            with open(part, "wb") as f:
+                f.write(data)
+            os.replace(part, target)
+            downloaded += 1
+            saved = True
+            break
+        if not saved:
+            failed.append(uma_id)
+    print(f"uma art: {downloaded} downloaded, {present} present, failed: {failed or 'none'}")
+
+
 def main():
+    if "--sync-uma-art" in sys.argv:
+        sync_uma_art()
+        return
     if "--only" in sys.argv:
         # Refresh just one part: `--only umalator` (Moomoolator data), `--only cm` (CM schedule),
         # `--only meta` (the PvP recommendation sheet) or `--only tiers` (the skill tier list).
