@@ -2,6 +2,7 @@
 /.commandcode/
 /.cortex/
 /APPsub_UmaYu/
+/ARR/
 /.tmp_audit/
 
 # Your account: the app writes blank ones from app/templates on first run.
@@ -63,6 +64,9 @@ exports/
 /UmaYu-push.bat
 /UmaYu-reset.bat
 /UmaYu-setup.iss
+
+# Archived legacy umaLord banners (local backup only)
+/docs/backup_umalord/
 
 # OS / editor / backup files
 .DS_Store
