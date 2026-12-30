@@ -901,8 +901,21 @@ mod tests {
             .map(SavedTurnEntry::from_entry)
             .collect();
         // In-flight approval state becomes a stopped card after reload.
+        let asking_idx = thread
+            .turns
+            .iter()
+            .position(|entry| {
+                matches!(
+                    &entry.turn,
+                    SavedTurn::Tool(SavedToolTurn {
+                        state: SavedToolState::Asking { .. },
+                        ..
+                    })
+                )
+            })
+            .expect("fixture contains an Asking tool turn");
         assert!(matches!(
-            &encoded_again[4],
+            &encoded_again[asking_idx],
             SavedTurnEntry {
                 turn: SavedTurn::Tool(SavedToolTurn {
                     state: SavedToolState::Failed(_),
@@ -911,7 +924,7 @@ mod tests {
                 ..
             }
         ));
-        encoded_again[4] = thread.turns[4].clone();
+        encoded_again[asking_idx] = thread.turns[asking_idx].clone();
         assert_eq!(encoded_again, thread.turns);
         let card_after_reload = restored.iter().find_map(|entry| match &entry.turn {
             Turn::Tool(ToolTurn {

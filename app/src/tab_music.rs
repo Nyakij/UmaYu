@@ -2831,12 +2831,16 @@ mod tests {
                 let collapsed_out = crate::ui_util::test_frame(&ctx, input(), |ui| a.frame(ui));
                 a.music.player_collapsed = false;
                 for out in [expanded_out.unwrap(), collapsed_out] {
+                    // Match the opaque backdrop color because egui 0.37 emits a transparent
+                    // `CornerRadius::ZERO` rect for `CentralPanel`'s see-through `page_frame()`.
+                    let page_bg = crate::theme::palette(a.dark).bg;
                     let background = out
                         .shapes
                         .iter()
                         .filter_map(|s| match &s.shape {
                             egui::Shape::Rect(r)
                                 if r.corner_radius == CornerRadius::ZERO
+                                    && r.fill == page_bg
                                     && r.rect.width() >= size.x - 1.0
                                     && r.rect.height() > size.y * 0.5 =>
                             {

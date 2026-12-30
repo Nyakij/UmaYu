@@ -723,6 +723,20 @@ fn is_open_tag_prefix(text: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn coalesce_chunks(chunks: Vec<ThinkChunk>) -> Vec<ThinkChunk> {
+        let mut merged: Vec<ThinkChunk> = Vec::new();
+        for chunk in chunks {
+            match (merged.last_mut(), chunk) {
+                (Some(ThinkChunk::Thinking(prev)), ThinkChunk::Thinking(next))
+                | (Some(ThinkChunk::Answer(prev)), ThinkChunk::Answer(next)) => {
+                    prev.push_str(&next);
+                }
+                (_, next) => merged.push(next),
+            }
+        }
+        merged
+    }
+
     #[test]
     fn parser_splits_split_chunks_and_trims_after_close() {
         let mut p = ThinkStreamParser::new();
@@ -733,6 +747,15 @@ mod tests {
         chunks.extend(p.finish());
         assert_eq!(
             chunks,
+            vec![
+                ThinkChunk::Thinking("Step ".into()),
+                ThinkChunk::Thinking("1".into()),
+                ThinkChunk::Answer("Final ".into()),
+                ThinkChunk::Answer("answer.".into()),
+            ]
+        );
+        assert_eq!(
+            coalesce_chunks(chunks),
             vec![
                 ThinkChunk::Thinking("Step 1".into()),
                 ThinkChunk::Answer("Final answer.".into()),
@@ -768,9 +791,16 @@ mod tests {
         assert_eq!(
             out,
             vec![
-                ThinkChunk::Thinking("Kiểm tra chỉ số trước khi trả lời".into()),
+                ThinkChunk::Thinking("Kiểm tra chỉ số trước".into()),
+                ThinkChunk::Thinking(" khi trả lời".into()),
                 ThinkChunk::Thinking("</th".into()),
             ]
+        );
+        assert_eq!(
+            coalesce_chunks(out),
+            vec![ThinkChunk::Thinking(
+                "Kiểm tra chỉ số trước khi trả lời</th".into()
+            )]
         );
         assert_eq!(
             strip_simulated_thinking("Before <think>unclosed tail"),

@@ -505,10 +505,9 @@ mod tests {
         assert!(!report.root_paths_removed.is_empty());
         assert!(!report.appdata_paths_removed.is_empty());
 
+        // Permanently removed directories must not exist after reset.
+        // `account`, `plans`, `results`, and `insights.md` are wiped then recreated as blank templates.
         for removed in [
-            "account",
-            "plans",
-            "results",
             "profiles",
             "knowledge/digest",
             "exports/audio",
@@ -516,6 +515,10 @@ mod tests {
         ] {
             assert!(!root.join(removed).exists(), "{removed} should be gone");
         }
+        assert!(
+            !root.join("plans/plan-one.md").exists(),
+            "plans/plan-one.md should be gone"
+        );
         assert!(root.join("insights.md").is_file());
         assert!(
             !std::fs::read_to_string(root.join("insights.md"))
@@ -552,7 +555,16 @@ mod tests {
         ] {
             assert!(root.join(created).is_file(), "{created} should be recreated");
         }
-        assert!(!std::fs::read_to_string(root.join("account/umas.md")).unwrap().contains("old-account"));
+        assert!(
+            !std::fs::read_to_string(root.join("account/umas.md"))
+                .unwrap()
+                .contains("old-account")
+        );
+        assert!(
+            !std::fs::read_to_string(root.join("results/careers.md"))
+                .unwrap()
+                .contains("old-result")
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

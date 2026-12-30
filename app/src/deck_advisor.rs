@@ -812,7 +812,9 @@ fn audit_card(input: &AuditInput<'_>, id: u32, friend: bool) -> Option<CardAudit
     let kb = input.env.kb;
     let info = kb.cards.get(&id)?;
     let stats = input.ctx.stats(id, friend)?;
-    let (lb, level, owned) = card_level_lb(input.roster, id, friend, input.lb_opts);
+    let (lb, _, owned) = card_level_lb(input.roster, id, friend, input.lb_opts);
+    // Keep audit level and unique_active tied to the exact level stats were evaluated at.
+    let level = u8::try_from(stats.level).unwrap_or(u8::MAX);
     let avg_weight = (input.weights.iter().sum::<f64>() / 5.0).max(0.01);
     let fac_scale = stats
         .facility
@@ -861,7 +863,7 @@ fn audit_card(input: &AuditInput<'_>, id: u32, friend: bool) -> Option<CardAudit
     let unique_active = info
         .unique
         .as_ref()
-        .is_some_and(|unique| u32::from(level) >= unique.level);
+        .is_some_and(|unique| stats.level >= unique.level);
     let skill = audit_card_skills(input, info, stats);
     let kind = input.ctx.kinds.get(&id).cloned().unwrap_or_default();
     let (meta_backing, meta_note) = input.ctx.meta.of(id, friend, &kind);
@@ -3138,14 +3140,7 @@ pub(crate) fn reevaluate_deck_set_with_lb(
             let friend = slot == 5;
             if let Some(mut audit) = audit_card(&audit_input, *id, friend) {
                 if let Some(&ov) = resolved_overrides.get(&(slot, *id)) {
-                    let level = Rarity::from_id(*id).map_or(50, |r| r.max_level(ov));
                     audit.stat.lb = ov;
-                    audit.stat.level = level;
-                    audit.stat.unique_active = kb
-                        .cards
-                        .get(id)
-                        .and_then(|ci| ci.unique.as_ref())
-                        .is_some_and(|u| u32::from(level) >= u.level);
                 }
                 audits.insert((*id, friend), audit);
             }
@@ -4630,15 +4625,7 @@ fn parse_verify_resim_refined_sets(
                 let friend = slot == 5;
                 if let Some(mut audit) = audit_card(&audit_input, *id, friend) {
                     if let Some(&ov_lb) = slot_override_lb.get(&(slot, *id)) {
-                        let level = Rarity::from_id(*id).map_or(50, |r| r.max_level(ov_lb));
                         audit.stat.lb = ov_lb;
-                        audit.stat.level = level;
-                        audit.stat.unique_active = env
-                            .kb
-                            .cards
-                            .get(id)
-                            .and_then(|ci| ci.unique.as_ref())
-                            .is_some_and(|u| u32::from(level) >= u.level);
                     }
                     audits.insert((*id, friend), audit);
                 }
@@ -5974,6 +5961,8 @@ mod tests {
             high_audit.stat.stat_effect_score >= low_audit.stat.stat_effect_score,
             "higher level effects should not score lower"
         );
+        assert_eq!(high_audit.stat.level, max_level);
+        assert_eq!(low_audit.stat.level, 1);
         let unique_level = info.unique.as_ref().map_or(0, |unique| unique.level);
         if unique_level > 1 {
             assert!(high_audit.stat.unique_active);

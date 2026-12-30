@@ -779,6 +779,9 @@ mod imp {
     /// `GetDpiForWindow` is resolved dynamically because it only exists from Windows 10 1607,
     /// and the monitor's effective DPI is the fallback for older builds.
     pub fn dpi_scale(hwnd: Hwnd) -> f32 {
+        if hwnd == 0 || !is_window(hwnd) {
+            return 1.0;
+        }
         type GetDpiForWindowFn = unsafe extern "system" fn(*mut c_void) -> u32;
         let user32 = user32();
         if !user32.is_null() {
@@ -791,12 +794,8 @@ mod imp {
                 }
             }
         }
-        if hwnd != 0 && is_window(hwnd) {
-            let monitor =
-                unsafe { MonitorFromWindow(hwnd as *mut c_void, MONITOR_DEFAULTTONEAREST) };
-            return monitor_dpi_scale(monitor);
-        }
-        1.0
+        let monitor = unsafe { MonitorFromWindow(hwnd as *mut c_void, MONITOR_DEFAULTTONEAREST) };
+        monitor_dpi_scale(monitor)
     }
 
     // -----------------------------------------------------------------------
@@ -1359,11 +1358,19 @@ mod imp {
         };
         let in_blob = DataBlob {
             cb_data: input_len,
-            pb_data: input.as_mut_ptr(),
+            pb_data: if input_len == 0 {
+                std::ptr::null_mut()
+            } else {
+                input.as_mut_ptr()
+            },
         };
         let salt_blob = DataBlob {
             cb_data: salt_len,
-            pb_data: salt.as_mut_ptr(),
+            pb_data: if salt_len == 0 {
+                std::ptr::null_mut()
+            } else {
+                salt.as_mut_ptr()
+            },
         };
         let mut out = DataBlob {
             cb_data: 0,
@@ -1407,11 +1414,19 @@ mod imp {
         };
         let in_blob = DataBlob {
             cb_data: input_len,
-            pb_data: input.as_mut_ptr(),
+            pb_data: if input_len == 0 {
+                std::ptr::null_mut()
+            } else {
+                input.as_mut_ptr()
+            },
         };
         let salt_blob = DataBlob {
             cb_data: salt_len,
-            pb_data: salt.as_mut_ptr(),
+            pb_data: if salt_len == 0 {
+                std::ptr::null_mut()
+            } else {
+                salt.as_mut_ptr()
+            },
         };
         let mut out = DataBlob {
             cb_data: 0,
@@ -1463,14 +1478,16 @@ mod imp {
         }
         let record = unsafe { &*out };
         let size = usize::try_from(record.blob_size).unwrap_or(0);
-        let blob = (size > 0)
+        let blob = (size > 0 && !record.blob.is_null())
             .then(|| unsafe { std::slice::from_raw_parts(record.blob, size) }.to_vec())
             .unwrap_or_default();
         // The record Windows allocated still holds the raw key: wipe it before releasing it.
-        for index in 0..size {
-            unsafe { std::ptr::write_volatile(record.blob.add(index), 0) };
+        if !record.blob.is_null() {
+            for index in 0..size {
+                unsafe { std::ptr::write_volatile(record.blob.add(index), 0) };
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         unsafe { (free)(out as *mut c_void) };
         Ok(Some(blob))
     }
@@ -1881,6 +1898,9 @@ mod imp {
             return None;
         }
         let token_user = unsafe { &*(buffer.as_ptr() as *const TokenUser) };
+        if token_user.user.sid.is_null() {
+            return None;
+        }
         let mut sid_wide: *mut u16 = std::ptr::null_mut();
         if unsafe { convert_sid(token_user.user.sid, &mut sid_wide) } == FALSE
             || sid_wide.is_null()

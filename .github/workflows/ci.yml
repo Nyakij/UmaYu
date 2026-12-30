@@ -1,4 +1,4 @@
-# Build and test on every push to main and every pull request.
+# Build and test on Windows (manual trigger; push/PR disabled by repo policy).
 name: CI
 
 on:
@@ -13,7 +13,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: app
@@ -23,6 +23,10 @@ jobs:
       - name: Test
         # Includes the race engine's check against umalator.app (sim::tests::matches_moomoolator).
         working-directory: app
-        run: cargo test --release --locked
+        env:
+          APPDATA: ${{ runner.temp }}\umayu-appdata
+          RUST_BACKTRACE: "1"
+          CARGO_PROFILE_RELEASE_STRIP: "none"
+        run: cargo test --release --locked -- --test-threads=1
       - name: Check the knowledge updater compiles
         run: python -m py_compile tools/update_knowledge.py

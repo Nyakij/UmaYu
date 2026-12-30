@@ -377,9 +377,18 @@ fn same_stem(a: &str, b: &str) -> bool {
 }
 
 /// Whether `o` already covers an event of kind `cat` with this window: the same start and end, or
-/// an overlapping window under the same title stem.
-fn same_event(o: &TimelineItem, cat: Cat, name: &str, start: i64, end: i64) -> bool {
+/// an overlapping window under the same title stem. Character and Support Card scouts commonly
+/// share identical availability periods, so scouts only deduplicate within the same subtype.
+fn same_event(
+    o: &TimelineItem,
+    cat: Cat,
+    subtype_label: &str,
+    name: &str,
+    start: i64,
+    end: i64,
+) -> bool {
     o.cat == cat
+        && (cat != Cat::Scouts || o.subtype_label == subtype_label)
         && ((o.start == start && o.end == end)
             || (o.start < end && start < o.end && same_stem(&o.name, name)))
 }
@@ -818,11 +827,12 @@ pub(crate) fn timeline_in_window(
         } else {
             Vec::new()
         };
+        let (subtype_label, subtype_icon) = classify_subtype(cat, &a.title);
         // "Coming soon" and "out now" announcements of the same thing: one card, and the one
         // carrying official artwork wins, so the teaser does not hide the banner.
         if let Some(dup) = out
             .iter_mut()
-            .find(|o| same_event(o, cat, &name, start, end))
+            .find(|o| same_event(o, cat, subtype_label, &name, start, end))
         {
             if dup.image.is_none() && a.image.is_some() {
                 dup.image = a.image.clone();
@@ -846,7 +856,6 @@ pub(crate) fn timeline_in_window(
             dup.qualifiers = classify_qualifiers(&dup.full_title, dup.estimated);
             continue;
         }
-        let (subtype_label, subtype_icon) = classify_subtype(cat, &a.title);
         let qualifiers = classify_qualifiers(&a.title, false);
         out.push(TimelineItem {
             name,

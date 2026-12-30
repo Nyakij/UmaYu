@@ -193,6 +193,8 @@ pub fn facility_of(kind: &str) -> Option<usize> {
 #[derive(Clone, Debug, Default)]
 pub struct CardStats {
     pub id: u32,
+    /// Card level these stats were evaluated at.
+    pub level: u32,
     pub uma: String,
     pub kind: String,
     pub facility: Option<usize>,
@@ -345,6 +347,7 @@ pub fn card_stats(
     let e = |k: u32| f64::from(info.effect(k, level).unwrap_or(0));
     let mut s = CardStats {
         id: info.id,
+        level,
         uma: info.uma.clone(),
         kind: info.kind.clone(),
         facility: facility_of(&info.kind),

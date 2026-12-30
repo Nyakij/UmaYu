@@ -395,12 +395,17 @@ mod tests {
             a.run_tool("read_note", &json!({"path": "../secret.md"}))
                 .is_err()
         );
-        // Two Fuji Kiseki outfits are owned, so the tool asks which one.
-        let fuji = a
-            .run_tool("get_uma", &json!({"query": "Fuji Kiseki"}))
-            .unwrap_err();
+        // Two Fuji Kiseki outfits are owned: single-ID lookup errors while get_uma lists candidates.
+        let fuji_err = a.find_uma_id("Fuji Kiseki").unwrap_err();
         assert!(
-            fuji.contains("Shooting Star Revue") && fuji.contains("Succès Étoilé"),
+            fuji_err.contains("Shooting Star Revue") && fuji_err.contains("Succès Étoilé"),
+            "{fuji_err}"
+        );
+        let fuji = ok("get_uma", json!({"query": "Fuji Kiseki"}));
+        assert!(
+            fuji.contains("Multiple trainees match 'Fuji Kiseki'")
+                && fuji.contains("Shooting Star Revue")
+                && fuji.contains("Succès Étoilé"),
             "{fuji}"
         );
     }
@@ -2398,6 +2403,8 @@ impl App {
         lang::set(lang::Lang::En);
         app.roster = Roster::sample();
         app.onboarding.open = false;
+        // Dismiss first-run notices so tests on clean/redirected settings aren't occluded.
+        app.show_music_beta_modal = false;
         app
     }
 

@@ -589,7 +589,7 @@ mod tests {
             1,
             "The event Alpha is here!",
             day + 5 * 3600,
-            day + 20 * 3600,
+            day + 20 * 86_400,
         )];
         let digest = DailyDigest::build(day, day + 86_400, now, &[], &starting);
         assert_eq!(digest.lines.len(), 1);

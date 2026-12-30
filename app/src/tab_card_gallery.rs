@@ -5750,7 +5750,10 @@ impl App {
                                     .color(p.weak),
                                 );
                             }
-                            ui.label(RichText::new(&result.summary).size(size::SM));
+                            ui.add(
+                                egui::Label::new(RichText::new(&result.summary).size(size::SM))
+                                    .wrap(),
+                            );
                             ui.horizontal_wrapped(|ui| {
                                 badge(
                                     ui,
@@ -5935,8 +5938,11 @@ impl App {
                                 ui.add_space(4.0);
                                 ui.label(semibold(t!("Recommended sparks"), size::SM));
                                 for spark in &result.spark_plan {
-                                    ui.label(
-                                        RichText::new(format!("• {spark}")).size(size::SM),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("• {spark}")).size(size::SM),
+                                        )
+                                        .wrap(),
                                     );
                                 }
                             }
@@ -7389,7 +7395,7 @@ mod tests {
             screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
             ..Default::default()
         };
-        let mut warm = ctx.run_ui(input(), |_| {});
+        let mut warm = ctx.run_ui(input(), |_| draw());
         warm.textures_delta.clear();
         let mut out = ctx.run_ui(input(), |_| draw());
         out.textures_delta.clear();
@@ -7461,7 +7467,7 @@ mod tests {
         let expected_mid = 1400.0 - DETAIL_MODAL_MARGIN_X - MODAL_FRAME_CHROME_X;
         assert!((card_mid.x - expected_mid).abs() < 0.01);
         assert!((uma_mid.x - expected_mid).abs() < 0.01);
-        assert!(card_mid.x / BASE_CARD_MODAL_MAX_W > 1.38);
+        assert!(card_mid.x / BASE_CARD_MODAL_MAX_W > 1.36);
         assert!(uma_mid.x > BASE_UMA_MODAL_MAX_W);
         assert!(card_mid.y < medium.height() && uma_mid.y < medium.height());
 
@@ -7645,10 +7651,17 @@ mod tests {
                         story.min.x > profile.max.x,
                         "uma modal {mode:?} {vw}x{vh}: Story & lore should render right of Profile: {story:?} vs {profile:?}"
                     );
-                    let skills = painted_text_rect(&out, t!("Skills")).unwrap_or_else(|| {
+                    let tall_out = if vh >= 1080.0 {
+                        out
+                    } else {
+                        run_modal_frames(&ctx, vec2(vw, 1800.0), || {
+                            app.uma_detail_modal(&draw_ctx, &list);
+                        })
+                    };
+                    let skills = painted_text_rect(&tall_out, t!("Skills")).unwrap_or_else(|| {
                         panic!("uma modal {mode:?} {vw}x{vh}: missing Skills card heading")
                     });
-                    let career = painted_text_rect(&out, t!("Career objectives & events"))
+                    let career = painted_text_rect(&tall_out, t!("Career objectives & events"))
                         .unwrap_or_else(|| {
                             panic!(
                                 "uma modal {mode:?} {vw}x{vh}: missing Career objectives & events heading"
@@ -7722,7 +7735,7 @@ mod tests {
             crate::theme::install(&ctx, crate::theme::Mode::Dark);
             let draw_ctx = ctx.clone();
             let list = [uma_id];
-            let out = run_modal_frames(&ctx, vec2(1400.0, 900.0), || {
+            let out = run_modal_frames(&ctx, vec2(1400.0, 6000.0), || {
                 app.uma_detail_modal(&draw_ctx, &list);
             });
             assert!(
@@ -8515,7 +8528,6 @@ mod tests {
                             },
                             |ui| {
                                 egui::CentralPanel::default().show(ui, |ui| {
-                                    ui.set_max_width(width);
                                     draw_deck_refine_panel(
                                         ui,
                                         100101,

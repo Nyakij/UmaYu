@@ -519,8 +519,10 @@ mod tests {
     use crate::settings::{self, TestSettingsPath};
 
     fn scratch() -> std::path::PathBuf {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "umayu-close-behavior-{}-{}",
+            "umayu-close-behavior-{}-{}-{id}",
             std::process::id(),
             crate::ask_history::now_secs()
         ));

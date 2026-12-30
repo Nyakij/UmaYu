@@ -26,6 +26,7 @@
 use std::collections::HashMap;
 use std::fmt::{Display, Write};
 use std::sync::OnceLock;
+#[cfg(not(test))]
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// A display language.
@@ -62,19 +63,31 @@ impl Lang {
     }
 }
 
+#[cfg(not(test))]
 static CURRENT: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// Per-thread display language so parallel unit tests calling `lang::set()` never race.
+    static TEST_CURRENT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
 
 /// The language the UI is drawn in, app-wide (read by code that has no `App`).
 pub fn current() -> Lang {
-    Lang::ALL[usize::from(CURRENT.load(Ordering::Relaxed)).min(Lang::ALL.len() - 1)]
+    #[cfg(not(test))]
+    let idx = CURRENT.load(Ordering::Relaxed);
+    #[cfg(test)]
+    let idx = TEST_CURRENT.with(std::cell::Cell::get);
+    Lang::ALL[usize::from(idx).min(Lang::ALL.len() - 1)]
 }
 
 /// Switch the language; the next frame is drawn in it.
 pub fn set(lang: Lang) {
-    CURRENT.store(
-        Lang::ALL.iter().position(|l| *l == lang).unwrap_or(0) as u8,
-        Ordering::Relaxed,
-    );
+    let idx = Lang::ALL.iter().position(|l| *l == lang).unwrap_or(0) as u8;
+    #[cfg(not(test))]
+    CURRENT.store(idx, Ordering::Relaxed);
+    #[cfg(test)]
+    TEST_CURRENT.with(|slot| slot.set(idx));
 }
 
 /// The Vietnamese table, built once from `VI`.

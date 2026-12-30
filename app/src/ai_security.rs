@@ -1205,9 +1205,9 @@ pub fn redact_secrets(text: &str) -> String {
     let mut copied = 0;
     let mut i = 0;
     while i < b.len() {
-        match secret_end(b, i) {
-            Some(end) => {
-                out.push_str(&text[copied..i]);
+        match secret_span(b, i) {
+            Some((start, end)) => {
+                out.push_str(&text[copied..start]);
                 out.push_str(REDACTED);
                 copied = end;
                 i = end;
@@ -1219,10 +1219,11 @@ pub fn redact_secrets(text: &str) -> String {
     out
 }
 
-/// Where the secret starting at `i` ends, if one starts there.
-fn secret_end(b: &[u8], i: usize) -> Option<usize> {
+/// Byte span `(replace_start, replace_end)` of the secret starting at `i`, if one starts there.
+/// Query-parameter rules (`api_key=`, `key=`) start after `=` so the parameter name is preserved.
+fn secret_span(b: &[u8], i: usize) -> Option<(usize, usize)> {
     if let Some(end) = pem_end(b, i) {
-        return Some(end);
+        return Some((i, end));
     }
     for (prefix, min) in SECRET_PREFIXES {
         let p = prefix.as_bytes();
@@ -1230,7 +1231,7 @@ fn secret_end(b: &[u8], i: usize) -> Option<usize> {
             let start = i + p.len();
             let end = token_run(b, start);
             if end - start >= min {
-                return Some(end);
+                return Some((i, end));
             }
         }
     }
@@ -1239,7 +1240,7 @@ fn secret_end(b: &[u8], i: usize) -> Option<usize> {
         let start = skip_spaces(b, i + BEARER.len());
         let end = token_run(b, start);
         if end - start >= BEARER_MIN {
-            return Some(end);
+            return Some((i, end));
         }
     }
     const API_KEY: &[u8] = b"x-api-key";
@@ -1249,7 +1250,7 @@ fn secret_end(b: &[u8], i: usize) -> Option<usize> {
             k = skip_spaces(b, k + 1);
             let end = token_run(b, k);
             if end > k {
-                return Some(end);
+                return Some((i, end));
             }
         }
     }
@@ -1262,7 +1263,7 @@ fn secret_end(b: &[u8], i: usize) -> Option<usize> {
         let start = i + QUERY_API_KEY.len();
         let end = token_run(b, start);
         if end - start >= 8 {
-            return Some(end);
+            return Some((start, end));
         }
     }
     const QUERY_KEY: &[u8] = b"key=";
@@ -1273,7 +1274,7 @@ fn secret_end(b: &[u8], i: usize) -> Option<usize> {
         let start = i + QUERY_KEY.len();
         let end = token_run(b, start);
         if end - start >= 12 {
-            return Some(end);
+            return Some((start, end));
         }
     }
     // Scrub JSON `"key": "<value>"` assignments containing long token values.
@@ -1286,7 +1287,7 @@ fn secret_end(b: &[u8], i: usize) -> Option<usize> {
                 let start = k + 1;
                 let end = token_run(b, start);
                 if end - start >= 16 && b.get(end) == Some(&b'"') {
-                    return Some(end);
+                    return Some((i, end));
                 }
             }
         }
@@ -1301,7 +1302,7 @@ fn secret_end(b: &[u8], i: usize) -> Option<usize> {
                 saw_colon = true;
             } else if b[k] == b'@' {
                 if saw_colon && k > i + SCHEME.len() {
-                    return Some(k);
+                    return Some((i, k));
                 }
                 break;
             }
@@ -3189,5 +3190,10 @@ mod tests {
         let clean = redact_secrets(&leaked);
         assert!(!clean.contains(hex));
         assert!(clean.contains("api_key=[REDACTED_SECRET]"));
+
+        let leaked_key = format!("GET /v1/models?key={hex}&alt=json");
+        let clean_key = redact_secrets(&leaked_key);
+        assert!(!clean_key.contains(hex));
+        assert_eq!(clean_key, "GET /v1/models?key=[REDACTED_SECRET]&alt=json");
     }
 }

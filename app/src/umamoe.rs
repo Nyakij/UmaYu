@@ -281,7 +281,7 @@ fn parse_character_record(
         map,
         &["catchphrase", "catch_phrase", "quote", "motto", "tagline"],
     );
-    let birthday = first_field_text(map, &["birthday", "birth_date", "birth_day"]).or_else(|| {
+    let birthday = first_field_text(map, &["birthday", "birth_date"]).or_else(|| {
         let month = text_field_with_u32_suffix(map, "birth_month")?;
         let day = text_field_with_u32_suffix(map, "birth_day")?;
         Some(format!("{month:02}/{day:02}"))
@@ -1285,7 +1285,7 @@ mod tests {
         use std::io::Write;
         let json = serde_json::json!([
             {"chara_id": 1001, "name": "Special Week", "height": 165, "birth_month": 5, "birth_day": 2},
-            {"id": 1002, "name_en": "Silence Suzuka", "bio": "A quiet runner."}
+            {"id": 1002, "name_en": "Silence Suzuka", "bio": "A quiet runner.", "birth_date": "05/01"}
         ]);
         let mut encoder =
             flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -1298,6 +1298,7 @@ mod tests {
         assert_eq!(chars[&1001].birthday.as_deref(), Some("05/02"));
         assert_eq!(chars[&1002].name, "Silence Suzuka");
         assert_eq!(chars[&1002].bio.as_deref(), Some("A quiet runner."));
+        assert_eq!(chars[&1002].birthday.as_deref(), Some("05/01"));
     }
 
     #[test]

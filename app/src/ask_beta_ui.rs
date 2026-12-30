@@ -2865,12 +2865,14 @@ mod tests {
                 |ui| a.frame(ui),
             )
         };
+        let _ = frame(&ctx, &mut a, Vec::new());
         let warm = frame(&ctx, &mut a, Vec::new());
         let second_title = crate::ui_util::painted_text_center(&warm, "Second chat")
             .expect("second title painted");
-        let first_preview = crate::ui_util::painted_text_center(&warm, "First preview")
+        // `save_thread` derives the stored preview from the last assistant turn.
+        let first_preview = crate::ui_util::painted_text_center(&warm, "First preview answer")
             .expect("first preview painted");
-        let second_preview = crate::ui_util::painted_text_center(&warm, "Second preview")
+        let second_preview = crate::ui_util::painted_text_center(&warm, "Second preview answer")
             .expect("second preview painted");
         crate::ui_util::click_at(&ctx, screen, second_title, |ui| a.frame(ui));
         assert_eq!(a.ask.history_id.as_deref(), Some(second.as_str()));
@@ -2881,8 +2883,29 @@ mod tests {
             &mut a,
             vec![egui::Event::PointerMoved(second_preview)],
         );
-        let delete_pos = crate::ui_util::painted_text_center(&hovered, "✕")
-            .expect("delete control painted on hover");
+        // Find the delete "✕" on the hovered second row (skipping the search filter clear "✕").
+        let find_row_delete = |shape: &egui::epaint::Shape, min_y: f32, max_y: f32| -> Option<Pos2> {
+            fn walk(shape: &egui::epaint::Shape, min_y: f32, max_y: f32) -> Option<Pos2> {
+                match shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == "✕" => {
+                        let center = Rect::from_min_size(t.pos, t.galley.size()).center();
+                        (center.y >= min_y && center.y <= max_y).then_some(center)
+                    }
+                    egui::epaint::Shape::Vec(shapes) => {
+                        shapes.iter().find_map(|s| walk(s, min_y, max_y))
+                    }
+                    _ => None,
+                }
+            }
+            walk(shape, min_y, max_y)
+        };
+        let row_min_y = second_title.y - 16.0;
+        let row_max_y = second_preview.y + 16.0;
+        let delete_pos = hovered
+            .shapes
+            .iter()
+            .find_map(|clipped| find_row_delete(&clipped.shape, row_min_y, row_max_y))
+            .expect("delete control painted on hovered row");
         crate::ui_util::click_at(&ctx, screen, delete_pos, |ui| a.frame(ui));
         let ids: Vec<String> = crate::ask_history::list_threads()
             .into_iter()
@@ -3007,6 +3030,8 @@ mod tests {
 
             // 2. Beta Ask conversation ID and message ID pills trigger localized Success toasts.
             let mut a = App::for_tests();
+            // Restore the loop language because `App::for_tests()` resets `lang` to English.
+            crate::lang::set(lang_mode);
             a.tab = Tab::Ask;
             a.ask.backend = Backend::ClaudeApi;
             a.ask.beta_ui = true;
@@ -3030,12 +3055,14 @@ mod tests {
                     |ui| a.frame(ui),
                 )
             };
+            let _ = frame(&ctx, &mut a, Vec::new());
             let warm = frame(&ctx, &mut a, Vec::new());
             let conv_label = format!("{} {conv_short}", t!("ID"));
             let conv_pos = crate::ui_util::painted_text_center(&warm, &conv_label)
                 .expect("conversation id pill painted");
             crate::ui_util::click_at(&ctx, screen, conv_pos, |ui| a.frame(ui));
-            let msg_pos = crate::ui_util::painted_text_center(&warm, &format!("#{msg_short}"))
+            let after_conv = frame(&ctx, &mut a, Vec::new());
+            let msg_pos = crate::ui_util::painted_text_center(&after_conv, &format!("#{msg_short}"))
                 .expect("message id tag painted");
             crate::ui_util::click_at(&ctx, screen, msg_pos, |ui| a.frame(ui));
             let _ = frame(&ctx, &mut a, Vec::new());

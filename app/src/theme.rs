@@ -1,6 +1,7 @@
 //! Look and feel: palette, fonts, spacing; dark and light modes, and colour themes.
 
 use std::sync::Arc;
+#[cfg(not(test))]
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use eframe::egui::{
@@ -120,30 +121,44 @@ impl Chibi {
     }
 }
 
+#[cfg(not(test))]
 static CHIBI: AtomicU8 = AtomicU8::new(1);
+#[cfg(test)]
+thread_local! {
+    /// Per-thread theme overrides so parallel unit tests never clobber sibling threads.
+    static TEST_CHIBI: std::cell::Cell<u8> = const { std::cell::Cell::new(1) };
+    static TEST_DENSITY: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static TEST_LOOK: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
 
 /// Where the mascot goes, app-wide (read by widgets that have no `App`).
 pub fn chibi() -> Chibi {
-    Chibi::ALL[usize::from(CHIBI.load(Ordering::Relaxed)).min(Chibi::ALL.len() - 1)]
+    #[cfg(not(test))]
+    let idx = CHIBI.load(Ordering::Relaxed);
+    #[cfg(test)]
+    let idx = TEST_CHIBI.with(std::cell::Cell::get);
+    Chibi::ALL[usize::from(idx).min(Chibi::ALL.len() - 1)]
 }
 
 pub fn use_chibi(c: Chibi) {
-    CHIBI.store(
-        Chibi::ALL.iter().position(|x| *x == c).unwrap_or(1) as u8,
-        Ordering::Relaxed,
-    );
+    let idx = Chibi::ALL.iter().position(|x| *x == c).unwrap_or(1) as u8;
+    #[cfg(not(test))]
+    CHIBI.store(idx, Ordering::Relaxed);
+    #[cfg(test)]
+    TEST_CHIBI.with(|slot| slot.set(idx));
 }
 
 /// 0 = comfortable, 1 = compact (spacing × 0.8).
+#[cfg(not(test))]
 static DENSITY: AtomicU8 = AtomicU8::new(0);
 
 /// How much spacing is scaled: 1.0 comfortable, 0.8 compact.
 pub fn density() -> f32 {
-    if DENSITY.load(Ordering::Relaxed) == 1 {
-        0.8
-    } else {
-        1.0
-    }
+    #[cfg(not(test))]
+    let val = DENSITY.load(Ordering::Relaxed);
+    #[cfg(test)]
+    let val = TEST_DENSITY.with(std::cell::Cell::get);
+    if val == 1 { 0.8 } else { 1.0 }
 }
 
 /// A gap from `gap`, scaled by the density setting.
@@ -153,7 +168,11 @@ pub fn space(g: f32) -> f32 {
 
 /// Switch between comfortable and compact spacing; restyles a running app.
 pub fn set_compact(ctx: &egui::Context, compact: bool) {
-    DENSITY.store(u8::from(compact), Ordering::Relaxed);
+    let val = u8::from(compact);
+    #[cfg(not(test))]
+    DENSITY.store(val, Ordering::Relaxed);
+    #[cfg(test)]
+    TEST_DENSITY.with(|slot| slot.set(val));
     for theme in [Theme::Dark, Theme::Light] {
         ctx.style_mut_of(theme, apply_spacing);
     }
@@ -229,19 +248,25 @@ impl Look {
     }
 }
 
+#[cfg(not(test))]
 static LOOK: AtomicU8 = AtomicU8::new(0);
 
 /// The current colour theme.
 pub fn look() -> Look {
-    Look::ALL[usize::from(LOOK.load(Ordering::Relaxed)).min(Look::ALL.len() - 1)]
+    #[cfg(not(test))]
+    let idx = LOOK.load(Ordering::Relaxed);
+    #[cfg(test)]
+    let idx = TEST_LOOK.with(std::cell::Cell::get);
+    Look::ALL[usize::from(idx).min(Look::ALL.len() - 1)]
 }
 
 /// Use a colour theme from now on; `set_look` also restyles a running app.
 pub fn use_look(look: Look) {
-    LOOK.store(
-        Look::ALL.iter().position(|l| *l == look).unwrap_or(0) as u8,
-        Ordering::Relaxed,
-    );
+    let idx = Look::ALL.iter().position(|l| *l == look).unwrap_or(0) as u8;
+    #[cfg(not(test))]
+    LOOK.store(idx, Ordering::Relaxed);
+    #[cfg(test)]
+    TEST_LOOK.with(|slot| slot.set(idx));
 }
 
 /// Switch the running app to a colour theme.

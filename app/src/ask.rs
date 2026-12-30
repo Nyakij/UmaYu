@@ -5960,8 +5960,8 @@ impl App {
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::symmetric(6, 4))
                 .show(ui, |ui| {
-                    ui.set_min_height(32.0);
-                    let inner = ui.max_rect();
+                    let (inner, _) = ui
+                        .allocate_exact_size(vec2(ui.available_width(), 32.0), egui::Sense::hover());
                     let sense = if busy {
                         egui::Sense::hover()
                     } else {
@@ -9994,7 +9994,7 @@ mod tests {
         a.ask.backend = Backend::ClaudeApi;
         let msg = json!({
             "content": [
-                {"type": "tool_use", "id": "t1", "name": "new_plan", "input": {"goal": "Champions Meeting", "cm": "next", "trainee": "Oguri Cap [Starlight Beat]"}},
+                {"type": "tool_use", "id": "t1", "name": "new_plan", "input": {"goal": "Champions Meeting", "cm": "21", "trainee": "Oguri Cap [Starlight Beat]"}},
                 {"type": "tool_use", "id": "t2", "name": "run_stamina", "input": {"runs": 100, "race": {"course": "Nakayama Turf 2500m"}}},
                 {"type": "tool_use", "id": "t3", "name": "save_plan", "input": {"title": "Agent test"}},
             ],
@@ -10514,7 +10514,12 @@ mod tests {
                 tokens_out: 20,
                 followups: Vec::new(),
             };
-            crate::ask_history::save_thread(thread).expect("save thread");
+            std::fs::write(
+                root.join(format!("{id}.json")),
+                serde_json::to_vec(&thread).expect("serialize thread"),
+            )
+            .expect("write thread");
+            let _ = std::fs::remove_file(root.join(crate::ask_history::INDEX_FILE));
         };
         let first = crate::ask_history::new_id();
         let second = crate::ask_history::new_id();
@@ -10523,7 +10528,7 @@ mod tests {
         let mut a = App::for_tests();
         a.tab = crate::Tab::Ask;
         a.ask.beta_ui = false;
-        a.ask.backend = Backend::ClaudeApi;
+        a.ask.backend = Backend::GoogleApi;
         a.agent_snapshot("test");
         let ctx = egui::Context::default();
         crate::theme::install(&ctx, crate::theme::Mode::Dark);
@@ -10539,15 +10544,21 @@ mod tests {
                 |ui| a.frame(ui),
             )
         };
+        let _ = frame(&ctx, &mut a, Vec::new());
         let warm = frame(&ctx, &mut a, Vec::new());
         let second_title = crate::ui_util::painted_text_center(&warm, "✨ Second chat")
             .expect("second title painted");
-        let first_age = crate::ui_util::painted_text_center(&warm, "just now")
-            .expect("first timestamp painted");
         crate::ui_util::click_at(&ctx, screen, second_title, |ui| a.frame(ui));
         assert_eq!(a.ask.history_id.as_deref(), Some(second.as_str()));
+        // Re-measure after opening a thread because the active conversation ID row appears above the list.
+        let after_second = frame(&ctx, &mut a, Vec::new());
+        let first_age = crate::ui_util::painted_text_center(&after_second, "just now")
+            .expect("first timestamp painted");
         crate::ui_util::click_at(&ctx, screen, first_age, |ui| a.frame(ui));
         assert_eq!(a.ask.history_id.as_deref(), Some(first.as_str()));
+        let after_first = frame(&ctx, &mut a, Vec::new());
+        let second_title = crate::ui_util::painted_text_center(&after_first, "✨ Second chat")
+            .expect("second title painted");
         let hovered = frame(
             &ctx,
             &mut a,

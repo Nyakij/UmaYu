@@ -757,13 +757,27 @@ pub fn skeleton_lines(ui: &mut egui::Ui, lines: usize) {
 
 pub fn placeholder(p: &Painter, rect: Rect, color: Color32, text: &str) {
     p.rect_filled(rect, CornerRadius::same(6), color.gamma_multiply(0.35));
-    p.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        text,
-        FontId::proportional(12.0),
-        Color32::WHITE,
+    let inner = rect.shrink(4.0);
+    if inner.width() <= 1.0 || inner.height() <= 1.0 || text.is_empty() {
+        return;
+    }
+    let font = FontId::proportional(12.0);
+    let max_rows = (inner.height() / 15.0).floor().clamp(1.0, 3.0) as usize;
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, Color32::WHITE, inner.width());
+    job.halign = egui::Align::Center;
+    job.wrap = egui::text::TextWrapping {
+        max_width: inner.width(),
+        max_rows,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = p.layout_job(job);
+    let pos = Pos2::new(
+        inner.left() + (inner.width() - galley.size().x).max(0.0) * 0.5,
+        rect.center().y - galley.size().y * 0.5,
     );
+    p.with_clip_rect(rect.intersect(p.clip_rect()))
+        .galley(pos, galley, Color32::WHITE);
 }
 
 /// Hover/selection ring around a tile image.

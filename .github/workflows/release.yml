@@ -15,15 +15,20 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: app
-      - name: Build and test
+      - name: Build
         working-directory: app
-        run: |
-          cargo build --release --locked
-          cargo test --release --locked
+        run: cargo build --release --locked
+      - name: Test
+        working-directory: app
+        env:
+          APPDATA: ${{ runner.temp }}\umayu-appdata
+          RUST_BACKTRACE: "1"
+          CARGO_PROFILE_RELEASE_STRIP: "none"
+        run: cargo test --release --locked -- --test-threads=1
       - name: Package
         shell: pwsh
         run: ./tools/package.ps1 -Version "${{ github.ref_name }}"
